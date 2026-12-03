@@ -2116,14 +2116,6 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
             raise RuntimeError(
                 f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
             )
-        part_path = part_dir / filename
-        if part_path.is_symlink() or _is_junction(part_path) or not part_path.is_file():
-            raise RuntimeError(f"Part {expected_number} is missing or is a reparse point.")
-        try:
-            if part_path.stat().st_size != raw_bytes:
-                raise RuntimeError(f"Part {expected_number} byte count differs from its manifest.")
-        except OSError as exc:
-            raise RuntimeError(f"Could not inspect part {expected_number}: {exc}") from exc
         if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
             raise RuntimeError(f"Part {expected_number} has an invalid SHA-256.")
         if extended:
@@ -2195,12 +2187,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if extended:
             expected_files.update({SOURCE_MANIFEST, README_AI})
         reconstruction_hash = hashlib.sha256()
+        total_verified_bytes = 0
         for item in manifest["parts"]:
             path = part_dir / _safe_manifest_filename(item.get("filename"))
             expected_files.add(path.name)
             if path.is_symlink() or _is_junction(path) or not path.is_file():
                 problems.append(f"Missing or unsafe part file: {path.name}")
                 continue
+            try:
+                actual_size = path.stat().st_size
+            except OSError as exc:
+                problems.append(f"Could not inspect part {path.name}: {exc}")
+                continue
+            total_verified_bytes += actual_size
+            if total_verified_bytes > MAX_RECONSTRUCTION_BYTES:
+                problems.append(
+                    f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+                )
+                break
+            if actual_size != item["raw_bytes"]:
+                problems.append(f"Byte-count mismatch: {path.name}")
             part_hash = hashlib.sha256()
             try:
                 with path.open("rb") as handle:
@@ -2275,13 +2281,22 @@ def cmd_join(args: argparse.Namespace) -> int:
         fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
         temp_path = Path(temp_name)
         reconstruction_hash = hashlib.sha256()
-        changed: list[str] = []
+        changed_names: set[str] = set()
+        total_output_bytes = 0
         try:
             with os.fdopen(fd, "wb") as destination:
                 for item in manifest["parts"]:
                     path = part_dir / _safe_manifest_filename(item.get("filename"))
                     if path.is_symlink() or _is_junction(path) or not path.is_file():
                         raise FileNotFoundError(f"Missing or unsafe part: {path.name}")
+                    actual_size = path.stat().st_size
+                    total_output_bytes += actual_size
+                    if total_output_bytes > MAX_RECONSTRUCTION_BYTES:
+                        raise RuntimeError(
+                            f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+                        )
+                    if actual_size != item["raw_bytes"]:
+                        changed_names.add(path.name)
                     part_hash = hashlib.sha256()
                     with path.open("rb") as source_handle:
                         for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
@@ -2289,9 +2304,10 @@ def cmd_join(args: argparse.Namespace) -> int:
                             part_hash.update(chunk)
                             reconstruction_hash.update(chunk)
                     if part_hash.hexdigest() != item["sha256"]:
-                        changed.append(path.name)
+                        changed_names.add(path.name)
                 destination.flush()
                 os.fsync(destination.fileno())
+            changed = sorted(changed_names)
             if changed and not args.allow_modified:
                 preview = ", ".join(changed[:10])
                 suffix = f" (+{len(changed) - 10} more)" if len(changed) > 10 else ""
