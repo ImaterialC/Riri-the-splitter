@@ -401,11 +401,12 @@ class RiriDashboard:
         table_frame.grid(row=2, column=0, columnspan=6, sticky="nsew", padx=4, pady=(0, 2))
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
-        columns = ("item", "status", "lines", "bytes", "tokens", "limit", "confidence")
-        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=6)
+        columns = ("status", "lines", "bytes", "tokens", "limit", "confidence")
+        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=6)
+        self.estimate_tree.heading("#0", text="Source / predicted part")
+        self.estimate_tree.column("#0", width=290, minwidth=180, stretch=True)
         headings = {
-            "item": ("Source / predicted part", 290),
-            "status": ("Status / budget driver", 185),
+            "status": ("Status", 145),
             "lines": ("Lines", 75),
             "bytes": ("Size", 90),
             "tokens": ("Est. tokens", 95),
@@ -859,8 +860,8 @@ class RiriDashboard:
                     "",
                     "end",
                     text=file_item.get("source", ""),
+                    text=file_item.get("source", ""),
                     values=(
-                        file_item.get("source", ""),
                         file_item.get("status", "").upper(),
                         f"{file_item.get('lines', 0):,}",
                         f"{file_item.get('bytes', 0):,}",
@@ -877,8 +878,8 @@ class RiriDashboard:
                     self.estimate_tree.insert(
                         parent,
                         "end",
+                        text=f"Part {part['number']:03d} · L{part['start_line']}–L{part['end_line']}",
                         values=(
-                            f"  Part {part['number']:03d} · L{part['start_line']}–L{part['end_line']}",
                             "PROJECTED",
                             f"{part['lines']:,}",
                             f"{part['bytes']:,}",
