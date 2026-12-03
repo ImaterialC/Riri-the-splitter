@@ -1,0 +1,152 @@
+# Riri Splitter — AI Handoff and Execution Contract
+
+> **Mandatory entry point for every AI agent continuing this repository.** Read this file first, then read [V1 vs V4 Output Research](V1_V4_OUTPUT_RESEARCH.md), then follow the execution phases below. Do not start by re-reading chat history or guessing the intended behavior.
+
+## 1. Repository state
+
+- Repository: `ImaterialC/Riri-the-splitter`
+- Active work branch: `v4/ux-first-rebuild`
+- Pull request: [#1 — Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)
+- PR state at this handoff: open, draft, not merged.
+- Base branch: `main`; do not push implementation changes directly to `main`.
+- User has not pulled or merged this PR. Preserve the draft and do not merge it.
+- Current application baseline before this work: `4.0.0`.
+- Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
+- Runtime target: Windows 10/11, Python 3.10+, standard library only.
+
+## 2. Non-negotiable product requirements
+
+### R1 — Version increments once for every merged PR
+
+Use semantic version format `x.y.z`.
+
+- A PR merge increments **only** patch `z` by exactly one.
+- Major `x` and minor `y` remain unchanged under this rule.
+- Do not increment for commits, pushes, draft edits, closed-unmerged PRs, or CI runs.
+- The increment happens once after GitHub confirms the PR was merged.
+- Make one version source of truth and display the full `x.y.z` version in the GUI and CLI.
+- Add automation for post-merge patch increment. It must tolerate concurrent PR merges by retrying a rejected push against the newest `main`.
+- A post-merge version-bump workflow must not recursively trigger itself.
+- Document any repository branch-protection setting that could prevent the workflow from pushing the version commit.
+- Starting version for this policy is `4.0.0`; the first successfully merged PR advances it to `4.0.1`.
+
+### R2 — Quick Estimate must explain every predicted part
+
+The current estimator only reports an aggregate part count. Replace that with a file-and-part breakdown.
+
+For each supported source file, show:
+- Source-relative path and whether the file is estimated to split or remain whole.
+- Estimated part count and the reason the count is driven by line, byte, and/or token limits.
+- For every predicted part: part number, estimated original line range, estimated line count, estimated bytes, estimated tokens, the tightest budget, and budget utilization.
+- A confidence/source note distinguishing a full-file read from a sample-based estimate.
+- For exact-part mode, clearly warn when the requested count is below the minimum count implied by the configured budgets.
+
+The three independent limits must be explained separately:
+- **Lines**: estimated physical lines versus maximum lines per part.
+- **Size**: estimated encoded bytes versus maximum bytes per part.
+- **Tokens**: estimated tokens versus maximum estimated tokens per part.
+
+A part's “limiting budget” is the dimension with the highest estimated utilization (or multiple dimensions when tied). The file-level “part count driver” is the dimension(s) whose ceiling calculation requires the greatest number of parts.
+
+Never present estimated tokens as exact model tokens. Keep the 64 KiB sample-based approach clearly labelled as approximate unless the implementation changes and is tested. Predicted part ranges and per-part loads are planning estimates; actual AST/semantic boundaries can move them.
+
+### R3 — Offer a compact V1-style output and an extended V4 AI context pack
+
+Add one profile-persisted checkbox named **Generate extended AI context (V4)**.
+
+- Checked: preserve the extended V4 package: per-part `*.context.md` sidecars, `manifest.json`, and `README_AI.md`, with a detailed source index.
+- Unchecked: create a compact V1-inspired part directory containing source part files and a single human-readable `INDEX.md` with full source and per-part SHA-256 checksums. Do not emit per-part context files, `manifest.json`, or `README_AI.md`.
+- The compact mode is inspired by V1's uncluttered output, **not** a rollback to V1's unsafe byte handling. In both modes source part files must remain exact original source bytes and retain current verify/join integrity guarantees.
+- The full SHA-256 digests must be visible in the index; do not truncate them to V1's 12–16-character display.
+- Keep the root ownership marker and protective `.gitignore` required for safe output ownership/cleanup. Explain these two safety files in the UI tooltip and docs.
+- For a single-file source, avoid creating a redundant project-level root `INDEX.md`; the per-source `<filename>.parts/INDEX.md` is sufficient.
+- For folder scans, keep the project-level root index as the overview of multiple source files.
+- Existing profiles created before this setting must default to extended V4 mode so their existing behavior is preserved.
+
+The compact index must contain enough machine-readable information for `Verify Parts`, `Join Parts`, caching, stale-output checks, and safe `Clean Output` to keep working even when `manifest.json` is absent. Do not quietly disable these actions in compact mode. An embedded machine-readable block inside `INDEX.md` is acceptable, but it must be documented and must not create a separate JSON file.
+
+### R4 — Every actionable UI control needs a tooltip
+
+Add a reusable standard-library Tkinter tooltip helper. Attach concise, useful tooltips to:
+- Every profile slot, profile-name field, and Save Profile.
+- Source/output path fields and every Browse action.
+- Include subfolders, Target extensions, extension field, Use subfolder, and subfolder-name field.
+- Every strategy radio, numeric/configuration field, safety checkbox, and output-format checkbox.
+- Each Quick Estimate metric and the estimate detail table.
+- Estimate, Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output.
+- Any additional interactive controls introduced by this task.
+
+Tooltips explain effect and risk, not just repeat the control label. In particular, warn that Include Sensitive Files can copy secrets and that Clean Output only removes unchanged tool-owned results.
+
+## 3. Output layout contract
+
+Example: source file `misora.py`, output parent `D:/Reference/Misora-Reference/misora_partv3`.
+
+### Compact mode (checkbox off)
+
+```text
+misora_partv3/
+├── .ai-code-splitter-root.json   # hidden safety/ownership marker
+├── .gitignore                    # prevents accidental source-control inclusion
+└── misora.py.parts/
+    ├── misora_part_001_....py
+    ├── misora_part_002_....py
+    └── INDEX.md                  # source SHA-256 + each part SHA-256 and map
+```
+
+There must be no `manifest.json`, `README_AI.md`, or `*.context.md` files in the compact per-source directory.
+
+### Extended V4 mode (checkbox on)
+
+```text
+misora_partv3/
+├── .ai-code-splitter-root.json
+├── .gitignore
+└── misora.py.parts/
+    ├── misora_part_001_....py
+    ├── misora_part_001.context.md
+    ├── misora_part_002_....py
+    ├── misora_part_002.context.md
+    ├── manifest.json
+    ├── INDEX.md
+    └── README_AI.md
+```
+
+For folder input only, a root `INDEX.md` may also summarize the multiple source-file result directories.
+
+## 4. Ordered execution plan
+
+Work in the order below. Keep each phase reviewable and preserve this document as the authoritative contract.
+
+- [ ] **Phase 0 — Documentation baseline**: finish this handoff, V1/V4 research, phased acceptance checklist, and link them from the README before changing application behavior.
+- [ ] **Phase 1 — Version policy**: add a single version source, use it throughout the app/CLI, add post-merge patch-bump automation, and test the increment logic and event guards.
+- [ ] **Phase 2 — Compact/extended output contract**: implement the persisted checkbox, compact index metadata, backward-compatible profile migration, and parity for cache/verify/join/clean in both modes.
+- [ ] **Phase 3 — Per-part estimator**: return file details and per-part estimates, identify line/byte/token constraints, support exact-part feasibility warnings, and add a readable scrollable table in the GUI.
+- [ ] **Phase 4 — Tooltips and UX polish**: cover every control and button, explain estimate uncertainty, keep the one-screen layout usable, and avoid clutter.
+- [ ] **Phase 5 — Verification**: add focused tests for version math, both output modes, all maintenance actions in both modes, profile migration, estimates for all three dimensions, exact-part infeasibility, and tooltip attachment coverage where testable. Run the full CI matrix.
+- [ ] **Phase 6 — Final PR handoff**: update README and PR description, report exact commit/CI state, list Windows-only checks still requiring a real Windows run, and leave the PR draft unless the user explicitly authorizes otherwise.
+
+## 5. Engineering constraints
+
+- Preserve the V4 byte-exact splitting engine, source immutability, ownership checks, staged publication, secret-file defaults, and safe cleanup.
+- Do not reimplement the V1 engine or copy its content-normalization behavior.
+- Never overwrite unowned output directories.
+- Never delete user-edited part directories or extra user files during refresh/clean.
+- Old project profiles must load without losing paths or settings.
+- New profile booleans must be normalized strictly; strings such as `"false"` are not true.
+- No third-party runtime dependencies.
+- Keep the GUI responsive: scanning and estimation stay in worker threads; UI updates happen on the Tk main thread.
+- Avoid an unbounded estimate table; cap rendered rows and state how many rows are omitted.
+- Tests running on Linux do not prove Tkinter layout, Windows path, `pyw/pythonw`, Explorer drag-and-drop, or Windows filesystem behavior. Do not claim those were physically tested unless they were.
+
+## 6. Required final report
+
+The next AI agent's handoff must identify:
+1. Which phases are complete and which remain.
+2. Files changed and design decisions that affect future changes.
+3. Exact test commands and results.
+4. Current branch, PR state, and head commit.
+5. Any unverified Windows-specific behavior.
+6. Confirmation that `main` was not modified or merged by the agent.
+
+If a requirement cannot be met safely, document the blocker in this file and stop that specific phase rather than silently weakening integrity or cleanup guarantees.
