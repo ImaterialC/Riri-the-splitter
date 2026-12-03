@@ -77,6 +77,11 @@ This does **not** disprove the local splitter's pre-publication byte-exact check
 - Keep per-part context notes focused on enclosing scope, overlapping declarations, limited call/caller hints, and a bounded neighboring excerpt. Normalize signatures so CR characters do not leak into Markdown.
 - Make multi-file subpart/ grouping a profile setting. The default remains on to preserve the behavior users already have; off writes each source's .parts folder directly under the selected output root. The separate Use subfolder setting remains independent.
 - Restore optional .gitignore generation as a separate profile setting, default off. The generated rule is only a Git convenience. Existing .gitignore files are never overwritten.
+- New profiles default to Compact output and zero neighboring context lines; explicit profile choices remain persisted.
+- Move Compact mode's machine-readable integrity payload out of the AI-facing INDEX.md comment and into a separate `.riri-integrity.json` file. INDEX.md now contains navigation-relevant source/part data and symbol links; full SHA-256 values stay in the machine file. The loader retains backward compatibility with older Compact indexes that embedded JSON.
+- Slim new Extended manifests to source-level declarations and part integrity/range records. Keep detailed runtime/call/scope context out of the default AI reading path; context sidecars remain optional.
+- Add timestamped phase logs, per-file/whole-run elapsed time, actual output artifact sizes, token-cost inventory, and an explicitly heuristic root-index → source-index → symbol-part reading simulation.
+- Make each project index row link directly to the corresponding per-source INDEX.md, so the simulated project → source → symbol-part route is actionable.
 - Compress the GUI's vertical layout, make the five profile presets single-line/shorter, and align the six action buttons in one compact row.
 
 ## Deliberate trade-off: long functions versus hard budgets
@@ -91,3 +96,10 @@ A function longer than the configured line/byte/token budgets cannot both remain
 4. Read README_AI.md once for shared imports and constructor-level hints.
 5. Treat manifest.json as a machine/integrity artifact, not a first-pass AI context document.
 6. Verify any important claim against the authoritative source file and its actual current line endings.
+
+
+## Follow-up: token-aware output and run reporting
+
+The generated `.riri-integrity.json` (Compact) and `manifest.json` (Extended) are maintenance artifacts for Riri, not first-pass AI context. Compact INDEX.md no longer embeds their serialized JSON. Legacy Compact folders remain supported by Verify/Join/Clean and are not rewritten merely by reading them.
+
+New output summaries distinguish (a) bytes and estimated tokens in source fragments, (b) AI-facing Markdown indexes/guides/optional sidecars, and (c) machine-only integrity metadata. The Markdown symbol map omits repeated SHA-256 strings; Verify/Join still validate their full values from the machine metadata. The simulated lookup path includes the relevant index chain and only the part(s) mapped to one symbol; its average is compared with a whole-source read. Dependencies beyond the indexed symbol are intentionally excluded and must be followed when a task requires them. Token values are rough lexical estimates, not exact counts for any model tokenizer.

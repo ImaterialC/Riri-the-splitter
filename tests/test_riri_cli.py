@@ -134,6 +134,7 @@ class ProfileStoreTests(unittest.TestCase):
             path = Path(folder) / "profiles.json"
             profiles = default_profiles()
             profiles[0]["extended_context"] = False
+            profiles[1]["extended_context"] = True
             save_store({"active_profile": 0, "profiles": profiles}, path)
             loaded = load_store(path)
             self.assertFalse(loaded["profiles"][0]["extended_context"])

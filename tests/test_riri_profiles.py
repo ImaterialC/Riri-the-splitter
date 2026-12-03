@@ -6,6 +6,16 @@ from riri_profiles import DEFAULT_PROFILE, normalize_profile
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
+    def test_new_profiles_default_to_compact_low_context(self) -> None:
+        profile = normalize_profile({}, 1)
+        self.assertFalse(profile["extended_context"])
+        self.assertEqual(profile["context_lines"], 0)
+
+    def test_existing_explicit_extended_preferences_are_preserved(self) -> None:
+        profile = normalize_profile({"extended_context": True, "context_lines": 12}, 1)
+        self.assertTrue(profile["extended_context"])
+        self.assertEqual(profile["context_lines"], 12)
+
     def test_new_profiles_keep_existing_grouped_default_and_disable_gitignore(self) -> None:
         profile = normalize_profile({}, 1)
         self.assertTrue(profile["group_multi_file_parts"])

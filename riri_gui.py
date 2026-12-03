@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+from datetime import datetime
 import subprocess
 import sys
 import threading
@@ -421,7 +422,10 @@ class RiriDashboard:
             variable=self.extended_context,
         )
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
-        self._tip(self.extended_context_check, "On: generate concise per-part context notes, manifest.json, and one README_AI.md with shared imports/constructor hints. Off: keep the compact symbol index and source parts only. Both modes retain byte-exact source parts and Verify/Join support.")
+        self._tip(
+            self.extended_context_check,
+            "Recommended off: generate a compact symbol index plus .riri-integrity.json for Riri's Verify/Join/Clean only. Do not load that JSON into AI context. On: additionally generate per-part context notes, manifest.json, and README_AI.md; read sidecars only when needed. Both modes retain byte-exact source parts.",
+        )
 
         self.group_parts_check = ttk.Checkbutton(
             output_options, text="Group multi-file results in subpart",
@@ -552,8 +556,16 @@ class RiriDashboard:
         self._log("Ready. Choose a project, review its settings, then select Estimate, Dry Run, or Split Now.")
 
     def _log(self, text: str) -> None:
+        # Each GUI event is one physical line. Escape embedded control characters
+        # rather than letting a path/error forge additional log entries.
+        safe_text = engine._sanitize_log_text(str(text).rstrip("\r\n"))
+        if safe_text.startswith("[20") and "] [" in safe_text[:40]:
+            rendered = safe_text
+        else:
+            stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            rendered = f"[{stamp}] [GUI] {safe_text}"
         self.log.configure(state="normal")
-        self.log.insert("end", text.rstrip("\n") + "\n")
+        self.log.insert("end", rendered + "\n")
         line_count = int(self.log.index("end-1c").split(".")[0])
         if line_count > MAX_LOG_LINES:
             self.log.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
