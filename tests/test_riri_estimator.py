@@ -76,6 +76,38 @@ class EstimateTests(unittest.TestCase):
             self.assertGreater(result["tokens"], 0)
             self.assertEqual(result["split_candidates"], 1)
 
+    def test_folder_scan_controls_change_file_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "source"
+            nested = root / "nested"
+            nested.mkdir(parents=True)
+            (root / "root.py").write_text("root = 1\n", encoding="utf-8")
+            (root / "root.log").write_text("root log\n", encoding="utf-8")
+            (nested / "child.py").write_text("child = 1\n", encoding="utf-8")
+            (nested / "child.log").write_text("child log\n", encoding="utf-8")
+
+            root_only_filtered = estimate_source(
+                root,
+                base / "output",
+                settings(include_subfolders=False, filter_extensions=True),
+            )
+            self.assertEqual(root_only_filtered["files"], 1)
+
+            root_only_all = estimate_source(
+                root,
+                base / "output",
+                settings(include_subfolders=False, filter_extensions=False),
+            )
+            self.assertEqual(root_only_all["files"], 2)
+
+            recursive_filtered = estimate_source(
+                root,
+                base / "output",
+                settings(include_subfolders=True, filter_extensions=True),
+            )
+            self.assertEqual(recursive_filtered["files"], 2)
+
     def test_directory_scan_skips_file_and_directory_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
