@@ -55,7 +55,8 @@ output/
 └── misora_part/
     ├── misora_part_001_....py
     ├── misora_part_002_....py
-    └── INDEX.md
+    ├── INDEX.md
+    └── .riri-integrity.json
 ~~~
 
 For a folder scan with more than one candidate source file, the per-source `*_part/` directories are grouped under `subpart/` when **Group multi-file results in subpart** is on. When it is off, the same directories are placed directly beneath the effective output parent. In both cases, the project-level index stays at the output parent and lists the actual relative paths:
@@ -66,23 +67,25 @@ output/
 ├── INDEX.md
 └── subpart/
     ├── alpha_part/
-    │   └── INDEX.md
+    │   ├── INDEX.md
+    │   └── .riri-integrity.json
     └── nested/
         └── beta_part/
-            └── INDEX.md
+            ├── INDEX.md
+            └── .riri-integrity.json
 ~~~
 
 There are only two index levels: each `*_part/INDEX.md` is the important source/part map; the output-root `INDEX.md` is a project overview for multi-file folder scans. The `subpart` container itself has no third index. Legacy `*.parts/` outputs remain recognizable to Verify/Join/Clean; new splits use `*_part/`.
 
-`INDEX.md` contains source and per-part full SHA-256 hashes, original line ranges, line counts, bytes, and estimated tokens. A bounded machine-readable integrity block is embedded inside the Markdown index so Verify, Join, caching, stale-output checks, force refresh, and safe Clean continue to work without a separate `manifest.json`.
+`INDEX.md` is the AI-facing navigation document. It contains source and per-part full SHA-256 hashes, original line ranges, line counts, bytes, estimated tokens, a symbol jump map, and a cross-part map. The machine-only `.riri-integrity.json` stores bounded data required by Verify, Join, caching, stale-output checks, force refresh, and safe Clean. It is deliberately separate from the Markdown index so its JSON payload is not consumed as AI context.
 
-Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. The root `.ai-code-splitter-root.json` is retained so Clean Output can verify that the selected output root belongs to Riri. The optional `.gitignore` setting is independent of the output mode and is off by default. A project-level `INDEX.md` is created only for folder scans with multiple candidate files; a single-file run does not create a redundant root index. The per-source compact index includes a searchable class/function map and a cross-part symbol map as well as SHA-256 integrity data.
+Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. Each generated source part folder contains its source parts, `INDEX.md`, and `.riri-integrity.json`. The root `.ai-code-splitter-root.json` is retained so Clean Output can verify that the selected output root belongs to Riri. The optional `.gitignore` setting is independent of the output mode and is off by default. A project-level `INDEX.md` is created only for folder scans with multiple candidate files; a single-file run does not create a redundant root index. The per-source compact index includes a searchable class/function map and a cross-part symbol map.
 
 ### On — extended V4 context pack
 
 Each `*_part` directory contains the source part files, concise `.context.md` notes, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. The index includes a full symbol jump map and a separate cross-part symbol map. Imports and constructor attributes are listed once in `README_AI.md`, rather than repeated across every sidecar. Sidecars contain concise scope/call-graph hints and short read-only neighboring excerpts. The machine manifest supports integrity and maintenance operations; AI contributors should not load it for routine navigation. In a multi-file scan, the `subpart/` container is controlled by the separate grouping checkbox.
 
-Existing profiles that predate the output-mode checkbox default to Extended V4 mode to preserve their previous behavior. Existing profiles also keep the historical grouped multi-file layout; optional Git ignore generation defaults off.
+New profiles now default to Compact output with zero neighboring context lines. The normal AI reading path is: project `INDEX.md` (folder scans only) → per-source `INDEX.md` → only the relevant source part(s). Do not load `.riri-integrity.json` or Extended `manifest.json` for routine AI analysis; these are Riri machine data. Context sidecars and `README_AI.md` are optional and should be opened only when a specific boundary or scope question needs them. Existing profiles with an explicitly saved Extended/Compact choice and context-line value retain those settings.
 
 ## Quick Estimate: file and per-part budgets
 
@@ -99,6 +102,11 @@ Estimates use a sample of up to 64 KiB per file. Larger files scale sampled line
 
 ## Project profiles
 
+### Split log and AI reading-cost report
+
+Split activity events use local timezone-aware timestamps and identify each phase (scan, decode, parse, atomize, partition, write, verify, publish), phase duration, per-file duration, and total run duration. The final report inventories every generated artifact with its path and actual byte size, totals the output footprint, and separates source-part token estimates from AI-facing Markdown and machine-only integrity files.
+
+The AI navigation simulation is a heuristic for a single symbol lookup: project index (when present) → per-source index → the part or parts mapped to that symbol. It reports a minimum/average/maximum across the symbols found in the index and compares that average with the estimated token count for reading the entire unsplit source. Optional context sidecars and README_AI costs are shown separately. It does not assume imports, callers, or external dependencies are already loaded, and it is not a billing/tokenizer guarantee. The inventory also reports the cost of reading every generated part and all AI-facing Markdown so users can see the deliberately expensive “read everything” path.
 The GUI provides five independent project profiles. Each stores its own profile name, source and output paths, output-subfolder setting, folder-scan controls, whether multi-file results use `subpart/`, optional `.gitignore` generation, split strategy, exact part count, line/byte/token budgets, thresholds, context lines, maximum file size, encoding, extensions, ignore patterns, sensitive-file option, force-refresh option, and output mode.
 
 Switching profiles preserves the current slot and loads the selected slot. Use **Save Profile** to persist the active slot immediately. Profiles are stored in the user configuration directory, outside the source project.

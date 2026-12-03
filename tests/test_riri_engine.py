@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -175,7 +174,9 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("## Symbol jump map", extended_index)
             self.assertIn("item_0", extended_index)
             self.assertNotIn("  - Source:", extended_index)
-            self.assertIn("Shared source context", (part_dirs[0] / "README_AI.md").read_text(encoding="utf-8"))
+            extended_readme = (part_dirs[0] / "README_AI.md").read_text(encoding="utf-8")
+            self.assertIn("Search `INDEX.md`", extended_readme)
+            self.assertIn("machine-only integrity data", extended_readme)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
             restored = base / "restored.py"
@@ -468,6 +469,43 @@ class EngineWorkflowTests(unittest.TestCase):
             ])
 
 
+    def test_split_log_reports_timestamp_elapsed_inventory_and_ai_route(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "large.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def operation_{i}():\n    return {i}\n\n" for i in range(40)),
+                encoding="utf-8",
+            )
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ])
+            self.assertEqual(code, 0)
+            contents = log.getvalue()
+            self.assertRegex(contents, r"\[20\d{2}-\d{2}-\d{2}T.*\] \[SPLIT\]")
+            self.assertIn("Split run finished in", contents)
+            self.assertIn("Output inventory:", contents)
+            self.assertIn("AI route for large.py", contents)
+            self.assertIn("Compare unsplit source", contents)
+            self.assertIn("machine-only / not for AI reading", contents)
+            self.assertIn("source parts=", contents)
+            self.assertIn("all AI-readable output=", contents)
+
+            part_dir = next(output.glob("*_part"))
+            summary = riri_engine._summarize_part_directory(part_dir)
+            route = riri_engine._simulate_ai_symbol_route(summary, 0)
+            self.assertGreater(summary["index_tokens"], 0)
+            self.assertGreater(summary["machine_bytes"], 0)
+            self.assertGreater(route["whole_source_tokens"], 0)
+            self.assertLessEqual(route["route_min"], route["route_average"])
+            self.assertLessEqual(route["route_average"], route["route_max"])
+
     def test_compact_output_supports_verify_join_cache_and_clean(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -534,7 +572,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse(part_dir.exists())
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
 
-    def test_compact_index_rejects_corrupted_embedded_metadata(self) -> None:
+    def test_compact_integrity_file_rejects_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "compact.py"
@@ -570,10 +608,6 @@ class EngineWorkflowTests(unittest.TestCase):
             ]), 0)
             part_dir = next(output.glob("*_part"))
             manifest = riri_engine.load_part_manifest(part_dir)
-            payload = json.dumps(
-                riri_engine._compact_manifest_payload(manifest),
-                ensure_ascii=False, separators=(",", ":"),
-            )
             index = riri_engine.render_compact_source_index({**manifest, "_legacy_embedded_metadata": True})
             (part_dir / riri_engine.COMPACT_METADATA).unlink()
             (part_dir / "INDEX.md").write_text(index, encoding="utf-8")

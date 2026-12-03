@@ -29,6 +29,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import tokenize
 import uuid
 from collections import defaultdict
@@ -1556,6 +1557,9 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
             return "Generated index was manually changed; stale output left untouched."
         if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
+        if not extended and (part_dir / COMPACT_METADATA).is_file():
+            if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
+                return "Compact integrity metadata was manually changed; stale output left untouched."
     except (OSError, UnicodeError, RuntimeError):
         return "Generated index/readme is missing or unreadable; stale output left untouched."
     actual = {p.name for p in part_dir.iterdir()}
@@ -1570,28 +1574,51 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
 
 def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
               progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+    started = time.perf_counter()
+
     def report(message: str) -> None:
         if progress:
             progress(message)
 
-    report("Reading source bytes.")
+    phase_name = "Start"
+    phase_started = started
+
+    def phase(name: str) -> None:
+        nonlocal phase_name, phase_started
+        now = time.perf_counter()
+        if phase_name != "Start":
+            report(f"[TIME] {phase_name}: {_format_elapsed(now - phase_started)}")
+        phase_name = name
+        phase_started = now
+        report(f"[PHASE] {name}")
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        now = time.perf_counter()
+        report(f"[TIME] {phase_name}: {_format_elapsed(now - phase_started)}")
+        result.setdefault("elapsed_seconds", now - started)
+        report(f"[TIME] Total file processing: {_format_elapsed(now - started)}")
+        return result
+
+    phase("Read source")
     try:
         size = source.stat().st_size
         if args.max_file_mb > 0 and size > args.max_file_mb * 1024 * 1024:
-            return {"status": "skipped", "source": str(source), "reason": f"file exceeds --max-file-mb ({size} bytes)"}
+            return finish({"status": "skipped", "source": str(source), "bytes": size,
+                           "reason": f"file exceeds --max-file-mb ({size} bytes)"})
         raw = source.read_bytes()
     except OSError as exc:
-        return {"status": "error", "source": str(source), "reason": f"read failed: {exc}"}
-    report("Checking file type and decoding source text.")
+        return finish({"status": "error", "source": str(source), "reason": f"read failed: {exc}"})
+    phase("Classify and decode")
     if _is_binary(raw):
-        return {"status": "skipped", "source": str(source), "reason": "binary file"}
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": "binary file"})
     if _looks_sensitive(source) and not args.include_sensitive:
-        return {"status": "skipped", "source": str(source), "reason": "sensitive filename (use --include-sensitive to opt in)"}
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw),
+                       "reason": "sensitive filename (use --include-sensitive to opt in)"})
     try:
         codec, bom, text = detect_encoding(raw, source, args.encoding)
     except ValueError as exc:
-        return {"status": "skipped", "source": str(source), "reason": str(exc)}
-    report("Counting physical lines and estimating tokens.")
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": str(exc)})
+    phase("Count lines and estimate tokens")
     lines = physical_lines(text)
     total_lines = len(lines)
     total_bytes = len(raw)
@@ -1603,12 +1630,15 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     )
     if not text:
         stale_note = _remove_stale_owned_parts(part_dir)
-        return {"status": "kept", "source": str(source), "reason": "empty file" + (f"; {stale_note}" if stale_note else "")}
+        return finish({"status": "kept", "source": str(source), "lines": 0, "bytes": total_bytes,
+                       "estimated_tokens": 0, "reason": "empty file" + (f"; {stale_note}" if stale_note else "")})
     if total_lines < args.threshold_lines and total_bytes < args.threshold_bytes and total_tokens <= args.max_tokens:
         stale_note = _remove_stale_owned_parts(part_dir)
-        return {"status": "kept", "source": str(source), "reason": "below split thresholds" + (f"; {stale_note}" if stale_note else "")}
+        return finish({"status": "kept", "source": str(source), "lines": total_lines, "bytes": total_bytes,
+                       "estimated_tokens": total_tokens,
+                       "reason": "below split thresholds" + (f"; {stale_note}" if stale_note else "")})
 
-    report("Checking source hash and output cache.")
+    phase("Check cache and source hash")
     source_sha = sha256_bytes(raw)
     extended_output = not getattr(args, "compact_output", False)
     config = {
@@ -1619,13 +1649,15 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     }
     config_sig = sha256_bytes(json.dumps(config, sort_keys=True).encode("utf-8"))
     if _part_dir_cache_valid(part_dir, source_sha, config_sig) and not args.force:
-        return {"status": "cached", "source": str(source), "parts": len(load_part_manifest(part_dir).get("parts", [])), "output": str(part_dir)}
+        cached_parts = len(load_part_manifest(part_dir).get("parts", []))
+        return finish({"status": "cached", "source": str(source), "parts": cached_parts, "output": str(part_dir),
+                       "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens})
 
-    report("Parsing source structure.")
+    phase("Parse source structure")
     analysis = analyse_source(text, source)
-    report("Building split atoms.")
+    phase("Build split atoms")
     atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens, lines=lines)
-    report(f"Planning parts from {len(atoms):,} atoms.")
+    phase(f"Plan parts from {len(atoms):,} atoms")
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
                             target_parts=getattr(args, "target_parts", None), progress=progress)
     if len(ranges) <= 1:
@@ -1640,7 +1672,9 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             )
         else:
             reason = "Fits configured part budgets; source remains whole."
-        return {"status": "kept", "source": str(source), "reason": reason + (f"; {stale_note}" if stale_note else "")}
+        return finish({"status": "kept", "source": str(source), "lines": total_lines,
+                       "bytes": total_bytes, "estimated_tokens": total_tokens,
+                       "reason": reason + (f"; {stale_note}" if stale_note else "")})
 
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
@@ -1650,7 +1684,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     parts: list[Part] = []
     manifest_parts: list[dict[str, Any]] = []
     try:
-        report(f"Writing {len(ranges):,} part(s).")
+        phase(f"Write {len(ranges):,} source part(s) and optional context")
         for part_no, (a0, a1, cut_before, cut_after) in enumerate(ranges, 1):
             report(f"Writing part {part_no:,}/{len(ranges):,}.")
             subset = atoms[a0:a1]
@@ -1694,7 +1728,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
 
         # Verify each staged part incrementally against the original source. Do
         # not concatenate all output files into another whole-file RAM buffer.
-        report("Verifying byte-exact reconstruction.")
+        phase("Verify byte-exact reconstruction")
         reconstruction_digest = hashlib.sha256()
         reconstructed_bytes = 0
         for part in parts:
@@ -1766,8 +1800,10 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
         else:
             _atomic_write(stage / COMPACT_METADATA, _serialize_compact_metadata(manifest).encode("utf-8"))
-        report("Publishing verified output directory.")
+        phase("Publish verified output directory")
         _replace_owned_directory(stage, part_dir, args.force)
+        report(f"[TIME] {phase_name}: {_format_elapsed(time.perf_counter() - phase_started)}")
+        report(f"[TIME] Total file processing: {_format_elapsed(time.perf_counter() - started)}")
     except Exception:
         try:
             shutil.rmtree(stage, ignore_errors=True)
@@ -1776,9 +1812,120 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         raise
     return {"status": "split", "source": str(source), "parts": len(parts), "output": str(part_dir),
             "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
+            "elapsed_seconds": time.perf_counter() - started,
             "parser": analysis.parser, "parse_status": analysis.parse_status,
             "warnings": sorted(set(warnings))}
 
+
+def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
+    """Inventory actual artifacts and estimate AI-facing token costs."""
+    manifest = load_part_manifest(part_dir)
+    parts_by_name = {item["filename"]: item for item in manifest.get("parts", [])}
+    contexts_by_name = {item.get("context_filename"): item for item in manifest.get("parts", []) if item.get("context_filename")}
+    artifacts: list[dict[str, Any]] = []
+    part_tokens_by_number: dict[int, int] = {}
+    context_tokens_by_number: dict[int, int] = {}
+    index_tokens = 0
+    readme_tokens = 0
+    context_tokens = 0
+    machine_bytes = 0
+    part_bytes = 0
+    part_tokens = 0
+    output_bytes = 0
+    for path in sorted(part_dir.iterdir(), key=lambda item: item.name.casefold()):
+        if not path.is_file() or path.is_symlink() or _is_junction(path):
+            continue
+        size = path.stat().st_size
+        output_bytes += size
+        token_count: Optional[int] = None
+        if path.name in parts_by_name:
+            item = parts_by_name[path.name]
+            token_count = int(item.get("est_tokens", 0))
+            part_tokens_by_number[int(item["number"])] = token_count
+            part_tokens += token_count
+            part_bytes += size
+            kind = "source part"
+        elif path.name in contexts_by_name:
+            item = contexts_by_name[path.name]
+            token_count = rough_tokens(_read_text_limited(path))
+            context_tokens_by_number[int(item["number"])] = token_count
+            context_tokens += token_count
+            kind = "optional context sidecar"
+        elif path.name == INDEX_MD:
+            token_count = rough_tokens(_read_text_limited(path))
+            index_tokens = token_count
+            kind = "AI navigation index"
+        elif path.name == README_AI:
+            token_count = rough_tokens(_read_text_limited(path))
+            readme_tokens = token_count
+            kind = "optional AI guide"
+        elif path.name in {SOURCE_MANIFEST, COMPACT_METADATA}:
+            machine_bytes += size
+            kind = "machine-only integrity metadata"
+        else:
+            kind = "additional output"
+        artifacts.append({"path": str(path), "name": path.name, "kind": kind, "bytes": size, "tokens": token_count})
+    return {
+        "manifest": manifest, "artifacts": artifacts, "output_bytes": output_bytes,
+        "part_bytes": part_bytes, "part_tokens": part_tokens,
+        "part_tokens_by_number": part_tokens_by_number,
+        "index_tokens": index_tokens, "context_tokens": context_tokens,
+        "context_tokens_by_number": context_tokens_by_number,
+        "readme_tokens": readme_tokens, "machine_bytes": machine_bytes,
+    }
+
+
+def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int) -> dict[str, Any]:
+    """Estimate project index -> source index -> code part(s) for a symbol lookup."""
+    manifest = summary["manifest"]
+    parts = manifest.get("parts", [])
+    tokens_by_number = summary["part_tokens_by_number"]
+    context_by_number = summary["context_tokens_by_number"]
+    index_chain = project_index_tokens + int(summary["index_tokens"])
+    routes: list[int] = []
+    context_routes: list[int] = []
+    symbol_count = 0
+    for symbol in manifest.get("symbols", []):
+        if symbol.get("kind") not in {"class", "function", "async_function"}:
+            continue
+        start = int(symbol.get("start_line", 0))
+        end = int(symbol.get("end_line", start))
+        if symbol.get("kind") == "class":
+            matching = [part for part in parts if int(part.get("start_line", 0)) <= start <= int(part.get("end_line", 0))]
+        else:
+            matching = [part for part in parts if not (int(part.get("end_line", 0)) < start or int(part.get("start_line", 0)) > end)]
+        numbers = sorted({int(part["number"]) for part in matching})
+        if not numbers:
+            continue
+        code_tokens = sum(tokens_by_number.get(number, 0) for number in numbers)
+        routes.append(index_chain + code_tokens)
+        context_routes.append(sum(context_by_number.get(number, 0) for number in numbers))
+        symbol_count += 1
+    if not routes and parts:
+        for part in parts:
+            number = int(part["number"])
+            routes.append(index_chain + tokens_by_number.get(number, int(part.get("est_tokens", 0))))
+            context_routes.append(context_by_number.get(number, 0))
+    average_route = (sum(routes) + len(routes) // 2) // len(routes) if routes else index_chain
+    baseline = int(manifest.get("source_estimated_tokens", 0))
+    saving = (1.0 - average_route / baseline) * 100.0 if baseline > 0 else 0.0
+    context_average = (sum(context_routes) + len(context_routes) // 2) // len(context_routes) if context_routes else 0
+    return {
+        "symbol_count": symbol_count or len(routes),
+        "route_min": min(routes) if routes else index_chain,
+        "route_average": average_route,
+        "route_max": max(routes) if routes else index_chain,
+        "whole_source_tokens": baseline, "saving_percent": saving,
+        "optional_context_average": context_average,
+        "readme_tokens": int(summary.get("readme_tokens", 0)),
+    }
+
+
+def _inventory_entry(path: Path, kind: str, tokens: Optional[int] = None) -> dict[str, Any]:
+    try:
+        return {"path": str(path), "name": path.name, "kind": kind, "bytes": path.stat().st_size, "tokens": tokens}
+    except OSError:
+        return {"path": str(path), "name": path.name, "kind": kind, "bytes": 0, "tokens": tokens}
 
 def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     """Create a full declaration map and a concise index of symbols crossing part boundaries."""
@@ -1868,8 +2015,6 @@ COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 def _compact_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
     """Return the machine-only data required by Verify/Join/cache/Clean."""
     if manifest.get("_legacy_embedded_metadata"):
-        # Keep the exact pre-migration schema so old Compact INDEX.md files
-        # can still pass Verify/Join/Clean without a rewrite.
         legacy = {
             key: manifest[key]
             for key in (
@@ -2155,27 +2300,35 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace,
     return sorted(files), target
 
 
-def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
-    lines = ["<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->", "# Riri Splitter — project index", "", f"Generated: {utc_now()}", "", "| Status | Source | Parts | Output / reason |", "|---|---|---:|---|"]
-    for r in results:
-        status = r.get("status", "unknown")
-        src = r.get("source", "?")
-        raw_output = r.get("output")
+def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
+    lines = [
+        "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->",
+        "# Riri Splitter — project index",
+        "",
+        f"Generated: {utc_now()}",
+        "",
+        "| Status | Source | Parts | Output / reason |",
+        "|---|---|---:|---|",
+    ]
+    for result in results:
+        status = result.get("status", "unknown")
+        source = result.get("source", "?")
+        raw_output = result.get("output")
         if raw_output:
             try:
                 output = Path(raw_output).resolve().relative_to(root.resolve()).as_posix()
             except (OSError, ValueError):
                 output = str(raw_output)
         else:
-            output = r.get("reason", "")
-        lines.append(f"| {status} | `{src}` | {r.get('parts', 0)} | `{output}` |")
+            output = result.get("reason", "")
+        lines.append(f"| {status} | `{source}` | {result.get('parts', 0)} | `{output}` |")
     lines.append("")
     payload = "\n".join(lines).encode("utf-8")
     index_path = root / INDEX_MD
     if not index_path.exists():
         try:
             _atomic_write_new(index_path, payload)
-            return
+            return index_path
         except FileExistsError:
             pass
     else:
@@ -2186,8 +2339,7 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
             existing = ""
         if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
             _atomic_write(index_path, payload)
-            return
-
+            return index_path
     fallback = root / "AI_SPLIT_INDEX.generated.md"
     if fallback.exists():
         try:
@@ -2197,95 +2349,170 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
             existing = ""
         if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
             _atomic_write(fallback, payload)
-            return
-
+            return fallback
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     for suffix in range(10000):
         extra = f"-{suffix}" if suffix else ""
         candidate = root / f"AI_SPLIT_INDEX.generated-{stamp}{extra}.md"
         try:
             _atomic_write_new(candidate, payload)
-            return
+            return candidate
         except FileExistsError:
             continue
     raise RuntimeError("Could not allocate a unique generated project-index filename.")
 
-
 def cmd_split(args: argparse.Namespace) -> int:
+    run_started = time.perf_counter()
+    wall_started = datetime.now().astimezone()
+    results: list[dict[str, Any]] = []
+    part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    output_artifacts: list[dict[str, Any]] = []
+    root_index_path: Path | None = None
     target = Path(args.target).expanduser().resolve()
+    _emit(f"Split started at {wall_started.isoformat(timespec='seconds')}", "SPLIT")
     if not target.exists():
-        print(f"[ERROR] Target does not exist: {target}")
+        _emit(f"Target does not exist: {target}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
         return 2
-    # Output is a user-selected parent directory. Per-source *_part folders
-    # are created beneath it; do not force an extra generic directory.
     output_root = Path(args.output).expanduser().resolve() if args.output else target.parent
+    mode = "Extended AI context" if not args.compact_output else "Compact index"
+    strategy = "Exact parts" if args.target_parts is not None else "Maximum budgets"
+    _emit(
+        f"Configuration: {strategy}; output={mode}; budgets={args.max_lines:,} lines / "
+        f"{_format_size(args.max_bytes)} / ~{args.max_tokens:,} estimated tokens; "
+        f"neighbor context={args.context_lines} lines; output root={output_root}",
+        "CONFIG",
+    )
     try:
-        print(f"[SCAN] Starting target scan: {target}", flush=True)
+        _emit(f"Starting target scan: {target}", "SCAN")
         files, input_root = collect_targets(
             target, output_root, args,
-            progress=lambda message: print(message, flush=True),
+            progress=lambda message: _emit(message, "SCAN"),
         )
         if not files:
-            print("[INFO] No supported text/source files found.", flush=True)
+            _emit("No supported source/text files found; no output was generated.", "RESULT")
+            _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}.", "RESULT")
             return 0
-        # Multi-file grouping is configurable; keep the historical grouped default.
         args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
-        # Disambiguate same-stem files in one source directory without adding a
-        # period/extension to their generated output directory names.
         stem_groups: dict[tuple[Path, str], list[Path]] = {}
         for source_path in files:
-            normalized_output_name = _source_part_dir_name(source_path).casefold()
-            stem_groups.setdefault((source_path.parent.resolve(), normalized_output_name), []).append(source_path.resolve())
+            normalized_name = _source_part_dir_name(source_path).casefold()
+            stem_groups.setdefault((source_path.parent.resolve(), normalized_name), []).append(source_path.resolve())
         args.duplicate_part_sources = {
-            source_path
-            for group in stem_groups.values() if len(group) > 1
-            for source_path in group
+            source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
-        print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}", flush=True)
+        _emit(f"Scan complete: {len(files):,} candidate file(s).", "SCAN")
         if args.dry_run:
             for path in files:
-                print(f"[DRY] {path}")
+                _emit(str(path), "DRY RUN")
+            _emit(f"Dry run complete in {_format_elapsed(time.perf_counter() - run_started)}; no files were written.", "RESULT")
             return 0
+        marker_path = output_root / ROOT_MARKER
+        marker_existed = marker_path.is_file()
         _ensure_output_root(output_root)
+        if marker_path.is_file():
+            _emit(f"Output ownership marker {'reused' if marker_existed else 'created'}: {marker_path}", "OUTPUT")
+        gitignore_path = output_root / ".gitignore"
+        gitignore_existed = gitignore_path.exists()
         if args.create_gitignore:
             _write_optional_gitignore(output_root)
-        results = []
         for file_number, path in enumerate(files, 1):
-            print(f"[FILE {file_number:,}/{len(files):,}] Starting: {path}", flush=True)
+            file_started = time.perf_counter()
+            _emit(f"File {file_number:,}/{len(files):,} — {path}", "FILE")
             try:
                 result = split_one(
                     path, output_root, input_root, args,
-                    progress=lambda message: print(f"  [PROGRESS] {message}", flush=True),
+                    progress=lambda message: _emit(message, "PROGRESS"),
                 )
             except Exception as exc:
                 result = {"status": "error", "source": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+            result.setdefault("elapsed_seconds", time.perf_counter() - file_started)
             results.append(result)
-            status = result["status"].upper()
-            msg = result.get("output") or result.get("reason", "")
-            print(f"[{status}] {path} — {msg}", flush=True)
+            status = str(result.get("status", "unknown")).upper()
+            message = result.get("output") or result.get("reason", "")
+            _emit(f"{status}: {path} — {message} ({_format_elapsed(result['elapsed_seconds'])})", status)
             for warning in result.get("warnings", []):
-                print(f"  [WARN] {warning}", flush=True)
+                _emit(str(warning), "WARN")
         if target.is_dir() and len(files) > 1:
-            _write_root_index(output_root, results)
-        counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
-        print("\n[SUMMARY] " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-        if target.is_dir() and len(files) > 1:
-            print(f"[INDEX] Project overview: {output_root / INDEX_MD}")
-        elif len(files) == 1:
-            part_index = _source_part_dir(
-                output_root, files[0], input_root,
-                group_parts=bool(getattr(args, "group_parts", False)),
-                duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
-            ) / INDEX_MD
-            if part_index.is_file():
-                print(f"[INDEX] Source map: {part_index}")
-            else:
-                print("[INDEX] No part index generated because the source was kept whole or skipped.")
-        return 1 if any(x["status"] == "error" for x in results) else 0
+            root_index_path = _write_root_index(output_root, results)
+            _emit(f"Project navigation index: {root_index_path}", "OUTPUT")
+        for result in results:
+            if result.get("status") not in {"split", "cached"} or not result.get("output"):
+                continue
+            part_dir = Path(result["output"])
+            try:
+                summary = _summarize_part_directory(part_dir)
+                result["artifact_summary"] = summary
+                part_summaries.append((result, summary))
+                output_artifacts.extend(summary["artifacts"])
+            except (OSError, RuntimeError, ValueError) as exc:
+                _emit(f"Could not inventory output {part_dir}: {exc}", "WARN")
+        if marker_path.is_file():
+            output_artifacts.append(_inventory_entry(marker_path, "machine-only ownership marker"))
+        if root_index_path and root_index_path.is_file():
+            try:
+                root_index_tokens = rough_tokens(_read_text_limited(root_index_path))
+            except (OSError, UnicodeError, RuntimeError):
+                root_index_tokens = 0
+            output_artifacts.append(_inventory_entry(root_index_path, "project navigation index", root_index_tokens))
+        if args.create_gitignore and not gitignore_existed and gitignore_path.is_file():
+            output_artifacts.append(_inventory_entry(gitignore_path, "optional Git ignore rules"))
+        output_bytes = sum(int(item.get("bytes", 0)) for item in output_artifacts)
+        machine_bytes = sum(int(item.get("bytes", 0)) for item in output_artifacts if "machine-only" in str(item.get("kind", "")))
+        known_source_bytes = sum(int(result.get("bytes", 0)) for result in results if result.get("bytes") is not None)
+        known_source_tokens = sum(int(result.get("estimated_tokens", 0)) for result in results if result.get("estimated_tokens") is not None)
+        part_tokens_total = sum(summary["part_tokens"] for _result, summary in part_summaries)
+        markdown_tokens_total = sum(
+            int(item.get("tokens") or 0) for item in output_artifacts
+            if item.get("kind") in {"AI navigation index", "optional context sidecar", "optional AI guide", "project navigation index"}
+        )
+        counts = {status: sum(1 for item in results if item.get("status") == status) for status in sorted({str(item.get("status", "unknown")) for item in results})}
+        _emit("Output inventory:", "FILES")
+        for item in output_artifacts:
+            token_text = f"~{int(item['tokens']):,} heuristic tokens" if item.get("tokens") is not None else "machine-only / not for AI reading"
+            _emit(f"{item['path']} | {_format_size(int(item['bytes']))} | {item['kind']} | {token_text}", "FILE OUT")
+        _emit(
+            "Result: " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+            + f"; parts={sum(int(item.get('parts', 0)) for item in results):,}; source={_format_size(known_source_bytes)} "
+            + f"(~{known_source_tokens:,} estimated tokens); output inventory={_format_size(output_bytes)} "
+            + f"({len(output_artifacts):,} files); source parts=~{part_tokens_total:,} tokens; "
+            + f"AI-facing Markdown=~{markdown_tokens_total:,} tokens; all AI-readable output=~{part_tokens_total + markdown_tokens_total:,} tokens; "
+            + f"machine metadata={_format_size(machine_bytes)} (excluded from AI route).",
+            "RESULT",
+        )
+        root_tokens = 0
+        if root_index_path and root_index_path.is_file():
+            root_tokens = next((int(item.get("tokens") or 0) for item in output_artifacts if item.get("path") == str(root_index_path)), 0)
+        for result, summary in part_summaries:
+            route = _simulate_ai_symbol_route(summary, root_tokens)
+            source_label = str(result.get("source", result.get("output", "source")))
+            _emit(
+                f"AI route for {source_label}: project INDEX ~{root_tokens:,} + source INDEX ~{summary['index_tokens']:,} + "
+                f"required code parts ~{route['route_min'] - root_tokens - summary['index_tokens']:,}–"
+                f"{route['route_max'] - root_tokens - summary['index_tokens']:,} tokens; average route ~{route['route_average']:,} "
+                f"tokens across {route['symbol_count']:,} symbol lookups.",
+                "AI ROUTE",
+            )
+            if route["whole_source_tokens"]:
+                _emit(
+                    f"Compare unsplit source ~{route['whole_source_tokens']:,} tokens; estimated saving "
+                    f"{route['saving_percent']:.1f}% for one symbol lookup (before dependency reads).",
+                    "AI ROUTE",
+                )
+            if summary["context_tokens"]:
+                _emit(
+                    f"Optional context sidecar adds ~{route['optional_context_average']:,} tokens on average for a symbol lookup; "
+                    f"README_AI.md adds ~{route['readme_tokens']:,} tokens once. These are not included in the default route.",
+                    "AI ROUTE",
+                )
+        _emit("Navigation rule: read project INDEX (when present), then the selected source INDEX, then only linked code part(s). Do not open manifest.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
+        elapsed = time.perf_counter() - run_started
+        _emit(f"Split run finished in {_format_elapsed(elapsed)}. Output root: {output_root}", "RESULT")
+        return 1 if any(item.get("status") == "error" for item in results) else 0
     except Exception as exc:
-        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        _emit(f"{type(exc).__name__}: {exc}", "ERROR")
+        _emit(f"Run failed after {_format_elapsed(time.perf_counter() - run_started)}; check the preceding phase for the failure point.", "RESULT")
         return 2
-
 
 def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
