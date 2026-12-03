@@ -36,6 +36,8 @@ class RiriDashboard:
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.busy = False
         self.output_is_auto = True
+        self.loading_profile = False
+        self.updating_output = False
 
         self.status = tk.StringVar(value="Ready. Choose a project profile and review its settings.")
         self.profile_name = tk.StringVar()
@@ -67,10 +69,12 @@ class RiriDashboard:
         self.action_buttons: list[ttk.Button] = []
 
         self._build()
+        self.source.trace_add("write", self._source_changed)
+        self.output.trace_add("write", self._output_changed)
         self._load_profile(self.active_profile)
         if dropped_path:
-            self.source.set(dropped_path)
             self.output_is_auto = True
+            self.source.set(dropped_path)
             self._update_default_output()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(100, self._drain_messages)
@@ -107,7 +111,7 @@ class RiriDashboard:
         self._build_log(outer)
 
         footer = ttk.Frame(outer)
-        footer.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        footer.grid(row=7, column=0, sticky="ew", pady=(6, 0))
         ttk.Label(footer, textvariable=self.status).pack(side="left", fill="x", expand=True)
         ttk.Label(footer, text="Python 3.10+ | Standard library only").pack(side="right")
 
@@ -260,6 +264,7 @@ class RiriDashboard:
         self.log.configure(state="disabled")
 
     def _load_profile(self, index: int) -> None:
+        self.loading_profile = True
         profile = self.profiles[index]
         self.active_profile = index
         self.profile_name.set(profile["name"])
@@ -281,6 +286,9 @@ class RiriDashboard:
         self.include_sensitive.set(profile["include_sensitive"])
         self.force.set(profile["force"])
         if self.source.get() and not self.output.get():
+            self._update_default_output()
+        self.loading_profile = False
+        if self.output_is_auto and self.source.get():
             self._update_default_output()
         self._update_strategy()
         self._update_profile_buttons()
@@ -342,6 +350,14 @@ class RiriDashboard:
             self._log(f"[WARN] Could not persist active profile selection: {exc}")
         self.status.set(f"Loaded {self.profiles[index]['name']}.")
 
+    def _source_changed(self, *_args: Any) -> None:
+        if not self.loading_profile and self.output_is_auto:
+            self._update_default_output()
+
+    def _output_changed(self, *_args: Any) -> None:
+        if not self.loading_profile and not self.updating_output:
+            self.output_is_auto = False
+
     def _browse_file(self) -> None:
         chosen = filedialog.askopenfilename(title="Choose a source file")
         if chosen:
@@ -368,7 +384,9 @@ class RiriDashboard:
             return
         path = Path(raw).expanduser()
         base = path.parent if path.is_file() or path.suffix else path
+        self.updating_output = True
         self.output.set(str(base / ".riri_output"))
+        self.updating_output = False
 
     def _update_strategy(self) -> None:
         self.parts_entry.configure(state="normal" if self.strategy.get() == "exact_parts" else "disabled")

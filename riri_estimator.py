@@ -87,6 +87,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     skipped_binary = 0
     skipped_large = 0
     total_bytes = 0
+    split_source_bytes = 0
     total_lines = 0
     total_tokens = 0
     total_parts = 0
@@ -126,7 +127,6 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             or tokens > max_tokens
         )
         if not should_split:
-            total_parts += 1
             continue
 
         parts = max(
@@ -137,11 +137,12 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         if exact_parts:
             parts = max(parts, target_parts)
         split_candidates += 1
+        split_source_bytes += size
         total_parts += max(2, parts)
 
     source_mb = total_bytes / (1024 * 1024)
     metadata_bytes = total_parts * max(1024, int(settings["context_lines"]) * 160) + files * 12 * 1024
-    output_mb = (total_bytes + metadata_bytes) / (1024 * 1024)
+    output_mb = (split_source_bytes + metadata_bytes) / (1024 * 1024)
     time_min = 0.25 + source_mb * 0.12 + files * 0.002 + total_parts * 0.008
     time_max = max(time_min + 0.4, 0.60 + source_mb * 0.42 + files * 0.008 + total_parts * 0.025)
     return {
