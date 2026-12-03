@@ -415,7 +415,7 @@ class RiriDashboard:
         }
         for key, (heading, width) in headings.items():
             self.estimate_tree.heading(key, text=heading)
-            self.estimate_tree.column(key, width=width, minwidth=65, stretch=key in {"item", "limit", "confidence"})
+            self.estimate_tree.column(key, width=width, minwidth=65, stretch=key in {"status", "limit", "confidence"})
         yscroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.estimate_tree.yview)
         xscroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.estimate_tree.xview)
         self.estimate_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
@@ -842,7 +842,7 @@ class RiriDashboard:
         self.estimate_note.set(
             result.get("sampling_note", "")
             + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
-            + " L/S/T counts show the independent minimum imposed by Lines, Size, and Tokens. "
+            + " The budget column shows independent minimum part counts for Lines, Size, and Tokens. "
             + "Part rows are balanced projections; the actual AST/semantic partition can move boundaries."
         )
         if self.estimate_tree is not None:
@@ -865,7 +865,7 @@ class RiriDashboard:
                         f"{file_item.get('lines', 0):,}",
                         f"{file_item.get('bytes', 0):,}",
                         f"~{file_item.get('tokens', 0):,}",
-                        f"L{required.get('lines', 1)} / S{required.get('size', 1)} / T{required.get('tokens', 1)} · {driver}",
+                        f"Lines {required.get('lines', 1)} / Size {required.get('size', 1)} / Tokens {required.get('tokens', 1)} · {driver}",
                         estimate_basis,
                     ),
                     tags=("infeasible",) if file_item.get("status") == "infeasible" else (("kept",) if file_item.get("status") == "kept" else ("file",)),
