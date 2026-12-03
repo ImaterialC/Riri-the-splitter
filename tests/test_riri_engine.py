@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import riri_engine
+
+
+class EngineWorkflowTests(unittest.TestCase):
+    def test_split_verify_and_join_preserve_original_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = ("def item_{}():\n    return {}\n\n".format(i, i) for i in range(24))
+            source_bytes = "".join(original).encode("utf-8")
+            source.write_bytes(source_bytes)
+
+            split_code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(split_code, 0)
+            part_dirs = list(output.glob("*.parts"))
+            self.assertEqual(len(part_dirs), 1)
+
+            self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
+            restored = base / "restored.py"
+            self.assertEqual(
+                riri_engine.main(["join", str(part_dirs[0]), "--output", str(restored)]),
+                0,
+            )
+            self.assertEqual(restored.read_bytes(), source_bytes)
+
+    def test_cli_rejects_invalid_budgets_before_processing(self) -> None:
+        with self.assertRaises(SystemExit):
+            riri_engine.build_parser().parse_args([
+                "split", "source.py", "--max-lines", "0",
+            ])
+        with self.assertRaises(SystemExit):
+            riri_engine.build_parser().parse_args([
+                "split", "source.py", "--max-file-mb", "nan",
+            ])
+
+
+if __name__ == "__main__":
+    unittest.main()
