@@ -287,14 +287,17 @@ class RiriDashboard:
 
 
     def _build_settings(self, parent: ttk.Frame) -> None:
-        columns = ttk.Frame(parent)
-        columns.grid(row=3, column=0, sticky="ew", pady=(0, 8))
-        columns.columnconfigure(0, weight=3)
-        columns.columnconfigure(1, weight=2)
+        settings = ttk.Notebook(parent)
+        settings.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        self.settings_notebook = settings
 
-        split = ttk.LabelFrame(columns, text="Split", padding=4)
+        split = ttk.Frame(settings, padding=6)
+        options = ttk.Frame(settings, padding=6)
         self.split_panel = split
-        split.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.options_panel = options
+        settings.add(split, text="Split")
+        settings.add(options, text="Options")
+
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
 
@@ -326,7 +329,6 @@ class RiriDashboard:
             ("Split threshold (lines)", self.threshold_lines, 3, 2, "Minimum file line count that triggers a split attempt. A threshold alone does not force parts when all maximum budgets still fit."),
             ("Split threshold (KB)", self.threshold_bytes_kb, 4, 0, "Minimum source file size that triggers a split attempt. A threshold alone does not force a split when all budgets fit."),
             ("Context lines", self.context_lines, 4, 2, "Number of neighboring source lines included in each optional V4 context sidecar. It does not change the source-part bytes."),
-            ("Maximum file size (MB; 0 = off)", self.max_file_mb, 5, 0, "Files larger than this limit are skipped before reading. Set 0 to disable this safety limit."),
         ]
         for label, variable, row, col, tip in split_fields:
             label_widget = ttk.Label(split, text=label)
@@ -336,81 +338,80 @@ class RiriDashboard:
             self._tip(label_widget, tip)
             self._tip(entry, tip)
 
-        scan = ttk.LabelFrame(columns, text="Options", padding=4)
-        self.scan_panel = scan
-        scan.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        options.columnconfigure(0, weight=1)
+        options.columnconfigure(1, weight=1)
+
+        scan = ttk.LabelFrame(options, text="Scanning", padding=6)
+        scan.grid(row=0, column=0, sticky="new", padx=(0, 6), pady=(0, 6))
         scan.columnconfigure(1, weight=1)
+
         encoding_label = ttk.Label(scan, text="Encoding")
         encoding_label.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
         self.encoding_entry = ttk.Entry(scan, textvariable=self.encoding)
-        self.encoding_entry.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
+        self.encoding_entry.grid(row=0, column=1, sticky="ew", pady=4)
         encoding_help = ttk.Label(scan, text="auto, utf-8, cp932, etc.")
-        encoding_help.grid(row=1, column=1, columnspan=2, sticky="w")
+        encoding_help.grid(row=1, column=1, sticky="w")
         encoding_tip = "Encoding used to decode source text for parsing. Auto mode detects supported BOMs and safe UTF-8 cases; set a codec such as cp932 when your project requires it."
         self._tip(encoding_label, encoding_tip)
         self._tip(self.encoding_entry, encoding_tip)
+
         ignore_label = ttk.Label(scan, text="Ignore patterns")
-        ignore_label.grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        ignore_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
         self.ignore_entry = ttk.Entry(scan, textvariable=self.ignore_patterns)
-        self.ignore_entry.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+        self.ignore_entry.grid(row=2, column=1, sticky="ew", pady=4)
+        ttk.Label(scan, text="Comma-separated file or folder patterns.").grid(row=3, column=1, sticky="w")
         ignore_tip = "Comma-separated file or folder glob patterns to exclude from scans, such as tests/*,*.log, or generated."
         self._tip(ignore_label, ignore_tip)
         self._tip(self.ignore_entry, ignore_tip)
-        ttk.Label(scan, text="Comma-separated file or folder patterns.").grid(row=5, column=1, columnspan=2, sticky="w")
+
+        safety = ttk.LabelFrame(options, text="Safety", padding=6)
+        safety.grid(row=0, column=1, sticky="new", padx=(6, 0), pady=(0, 6))
+        safety.columnconfigure(1, weight=1)
+        max_file_label = ttk.Label(safety, text="Maximum file size (MB; 0 = off)")
+        max_file_label.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=12)
+        max_file_entry.grid(row=0, column=1, sticky="w", pady=4)
+        max_file_tip = "Files larger than this limit are skipped before reading. Set 0 to disable this safety limit."
+        self._tip(max_file_label, max_file_tip)
+        self._tip(max_file_entry, max_file_tip)
         self.include_sensitive_check = ttk.Checkbutton(
-            scan, text="Include sensitive filenames (may copy secrets)",
+            safety, text="Include sensitive filenames (may copy secrets)",
             variable=self.include_sensitive,
         )
-        self.include_sensitive_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 3))
+        self.include_sensitive_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 3))
         self._tip(self.include_sensitive_check, "Allow source files with sensitive filenames such as .env or credential files. This can copy API keys, tokens, passwords, and other secrets into the generated output. Keep off unless you have reviewed the files.")
         self.force_check = ttk.Checkbutton(
-            scan, text="Force refresh existing Riri output",
+            safety, text="Force refresh existing Riri output",
             variable=self.force,
         )
-        self.force_check.grid(row=7, column=0, columnspan=3, sticky="w", pady=3)
+        self.force_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
         self._tip(self.force_check, "Refresh an existing Riri-owned part directory. Existing results with manual edits or extra files are backed up and preserved rather than silently deleted.")
+
+        output_options = ttk.LabelFrame(options, text="Output", padding=6)
+        output_options.grid(row=1, column=0, columnspan=2, sticky="ew")
+        for column in range(3):
+            output_options.columnconfigure(column, weight=1)
+
         self.extended_context_check = ttk.Checkbutton(
-            scan, text="Generate extended AI context (V4)",
+            output_options, text="Generate extended AI context (V4)",
             variable=self.extended_context,
         )
-        self.extended_context_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 1))
+        self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
         self._tip(self.extended_context_check, "On: generate concise per-part context notes, manifest.json, and one README_AI.md with shared imports/constructor hints. Off: keep the compact symbol index and source parts only. Both modes retain byte-exact source parts and Verify/Join support.")
-        output_options = ttk.Frame(scan)
-        output_options.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+
         self.group_parts_check = ttk.Checkbutton(
             output_options, text="Group multi-file results in subpart",
             variable=self.group_multi_file_parts,
         )
-        self.group_parts_check.pack(side="left", padx=(0, 12))
+        self.group_parts_check.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=3)
         self._tip(self.group_parts_check, "On: collect per-source _part folders under one subpart/ container for multi-file folder scans. Off: put them directly under the effective Output folder. This setting does not affect the separate Use subfolder option.")
+
         self.gitignore_check = ttk.Checkbutton(
             output_options, text="Create optional .gitignore",
             variable=self.create_gitignore,
         )
-        self.gitignore_check.pack(side="left")
+        self.gitignore_check.grid(row=0, column=2, sticky="w", pady=3)
         self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
-
-        self.advanced_button = ttk.Button(
-            columns, text="Advanced options  ▸", command=self._toggle_advanced, width=20
-        )
-        self.advanced_button.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
-        self.advanced_open = False
-        scan.grid_remove()
-        split.grid_configure(columnspan=2, padx=0)
-
-
-    def _toggle_advanced(self) -> None:
-        if self.advanced_open:
-            self.scan_panel.grid_remove()
-            self.split_panel.grid_configure(columnspan=2, padx=0)
-            self.advanced_button.configure(text="Advanced options  ▸")
-            self.advanced_open = False
-        else:
-            self.scan_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-            self.split_panel.grid_configure(columnspan=1, padx=(0, 6))
-            self.advanced_button.configure(text="Advanced options  ▾")
-            self.advanced_open = True
-
 
     def _build_details(self, parent: ttk.Frame) -> None:
         self.details_header = ttk.Frame(parent)
