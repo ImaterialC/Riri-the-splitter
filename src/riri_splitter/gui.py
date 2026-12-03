@@ -1336,8 +1336,8 @@ class RiriDashboard:
         # File dialogs accept a suggested path and can fall back when it does
         # not exist. Do not synchronously stat network/removable paths here.
         try:
-            base = Path(normalize_path_text(self.output.get())).expanduser()
-            return str(base) if str(base) else str(Path.home())
+            base_text = normalize_path_text(self.output.get())
+            return str(Path(base_text).expanduser()) if base_text else str(Path.home())
         except (OSError, ValueError):
             return str(Path.home())
 

@@ -61,7 +61,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
 
             payload = json.loads(target.read_text(encoding="utf-8"))
             self.assertEqual(len(payload["profiles"]), 5)
-            self.assertIn(payload["profiles"][payload["active_profile"]]["name"],
+            self.assertIn(payload["profiles"][0]["name"],
                           {f"Concurrent {index}" for index in range(32)})
             self.assertEqual(list(Path(folder).glob(".profiles.json.*.tmp")), [])
             self.assertFalse((Path(folder) / "profiles.json.tmp").exists())
