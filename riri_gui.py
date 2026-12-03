@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
+import riri_engine as engine
 from riri_estimator import estimate_source
 from riri_dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
 from riri_profiles import PROFILE_COUNT, load_store, save_store
@@ -22,6 +23,7 @@ from riri_version import VERSION
 APP_DIR = Path(__file__).resolve().parent
 ENGINE_FILE = APP_DIR / "riri_engine.py"
 MAX_LOG_LINES = 3000
+DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(engine.SUPPORTED_EXTENSIONS))
 
 
 class ToolTip:
@@ -116,7 +118,7 @@ class RiriDashboard:
         self.context_lines = tk.StringVar()
         self.max_file_mb = tk.StringVar()
         self.encoding = tk.StringVar()
-        self.extensions = tk.StringVar()
+        self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS_TEXT)
         self.ignore_patterns = tk.StringVar()
         self.include_sensitive = tk.BooleanVar()
         self.force = tk.BooleanVar()
@@ -171,31 +173,49 @@ class RiriDashboard:
         outer = ttk.Frame(self.root, padding=4)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(6, weight=1)
+        outer.rowconfigure(1, weight=1)
 
         header = ttk.Frame(outer)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         ttk.Label(header, text="Riri Splitter", style="Header.TLabel").pack(side="left")
-        ttk.Label(
-            header,
-            text="Project workspace",
-        ).pack(side="left", padx=10, pady=(5, 0))
+        ttk.Label(header, text="Project workspace").pack(side="left", padx=10, pady=(5, 0))
         ttk.Label(header, text=f"v{VERSION}").pack(side="right", pady=(5, 0))
 
-        self._build_profiles(outer)
-        self._build_paths(outer)
-        self._build_settings(outer)
-        self._build_actions(outer)
-        self._build_details(outer)
+        self.main_notebook = ttk.Notebook(outer)
+        self.main_notebook.grid(row=1, column=0, sticky="nsew")
+
+        self.project_tab = ttk.Frame(self.main_notebook, padding=4)
+        self.estimate_tab = ttk.Frame(self.main_notebook, padding=4)
+        self.log_tab = ttk.Frame(self.main_notebook, padding=4)
+        self.main_notebook.add(self.project_tab, text="Project")
+        self.main_notebook.add(self.estimate_tab, text="Estimate")
+        self.main_notebook.add(self.log_tab, text="Log")
+
+        self.project_tab.columnconfigure(0, weight=1)
+        self._build_profiles(self.project_tab)
+        self._build_paths(self.project_tab)
+        self._build_settings(self.project_tab)
+        self._build_actions(self.project_tab)
+        self._build_estimate(self.estimate_tab)
+        self._build_log(self.log_tab)
 
         footer = ttk.Frame(outer)
-        footer.grid(row=7, column=0, sticky="ew", pady=(2, 0))
+        footer.grid(row=2, column=0, sticky="ew", pady=(2, 0))
         ttk.Label(footer, textvariable=self.status).pack(side="left", fill="x", expand=True)
         ttk.Label(footer, text="Python 3.10+ | Standard library only").pack(side="right")
 
+    def _select_main_tab(self, tab: str) -> None:
+        pages = {
+            "project": self.project_tab,
+            "estimate": self.estimate_tab,
+            "log": self.log_tab,
+        }
+        self.main_notebook.select(pages[tab])
+
+
     def _build_profiles(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="Projects", padding=2)
-        box.grid(row=1, column=0, sticky="ew", pady=(0, 3))
+        box.grid(row=0, column=0, sticky="ew", pady=(0, 3))
 
         preset_row = ttk.Frame(box)
         preset_row.pack(fill="x")
@@ -222,7 +242,7 @@ class RiriDashboard:
 
     def _build_paths(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="Project Folders", padding=3)
-        box.grid(row=2, column=0, sticky="ew", pady=(0, 3))
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 3))
         box.columnconfigure(1, weight=3)
         box.columnconfigure(6, weight=1)
 
@@ -257,10 +277,10 @@ class RiriDashboard:
             command=self._source_options_changed,
         )
         self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(4, 3), pady=2)
-        self._tip(self.filter_extensions_check, "On: include only the extensions listed beside this checkbox (blank uses Riri's supported defaults). Off: include all non-binary files.")
-        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=16)
+        self._tip(self.filter_extensions_check, "On: include only the extensions listed in the field. New profiles and older profiles with an empty list are populated automatically from the engine-supported extensions. Off: include all non-binary files.")
+        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=22)
         self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(3, 0), pady=2)
-        self._tip(self.extensions_entry, "Comma-separated extensions such as .py,.md,.json. This field is used only when Target extensions is enabled.")
+        self._tip(self.extensions_entry, "Editable comma-separated extension allowlist. Empty saved values are automatically filled with the complete SUPPORTED_EXTENSIONS list from riri_engine. The list is horizontally scrollable; use Ctrl+A to replace it. This field is used only when Extensions is enabled.")
 
         ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
         self.output_entry = ttk.Entry(box, textvariable=self.output, width=30)
@@ -289,7 +309,7 @@ class RiriDashboard:
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         settings = ttk.Notebook(parent)
-        settings.grid(row=3, column=0, sticky="ew", pady=(0, 5))
+        settings.grid(row=2, column=0, sticky="ew", pady=(0, 5))
         self.settings_notebook = settings
 
         split = ttk.Frame(settings, padding=4)
@@ -321,7 +341,7 @@ class RiriDashboard:
         self._tip(exact_radio, "Request the same number of parts for every eligible source file. The request can be impossible when any per-part budget requires more parts.")
         self.parts_label = ttk.Label(strategy_row, text="Count")
         self.parts_label.pack(side="left", padx=(10, 4))
-        self.parts_entry = ttk.Entry(strategy_row, textvariable=self.target_parts, width=7)
+        self.parts_entry = ttk.Entry(strategy_row, textvariable=self.target_parts, width=6)
         self.parts_entry.pack(side="left")
         self._tip(self.parts_label, "Exact part count per eligible source file. Available only with Exact parts per file.")
         self._tip(self.parts_entry, "Number of parts per eligible source file in Exact parts mode. Quick Estimate warns when this is below the minimum imposed by the budgets.")
@@ -336,8 +356,8 @@ class RiriDashboard:
         for label, variable, row, col, tip in split_fields:
             label_widget = ttk.Label(split, text=label)
             label_widget.grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
-            entry = ttk.Entry(split, textvariable=variable, width=12)
-            entry.grid(row=row, column=col + 1, sticky="ew", padx=(0, 8), pady=2)
+            entry = ttk.Entry(split, textvariable=variable, width=8)
+            entry.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=2)
             self._tip(label_widget, tip)
             self._tip(entry, tip)
 
@@ -372,7 +392,7 @@ class RiriDashboard:
         safety.columnconfigure(1, weight=1)
         max_file_label = ttk.Label(safety, text="Maximum file size (MB; 0 = off)")
         max_file_label.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
-        max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=12)
+        max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=8)
         max_file_entry.grid(row=0, column=1, sticky="w", pady=2)
         max_file_tip = "Files larger than this limit are skipped before reading. Set 0 to disable this safety limit."
         self._tip(max_file_label, max_file_tip)
@@ -416,64 +436,8 @@ class RiriDashboard:
         self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
         self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
 
-    def _fit_settings_tab(self, _event: Any = None) -> None:
-        """Fit the settings notebook to the selected tab, not the tallest tab."""
-        try:
-            self.root.update_idletasks()
-            selected_path = self.settings_notebook.select()
-            if not selected_path:
-                return
-            selected = self.root.nametowidget(selected_path)
-            pages = [self.root.nametowidget(path) for path in self.settings_notebook.tabs()]
-            if not hasattr(self, "_settings_tab_chrome"):
-                natural_height = self.settings_notebook.winfo_reqheight()
-                tallest_page = max((page.winfo_reqheight() for page in pages), default=0)
-                self._settings_tab_chrome = max(0, natural_height - tallest_page)
-            target_height = selected.winfo_reqheight() + self._settings_tab_chrome
-            self.settings_notebook.configure(height=max(1, target_height))
-        except tk.TclError:
-            # The root may be closing while a queued tab-change callback is running.
-            return
-
-    def _build_details(self, parent: ttk.Frame) -> None:
-        self.details_header = ttk.Frame(parent)
-        self.details_header.grid(row=5, column=0, sticky="ew", pady=(0, 1))
-        self.details_button = ttk.Button(
-            self.details_header, text="Details  ▸", command=self._toggle_details, width=12
-        )
-        self.details_button.pack(side="left")
-        ttk.Label(
-            self.details_header, text="Optional · Estimate / Activity",
-            foreground="#666666",
-        ).pack(side="left", padx=6)
-        self.details_host = ttk.Frame(parent)
-        self.details_host.grid(row=6, column=0, sticky="nsew")
-        self.details_notebook = ttk.Notebook(self.details_host)
-        self.details_notebook.pack(fill="both", expand=True)
-        self._build_estimate(self.details_notebook)
-        self._build_log(self.details_notebook)
-        self.details_host.grid_remove()
-        self.details_open = False
-
-    def _toggle_details(self) -> None:
-        if self.details_open:
-            self.details_host.grid_remove()
-            self.details_button.configure(text="Details  ▸")
-            self.details_open = False
-        else:
-            self.details_host.grid()
-            self.details_button.configure(text="Details  ▾")
-            self.details_open = True
-
-    def _show_details_tab(self, tab: str) -> None:
-        if not self.details_open:
-            self._toggle_details()
-        self.details_notebook.select(self.estimate_tab if tab == "estimate" else self.activity_tab)
-
     def _build_estimate(self, parent: ttk.Frame) -> None:
-        self.estimate_tab = ttk.Frame(parent)
-        parent.add(self.estimate_tab, text="Estimate")
-        box = ttk.LabelFrame(self.estimate_tab, text="Quick Estimate", padding=4)
+        box = ttk.LabelFrame(parent, text="Quick Estimate", padding=4)
         box.pack(fill="both", expand=True, padx=3, pady=3)
         items = [
             ("files", "Supported files", "Files accepted after extension, binary, sensitive-name, and size filters."),
@@ -534,7 +498,7 @@ class RiriDashboard:
 
     def _build_actions(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
-        bar.grid(row=4, column=0, sticky="ew", pady=(0, 2))
+        bar.grid(row=3, column=0, sticky="ew", pady=(0, 2))
         actions = [
             ("Estimate", self._estimate, "Scan eligible files and calculate approximate file-level and per-part line, byte, and token budgets. Does not write output."),
             ("Dry Run", self._dry_run, "Preview eligible source files and the selected output destination without generating part files."),
@@ -559,9 +523,7 @@ class RiriDashboard:
 
 
     def _build_log(self, parent: ttk.Frame) -> None:
-        self.activity_tab = ttk.Frame(parent)
-        parent.add(self.activity_tab, text="Activity")
-        box = ttk.LabelFrame(self.activity_tab, text="Activity", padding=3)
+        box = ttk.LabelFrame(parent, text="Activity log", padding=3)
         box.pack(fill="both", expand=True, padx=3, pady=3)
         self.log = scrolledtext.ScrolledText(box, wrap="word", height=3, font=("Consolas", 9), state="disabled")
         self.log.pack(fill="both", expand=True)
@@ -602,7 +564,11 @@ class RiriDashboard:
         self.context_lines.set(str(profile["context_lines"]))
         self.max_file_mb.set(str(profile["max_file_mb"]))
         self.encoding.set(profile["encoding"])
-        self.extensions.set(profile["extensions"])
+        extension_text = str(profile.get("extensions", "")).strip()
+        if not extension_text:
+            extension_text = DEFAULT_EXTENSIONS_TEXT
+            profile["extensions"] = extension_text
+        self.extensions.set(extension_text)
         self.ignore_patterns.set(profile["ignore_patterns"])
         self.include_sensitive.set(profile["include_sensitive"])
         self.force.set(profile["force"])
@@ -954,7 +920,7 @@ class RiriDashboard:
         }
         self._set_busy(True)
         self.status.set("Estimating file and per-part budgets in the background...")
-        self._show_details_tab("estimate")
+        self._select_main_tab("estimate")
         self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
 
         def worker() -> None:
@@ -1089,7 +1055,7 @@ class RiriDashboard:
         if self.busy:
             return
         self._set_busy(True)
-        self._show_details_tab("activity")
+        self._select_main_tab("log")
         self.status.set(f"{label.title()} running...")
         self._log(f"\n[{label.upper()}] Starting.")
         command = [str(self._python_executable()), str(ENGINE_FILE), *args]
@@ -1117,6 +1083,7 @@ class RiriDashboard:
         threading.Thread(target=worker, daemon=True).start()
 
     def _split(self, dry_run: bool = False) -> None:
+        self._select_main_tab("log")
         try:
             config = self._read_settings()
         except (ValueError, OSError) as exc:
@@ -1139,6 +1106,7 @@ class RiriDashboard:
             return self.output.get() or str(Path.home())
 
     def _verify(self) -> None:
+        self._select_main_tab("log")
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to verify",
             initialdir=self._output_initial_dir(),
@@ -1147,6 +1115,7 @@ class RiriDashboard:
             self._run_engine(["verify", folder], "verify")
 
     def _join(self) -> None:
+        self._select_main_tab("log")
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to join",
             initialdir=self._output_initial_dir(),
@@ -1159,6 +1128,7 @@ class RiriDashboard:
             self._run_engine(["join", folder, "--output", destination], "join")
 
     def _clean(self) -> None:
+        self._select_main_tab("log")
         try:
             folder = resolve_output_path(
                 self.output.get(),
