@@ -616,7 +616,7 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest.pop("index_format", None)
             index = riri_engine._render_compact_source_index_legacy(manifest)
             (part_dir / riri_engine.COMPACT_METADATA).unlink()
-            (part_dir / "INDEX.md").write_text(index, encoding="utf-8")
+            (part_dir / "INDEX.md").write_bytes(index.encode("utf-8"))
             loaded = riri_engine.load_part_manifest(part_dir)
             self.assertTrue(loaded.get("_legacy_embedded_metadata"))
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
@@ -644,11 +644,11 @@ class EngineWorkflowTests(unittest.TestCase):
                 json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",
             )
-            (part_dir / "INDEX.md").write_text(
-                riri_engine._render_source_index_legacy(manifest), encoding="utf-8"
+            (part_dir / "INDEX.md").write_bytes(
+                riri_engine._render_source_index_legacy(manifest).encode("utf-8")
             )
-            (part_dir / "README_AI.md").write_text(
-                riri_engine._render_ai_readme_legacy(manifest), encoding="utf-8"
+            (part_dir / "README_AI.md").write_bytes(
+                riri_engine._render_ai_readme_legacy(manifest).encode("utf-8")
             )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
