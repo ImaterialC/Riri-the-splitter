@@ -4,56 +4,60 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import riri_cli
-from riri_cli import PRESETS, build_engine_args, default_output, load_config, save_config
+from riri_profiles import PROFILE_COUNT, default_profiles, load_store, normalize_profile, save_store
 
 
-class PresetTests(unittest.TestCase):
-    def test_exactly_five_presets(self) -> None:
-        self.assertEqual(list(PRESETS), ["1", "2", "3", "4", "5"])
-        for preset in PRESETS.values():
-            self.assertGreater(preset["max_lines"], 0)
-            self.assertGreater(preset["max_bytes"], 0)
-            self.assertGreater(preset["max_tokens"], 0)
-
-    def test_presets_have_distinct_line_budgets(self) -> None:
-        self.assertEqual(len({item["max_lines"] for item in PRESETS.values()}), 5)
-
-    def test_build_split_command(self) -> None:
-        args = build_engine_args(Path("source.py"), Path("out"), "5", dry_run=True)
-        self.assertEqual(args[0], "split")
-        self.assertIn("--dry-run", args)
-        self.assertEqual(args[args.index("--max-lines") + 1], "300")
-        self.assertEqual(args[args.index("--max-bytes") + 1], str(32 * 1024))
-
-    def test_cli_preset_expansion_respects_explicit_values(self) -> None:
-        expanded = riri_cli._add_cli_preset([
-            "split", "app.py", "--preset", "3", "--max-lines", "500"
+class ProfileStoreTests(unittest.TestCase):
+    def test_store_has_five_independent_profiles(self) -> None:
+        store = load_store(Path("/path/that/does/not/exist/profiles.json"))
+        self.assertEqual(len(store["profiles"]), PROFILE_COUNT)
+        self.assertEqual([item["name"] for item in store["profiles"]], [
+            "Project 1", "Project 2", "Project 3", "Project 4", "Project 5"
         ])
-        self.assertIsNotNone(expanded)
-        assert expanded is not None
-        self.assertEqual(expanded[expanded.index("--max-lines") + 1], "500")
-        self.assertEqual(expanded[expanded.index("--max-bytes") + 1], str(96 * 1024))
-        self.assertEqual(expanded[expanded.index("--max-tokens") + 1], "13500")
 
-    def test_invalid_cli_preset_is_rejected(self) -> None:
-        self.assertIsNone(riri_cli._add_cli_preset(["split", "app.py", "--preset", "9"]))
+    def test_profile_keeps_every_project_setting(self) -> None:
+        source = {
+            "name": "Translation",
+            "source": "D:/Work/source",
+            "output": "D:/Work/output",
+            "strategy": "exact_parts",
+            "target_parts": 8,
+            "max_lines": 450,
+            "max_bytes_kb": 48,
+            "max_tokens": 7200,
+            "threshold_lines": 200,
+            "threshold_bytes_kb": 24,
+            "context_lines": 40,
+            "max_file_mb": 64,
+            "encoding": "cp932",
+            "extensions": ".py,.ts",
+            "ignore_patterns": "vendor,*.min.js",
+            "include_sensitive": True,
+            "force": True,
+        }
+        normalized = normalize_profile(source, 1)
+        self.assertEqual(normalized["source"], source["source"])
+        self.assertEqual(normalized["output"], source["output"])
+        self.assertEqual(normalized["target_parts"], 8)
+        self.assertEqual(normalized["encoding"], "cp932")
+        self.assertTrue(normalized["include_sensitive"])
+        self.assertTrue(normalized["force"])
 
-    def test_file_output_default_uses_parent_folder(self) -> None:
-        self.assertEqual(default_output(Path("C:/project/main.py")), Path("C:/project/.riri_output"))
-
-    def test_config_round_trip(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            value = {"source": "C:/work/app.py", "output": "C:/work/out", "preset": "4"}
-            save_config(value, path)
-            self.assertEqual(load_config(path), value)
-
-    def test_invalid_config_falls_back_to_defaults(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            path.write_text("{broken", encoding="utf-8")
-            self.assertEqual(load_config(path), {})
+    def test_profiles_round_trip_without_overwriting_other_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profiles.json"
+            profiles = default_profiles()
+            profiles[0]["source"] = "D:/ProjectA"
+            profiles[0]["output"] = "D:/OutputA"
+            profiles[0]["max_lines"] = 450
+            profiles[1]["source"] = "D:/ProjectB"
+            save_store({"active_profile": 1, "profiles": profiles}, path)
+            loaded = load_store(path)
+            self.assertEqual(loaded["active_profile"], 1)
+            self.assertEqual(loaded["profiles"][0]["source"], "D:/ProjectA")
+            self.assertEqual(loaded["profiles"][0]["max_lines"], 450)
+            self.assertEqual(loaded["profiles"][1]["source"], "D:/ProjectB")
+            self.assertEqual(len(loaded["profiles"]), 5)
 
 
 if __name__ == "__main__":

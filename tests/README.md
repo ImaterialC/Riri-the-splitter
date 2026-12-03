@@ -6,4 +6,4 @@ Run from the repository root:
 py -3 -m unittest discover -s tests -v
 ~~~
 
-The suite covers preset definitions, generated CLI arguments, and persisted configuration.
+The test suite covers profile isolation, complete profile persistence, and quick-estimate calculations.

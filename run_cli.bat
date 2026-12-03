@@ -20,7 +20,7 @@ set "RC=%ERRORLEVEL%"
 goto finished
 
 :missing_python
-echo [ERROR] Python 3.10+ tidak ditemukan. Install Python dan aktifkan PATH.
+echo [ERROR] Python 3.10 or newer was not found. Install Python and enable PATH.
 set "RC=9009"
 
 :finished

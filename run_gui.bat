@@ -7,7 +7,7 @@ where pyw >nul 2>nul
 if not errorlevel 1 goto use_pyw
 where pythonw >nul 2>nul
 if not errorlevel 1 goto use_pythonw
-echo [INFO] pythonw tidak tersedia; menjalankan GUI dengan console untuk diagnostik.
+echo [INFO] A windowed Python interpreter was not found. Starting with console output.
 where py >nul 2>nul
 if not errorlevel 1 goto use_py_console
 goto use_python_console

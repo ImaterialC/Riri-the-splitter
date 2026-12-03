@@ -1,56 +1,50 @@
 # Riri Splitter v4
 
-Tujuan: membuat file monolith lebih mudah dibaca AI tanpa membuat pengguna harus mengatur banyak istilah teknis.
+Riri Splitter turns large source files and project folders into structure-aware parts for AI-assisted development.
 
-## Jalankan
+## Launch
 
-- GUI: double-click run_gui.bat.
-- CLI: double-click run_cli.bat, lalu masukkan path file/folder. Path juga bisa di-drag ke launcher.
-- Otomasi: run_cli.bat split "D:\Project\src" --preset 2.
+- GUI: double-click `run_gui.bat`.
+- CLI: double-click `run_cli.bat` for the interactive V3.1-style workflow, or pass standard command-line options.
+- Drag a source file or project folder onto either launcher.
 
-Pilih satu file atau seluruh folder. Output otomatis masuk ke .riri_output, terpisah dari source. File asli tidak diubah.
+## Five project profiles
 
-## Lima preset
+The GUI provides five independent project profiles. Each profile stores its own profile name, source, output folder, split strategy, exact part count, line/byte/token budgets, split thresholds, context lines, maximum file size, encoding, extension filters, ignore patterns, include-sensitive option, and force-refresh option.
 
-| Tombol | Nama | Batas per bagian | Cocok untuk |
-|---|---|---:|---|
-| 1 | Cepat | 400 baris / 48 KB / 6.000 token | inspeksi cepat |
-| 2 | Seimbang | 600 baris / 64 KB / 9.000 token | pilihan umum |
-| 3 | Konteks luas | 900 baris / 96 KB / 13.500 token | konteks lebih panjang |
-| 4 | Monolith | 1.200 baris / 128 KB / 18.000 token | file sangat besar |
-| 5 | Debug detail | 300 baris / 32 KB / 5.000 token | penelusuran bug |
+Switching profiles loads that project's complete settings. The current profile is saved automatically when switching or closing the application. Use Save Profile to persist the current slot immediately. Profiles are saved in the user configuration directory, outside the project.
 
-Batas token adalah estimasi, bukan tokenizer resmi. Preset dapat dipilih lewat tombol GUI atau angka 1–5 pada CLI.
+## One-screen dashboard
 
-## Simpan pengaturan
+All settings remain visible in the main window. Choose a profile, select a source, review its options, and use Estimate, Dry Run, or Split Now. Verify Parts, Join Parts, and Clean Output are also available without leaving the dashboard.
 
-Tekan Simpan pengaturan di GUI atau pilih [S] Simpan di CLI. Sumber, folder output, dan preset terakhir disimpan ke konfigurasi pengguna, bukan ke dalam proyek.
+## Quick Estimate
 
-## CLI langsung
+Quick Estimate reads file metadata and samples up to 64 KiB from each supported file in a background thread. It approximates supported files, split candidates, output parts, token count, output size, and run time. It is an estimate only; actual results depend on source structure, parser cost, and disk performance.
+
+## CLI
+
+The CLI retains the V3.1 engine commands and options:
 
 ~~~bat
-run_cli.bat split "D:\Project\src" --preset 2
-run_cli.bat split "D:\Project\src\main.py" --preset 5 --dry-run
-run_cli.bat verify "D:\Project\.riri_output\main.py.parts"
-run_cli.bat join "D:\Project\.riri_output\main.py.parts" -o "D:\Temp\main_restored.py"
-run_cli.bat clean "D:\Project\.riri_output"
+run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --max-lines 600 --max-bytes 65536 --max-tokens 9000
+run_cli.bat split "D:\Project" --parts 4 --dry-run
+run_cli.bat verify "D:\ProjectOutput\main.parts"
+run_cli.bat join "D:\ProjectOutput\main.parts" -o "D:\Temp\main_restored.py"
+run_cli.bat clean "D:\ProjectOutput"
 ~~~
 
-Semua opsi engine lanjutan tetap tersedia melalui perintah split --help.
+Run `run_cli.bat --help` for the complete list of commands and options.
 
-## Persyaratan
+## Requirements
 
-- Windows 10/11.
-- Python 3.10 atau lebih baru.
-- Tkinter untuk GUI (biasanya sudah ikut instalasi Python Windows).
-- Tidak membutuhkan package pihak ketiga.
+- Windows 10 or Windows 11.
+- Python 3.10 or newer.
+- Tkinter for the GUI, normally included with the Windows Python installer.
+- No third-party packages are required.
 
-## Integritas dan privasi
+## Source integrity and safety
 
-Engine memakai analisis struktur untuk bahasa yang didukung, menulis metadata/index di samping bagian source, dan memverifikasi rekonstruksi byte sumber. Folder output yang bukan milik Riri tidak akan ditimpa. Pembersihan hanya menyasar hasil yang ditandai sebagai milik Riri; hasil yang diedit manual dipertahankan.
+The source files are read-only. Generated files are written to a separate output root. The engine retains structural analysis, context sidecars, manifests, byte-exact reconstruction checks, and ownership checks before replacing generated output.
 
-Periksa secret/API key sebelum membagikan output. Hasil split adalah salinan isi source, sehingga secret yang ada di source juga dapat ikut tersalin. File sensitif bawaan dilewati kecuali opsi engine --include-sensitive dipakai secara eksplisit.
-
-## Catatan
-
-GUI memakai Tkinter bawaan. Jika Python terpasang tanpa Tkinter, gunakan CLI. Launcher GUI mencoba pyw / pythonw; launcher CLI mempertahankan exit code proses Python.
+Sensitive filenames are excluded by default. Enabling Include Sensitive Files may copy credentials, API keys, or other secrets into the output. Review generated files before sharing or committing them.
