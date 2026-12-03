@@ -1666,9 +1666,14 @@ def render_ai_readme(manifest: dict[str, Any]) -> str:
     ]
     imports = manifest.get("imports", [])
     lines.extend([f"- `{item}`" for item in imports] or ["- No imports detected"])
-    constructor = next(
-        (item for item in manifest.get("symbols", []) if item.get("qualified_name", "").endswith(".__init__")),
-        None,
+    constructors = [
+        item for item in manifest.get("symbols", [])
+        if item.get("qualified_name", "").endswith(".__init__")
+    ]
+    constructor = max(
+        constructors,
+        key=lambda item: len(item.get("self_attributes", [])),
+        default=None,
     )
     if constructor and constructor.get("self_attributes"):
         attrs = constructor["self_attributes"]
