@@ -88,21 +88,38 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Latest automated verification:** push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) completed successfully on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
-- [x] Update user documentation and PR body with behavior changes and limitations.
-- [x] Record completed phases and test results in the handoff.
-- [x] Confirm exact branch, head SHA, PR state, and latest CI result.
-- [x] Confirm that `main` remains untouched and the PR is still unmerged.
-- [x] Leave the PR draft; no authorization to mark ready or merge was given.
+- [x] PR #1 was merged into `main`; the post-merge version workflow advanced the app to `4.0.1`.
+- [x] Update the handoff for the merged baseline and open the next work on a feature branch.
+- [x] PR #2 is kept as a draft pending user review; it has not been merged.
+- [x] Confirm that implementation commits in this follow-up remain off `main`.
 
 ## Phase 7 — Output folder behavior and index hierarchy
 
 - [x] Add **Open Folder** beside Browse Output; open the effective destination or its existing parent before creation.
 - [x] Change the default optional output folder from `.riri_output` to `part` and migrate existing default profiles.
 - [x] Make **Use subfolder** optional; direct single-file output beside the source is supported.
-- [x] Remove automatic `.gitignore` generation; retain the ownership marker used by safe Clean Output.
-- [x] Group multi-file folder-scan results beneath one `subpart/` directory.
+- [x] Keep `.gitignore` generation off by default; retain the root ownership marker used by safe Clean Output.
+- [x] Keep the multi-file `subpart/` grouping default while making it independently configurable.
 - [x] Keep exactly two index roles: per-source `.parts/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
 - [x] Add tests for direct single-file output and grouped multi-file output.
-- [ ] Verify Open Folder, visual layout, and Explorer behavior in a real Windows 10/11 session.
 
-**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. The per-source index is always retained; the project index is created only for multi-file folder scans and lists paths beneath `subpart/`. No third index or automatic `.gitignore` appears.
+**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. Multi-file output can be grouped under `subpart/` or written flat by its separate setting. The per-source index is always retained; the project index is created only for multi-file folder scans.
+
+## Phase 8 — Feedback_v4 hybrid navigation and UX compacting
+
+- [x] Review all five files in `Feedback_v4/` and compare the actual Misora V1 and V4 reference outputs.
+- [x] Add a class/function Symbol jump map to Compact and Extended per-source indexes.
+- [x] Add a Cross-part symbols table to locate functions that overlap multiple part files.
+- [x] Put source part links in real Markdown table cells and remove detached table-breaking bullet links.
+- [x] Exclude function-local assignments from the symbol index while keeping module/class-level declarations.
+- [x] Move shared imports and constructor hints to one per-source `README_AI.md`.
+- [x] Reduce repeated context payload and use a 12-line default neighboring excerpt for new profiles and CLI runs.
+- [x] Add profile settings for optional `subpart/` grouping and optional `.gitignore` generation.
+- [x] Preserve existing `.gitignore` contents rather than overwriting user rules.
+- [x] Compact the profile presets and align the action buttons.
+- [x] Add tests for index navigation, local-variable filtering, flat multi-file output, Git-ignore opt-in, and profile defaults.
+- [x] Document the Git text-normalization caveat observed in the supplied reference pack.
+- [ ] Re-check current PR head and CI after all documentation updates.
+- [ ] Physically test the Tkinter UI at normal and maximized sizes on Windows 10/11.
+
+**Acceptance:** both output layouts work; the compact index is searchable by symbol; a function crossing boundaries links to every affected part; context files do not repeat source-wide import/constructor inventories; the dashboard uses less vertical space; Git ignore rules are created only on explicit opt-in; integrity and Clean protections remain tested.
