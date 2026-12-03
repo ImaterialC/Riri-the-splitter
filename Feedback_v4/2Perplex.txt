@@ -1,0 +1,37 @@
+Jawaban jujur saya: **saya pilih B (v4)**, kira-kira 70:30. Tapi v4 punya dua kelemahan nyata yang justru tidak ada di V1. Saya membandingkan keduanya langsung dari repo Anda, dengan cara menggabungkan ulang file aslinya lalu memeriksa setiap titik potong terhadap AST.
+
+## Perbandingan dari pengukuran
+
+| Aspek | A (V1) | B (v4) |
+|---|---|---|
+| Jumlah bagian | 46 | 50 |
+| Ukuran per bagian | 25–636 baris | 407–541 baris |
+| Melebihi batas 600 | 1 bagian (636) | 0 |
+| Terpotong di tengah fungsi | 2, semuanya di `_build_main_panels` (1.578 baris, memang tidak mungkin utuh) | 5, termasuk `__init__` (410 baris) dan `on_replace_all` (632 baris) |
+| Isi file bagian | Header + kode, sehingga nomor baris bergeser | Byte asli 100%, nomor baris mudah dihitung |
+| Tahu "sedang di dalam fungsi apa" | Tidak, bagian 11 hanya bertanda `-` | Ya: enclosing scope, potongan kode sebelum/sesudah, calls, dan called by |
+| Fungsi yang terbelah lintas bagian | Tidak dicatat | Ada tabel Cross-part symbols |
+| Bisa digabung kembali | Harus membuang header manual | Ada `join`, dan bagian yang dimodifikasi ditolak |
+| Beban indeks | 14,7 KB | INDEX 80 KB (725 baris), context 366 KB, manifest 1,3 MB |
+
+## Kenapa saya pilih v4
+
+- **Context note-nya yang paling membantu saya.** Saat membuka bagian 10, saya langsung tahu ini kelanjutan dari `_build_main_panels` (L4082–L5659). Saya juga tahu fungsi itu dipanggil oleh `__init__` dan memanggil `_tag_role`, `get_icon`, dan seterusnya. Dengan V1 saya harus menebak.
+- **File bagiannya kode murni.** Nomor baris yang saya laporkan bisa langsung dipetakan ke file asli, dan hasil editnya bisa digabung dengan aman.
+- **Fungsi yang terbelah dilaporkan terang-terangan,** jadi saya tahu kapan harus membuka bagian di sebelahnya.
+
+## Kelemahan v4 yang perlu diperbaiki
+
+1. **Penyeimbangan ukurannya terlalu agresif.** Semua bagian dipaksa ke rentang 407–541 baris, padahal batasnya 600. Akibatnya:
+   - `__init__` yang hanya 410 baris ikut terbelah. Ini bisa dihindari.
+   - `on_replace_all` (632 baris) dipecah dua, padahal V1 justru membiarkannya utuh di 636 baris.
+
+   Menurut saya, membiarkan satu fungsi utuh dengan kelebihan sekitar 5–10% lebih berharga daripada ukuran yang seragam. Dalam hal ini V1 mengambil keputusan yang lebih tepat.
+
+2. **Verifikasi SHA akan gagal setelah file melewati git.** `.gitattributes` repo Anda berisi `*.py text eol=lf`. Akibatnya file yang di-clone menjadi LF (1.126.700 byte), sedangkan manifest mencatat SHA versi CRLF (1.151.090 byte). Selisihnya persis 24.390 byte, satu `\r` per baris. Saya cek: hasil gabungan dari clone punya SHA `659d…`, bukan `0c66…`. Jadi `join` dan verifikasi di mesin lain akan menolak, meskipun isinya benar. Solusinya: tambahkan `misora_part/** -text` di `.gitattributes`, atau hitung SHA dari versi yang line ending-nya sudah dinormalisasi.
+
+3. **INDEX.md terlalu berat untuk jadi pintu masuk.** Ukurannya sekitar 20 ribu token, dan sebagian besar berupa Symbol jump map. Saran saya: biarkan INDEX hanya berisi tabel Parts dan Cross-part symbols, lalu pindahkan jump map ke file terpisah. Manifest 1,3 MB, yang lebih besar dari source-nya sendiri, juga berisiko kalau ada yang tidak sengaja mengunggahnya ke AI.
+
+## Kesimpulan
+
+v4 jelas lebih maju untuk navigasi dan keamanan edit, sedangkan V1 lebih bijak dalam memilih titik potong. Kalau logika potong V1 (utamakan batas fungsi, boleh sedikit melebihi batas) digabung dengan metadata dan `join` milik v4, hasilnya akan jadi splitter terbaik dari keduanya. Saya bisa membuatkan patch untuk ketiga perbaikan di atas kalau Anda mau.
