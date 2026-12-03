@@ -14,7 +14,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 ## Phase 1 — Versioning
 
-- [ ] Add one canonical `x.y.z` version module initialized to `4.0.0`.
+- [x] Add one canonical `x.y.z` version module initialized to `4.0.0`.
 - [x] Import the canonical version in the engine and GUI; remove hard-coded version strings.
 - [x] Display the full version in the GUI and CLI.
 - [x] Add a GitHub Actions workflow triggered only by a `pull_request: closed` event where `merged == true`.
