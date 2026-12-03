@@ -228,29 +228,40 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertTrue(extra.is_file())
                 self.assertTrue(protected.is_file())
 
-    def test_folder_compact_output_keeps_project_index(self) -> None:
-        with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder)
-            source = base / "project"
-            source.mkdir()
-            (source / "one.py").write_text("x = 1\n" * 20, encoding="utf-8")
-            (source / "two.py").write_text("y = 2\n" * 20, encoding="utf-8")
-            output = base / "generated"
-            self.assertEqual(
-                riri_engine.main([
+    def test_folder_output_keeps_project_index_in_both_modes(self) -> None:
+        for extended in (False, True):
+            with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "project"
+                source.mkdir()
+                (source / "one.py").write_text("x = 1\n" * 20, encoding="utf-8")
+                (source / "two.py").write_text("y = 2\n" * 20, encoding="utf-8")
+                output = base / "generated"
+                args = [
                     "split", str(source), "--output", str(output),
                     "--max-lines", "3", "--max-bytes", "4096",
                     "--max-tokens", "9000", "--threshold-lines", "1",
-                    "--threshold-bytes", "0", "--compact-output",
-                ]),
-                0,
-            )
-            self.assertTrue((output / "INDEX.md").is_file())
-            self.assertEqual(len(list(output.glob("*.parts/INDEX.md"))), 2)
-            self.assertEqual(list(output.glob("*.parts/manifest.json")), [])
-            for part_dir in output.glob("*.parts"):
-                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
-
+                    "--threshold-bytes", "0",
+                ]
+                if not extended:
+                    args.append("--compact-output")
+                self.assertEqual(riri_engine.main(args), 0)
+                self.assertTrue((output / "INDEX.md").is_file())
+                part_dirs = sorted(output.glob("*.parts"))
+                self.assertEqual(len(part_dirs), 2)
+                for part_dir in part_dirs:
+                    self.assertTrue((part_dir / "INDEX.md").is_file())
+                    manifest = riri_engine.load_part_manifest(part_dir)
+                    self.assertEqual(manifest["extended_output"], extended)
+                    if extended:
+                        self.assertTrue((part_dir / "manifest.json").is_file())
+                        self.assertTrue((part_dir / "README_AI.md").is_file())
+                        self.assertGreaterEqual(len(list(part_dir.glob("*.context.md"))), 2)
+                    else:
+                        self.assertFalse((part_dir / "manifest.json").exists())
+                        self.assertFalse((part_dir / "README_AI.md").exists())
+                        self.assertEqual(list(part_dir.glob("*.context.md")), [])
+                    self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
 
 
