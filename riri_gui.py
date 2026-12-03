@@ -422,6 +422,8 @@ class RiriDashboard:
         self.estimate_tree.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
+        self._tip(yscroll, "Scroll the estimate file/part breakdown vertically to inspect rows beyond the visible area.")
+        self._tip(xscroll, "Scroll the estimate table horizontally to inspect columns that do not fit in the current window width.")
         self.estimate_tree.tag_configure("file", font=("Segoe UI", 9, "bold"))
         self.estimate_tree.tag_configure("part", foreground="#555555")
         self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
@@ -455,6 +457,7 @@ class RiriDashboard:
         box.grid(row=6, column=0, sticky="nsew")
         self.log = scrolledtext.ScrolledText(box, wrap="word", height=6, font=("Consolas", 9), state="disabled")
         self.log.pack(fill="both", expand=True)
+        self._tip(self.log, "Read-only activity log for scan, estimate, split, verify, join, and cleanup messages.")
         self._log("Ready. Choose a project, review its settings, then select Estimate, Dry Run, or Split Now.")
 
     def _log(self, text: str) -> None:
