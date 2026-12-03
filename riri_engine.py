@@ -1893,10 +1893,10 @@ def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int
             continue
         start = int(symbol.get("start_line", 0))
         end = int(symbol.get("end_line", start))
-        if symbol.get("kind") == "class":
-            matching = [part for part in parts if int(part.get("start_line", 0)) <= start <= int(part.get("end_line", 0))]
-        else:
-            matching = [part for part in parts if not (int(part.get("end_line", 0)) < start or int(part.get("start_line", 0)) > end)]
+        matching = [
+            part for part in parts
+            if not (int(part.get("end_line", 0)) < start or int(part.get("start_line", 0)) > end)
+        ]
         numbers = sorted({int(part["number"]) for part in matching})
         if not numbers:
             continue
@@ -1939,10 +1939,10 @@ def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
         start_line = int(symbol.get("start_line", 0))
         end_line = int(symbol.get("end_line", start_line))
         kind = str(symbol.get("kind", ""))
-        if kind == "class":
-            matching = [part for part in parts if int(part.get("start_line", 0)) <= start_line <= int(part.get("end_line", 0))]
-        else:
-            matching = [part for part in parts if not (int(part.get("end_line", 0)) < start_line or int(part.get("start_line", 0)) > end_line)]
+        matching = [
+            part for part in parts
+            if not (int(part.get("end_line", 0)) < start_line or int(part.get("start_line", 0)) > end_line)
+        ]
         if matching:
             rows.append((start_line, str(symbol.get("qualified_name") or symbol.get("name") or "?"), end_line, kind, matching))
     rows.sort(key=lambda item: (item[0], item[1]))
@@ -1952,7 +1952,7 @@ def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
         lines.append(f"- `{name}` L{start_line}–{end_line}: {links}")
     if not rows:
         lines.append("- No class/function declarations")
-    cross = [row for row in rows if row[3] != "class" and len(row[4]) > 1]
+    cross = [row for row in rows if len(row[4]) > 1]
     lines.extend(["", "## Cross-part symbols"])
     if cross:
         for start_line, name, end_line, _kind, matching in cross:
@@ -2653,9 +2653,11 @@ def cmd_split(args: argparse.Namespace) -> int:
                 "AI ROUTE",
             )
             if route["whole_source_tokens"]:
+                impact = abs(route["saving_percent"])
+                impact_label = "token reduction" if route["saving_percent"] >= 0 else "token overhead"
                 _emit(
-                    f"Compare unsplit source ~{route['whole_source_tokens']:,} heuristic tokens; estimated saving "
-                    f"{route['saving_percent']:.1f}% for one symbol lookup (before dependency reads).",
+                    f"Compare unsplit source ~{route['whole_source_tokens']:,} heuristic tokens; "
+                    f"estimated {impact_label} {impact:.1f}% for one symbol lookup (before dependency reads).",
                     "AI ROUTE",
                 )
             if summary["context_tokens"]:
@@ -2676,6 +2678,8 @@ def cmd_split(args: argparse.Namespace) -> int:
 def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
         raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
+    if manifest.get("index_format") not in (None, 2):
+        raise RuntimeError("Part metadata has an unsupported INDEX.md format version.")
     if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
         raise RuntimeError("Part metadata has an invalid source SHA-256.")
     source_bytes = manifest.get("source_bytes")

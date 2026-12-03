@@ -651,6 +651,28 @@ class EngineWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
+    def test_class_symbol_map_covers_every_part_in_its_span(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "wide_class.py"
+            output = base / "generated"
+            source.write_text(
+                "class WideClass:\n"
+                + "".join(f"    def method_{i}(self):\n        return {i}\n\n" for i in range(24)),
+                encoding="utf-8",
+            )
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            class_row = next(line for line in index.splitlines() if "`WideClass`" in line)
+            self.assertGreater(class_row.count("[P"), 1)
+            self.assertIn("Cross-part symbols", index)
+
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
         for extended in (False, True):
             with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:
