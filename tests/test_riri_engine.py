@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -168,13 +169,17 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertGreaterEqual(len(list(part_dirs[0].glob("*.context.md"))), 2)
             extended_index = (part_dirs[0] / "INDEX.md").read_text(encoding="utf-8")
             extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
-            self.assertIn(riri_engine.sha256_bytes(source_bytes), extended_index)
+            extended_machine_manifest = (part_dirs[0] / "manifest.json").read_text(encoding="utf-8")
+            self.assertIn(riri_engine.sha256_bytes(source_bytes), extended_machine_manifest)
             for part in extended_manifest["parts"]:
-                self.assertIn(part["sha256"], extended_index)
-            self.assertIn("## Symbol jump map", extended_index)
+                self.assertIn(part["sha256"], extended_machine_manifest)
+            self.assertNotIn(riri_engine.sha256_bytes(source_bytes), extended_index)
+            self.assertIn("## Symbols", extended_index)
             self.assertIn("item_0", extended_index)
             self.assertNotIn("  - Source:", extended_index)
-            self.assertIn("Shared source context", (part_dirs[0] / "README_AI.md").read_text(encoding="utf-8"))
+            extended_readme = (part_dirs[0] / "README_AI.md").read_text(encoding="utf-8")
+            self.assertIn("Search `INDEX.md`", extended_readme)
+            self.assertIn("machine-only integrity data", extended_readme)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
             restored = base / "restored.py"
@@ -467,6 +472,43 @@ class EngineWorkflowTests(unittest.TestCase):
             ])
 
 
+    def test_split_log_reports_timestamp_elapsed_inventory_and_ai_route(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "large.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def operation_{i}():\n    return {i}\n\n" for i in range(40)),
+                encoding="utf-8",
+            )
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ])
+            self.assertEqual(code, 0)
+            contents = log.getvalue()
+            self.assertRegex(contents, r"\[20\d{2}-\d{2}-\d{2}T.*\] \[SPLIT\]")
+            self.assertIn("Split run finished in", contents)
+            self.assertIn("Output inventory:", contents)
+            self.assertIn("AI route for large.py", contents)
+            self.assertIn("Compare unsplit source", contents)
+            self.assertIn("machine-only / not for AI reading", contents)
+            self.assertIn("source parts=", contents)
+            self.assertIn("all AI-readable output=", contents)
+
+            part_dir = next(output.glob("*_part"))
+            summary = riri_engine._summarize_part_directory(part_dir)
+            route = riri_engine._simulate_ai_symbol_route(summary, 0)
+            self.assertGreater(summary["index_tokens"], 0)
+            self.assertGreater(summary["machine_bytes"], 0)
+            self.assertGreater(route["whole_source_tokens"], 0)
+            self.assertLessEqual(route["route_min"], route["route_average"])
+            self.assertLessEqual(route["route_average"], route["route_max"])
+
     def test_compact_output_supports_verify_join_cache_and_clean(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -492,6 +534,8 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue((part_dir / "INDEX.md").is_file())
             self.assertFalse((part_dir / "manifest.json").exists())
             self.assertFalse((part_dir / "README_AI.md").exists())
+            integrity_path = part_dir / riri_engine.COMPACT_METADATA
+            self.assertTrue(integrity_path.is_file())
             self.assertEqual(list(part_dir.glob("*.context.md")), [])
             part_files = sorted(part_dir.glob("*.py"))
             self.assertGreaterEqual(len(part_files), 2)
@@ -500,11 +544,16 @@ class EngineWorkflowTests(unittest.TestCase):
             index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
             self.assertFalse(manifest["extended_output"])
-            self.assertIn(riri_engine.sha256_bytes(original), index)
-            self.assertIn("## Symbol jump map", index)
+            compact_integrity = integrity_path.read_text(encoding="utf-8")
+            self.assertIn(riri_engine.sha256_bytes(original), compact_integrity)
+            self.assertNotIn(riri_engine.sha256_bytes(original), index)
+            self.assertIn("## Symbols", index)
             self.assertIn("item_0", index)
+            self.assertNotIn(riri_engine.COMPACT_MANIFEST_START, index)
+            self.assertIn("Machine integrity data", index)
+            self.assertNotIn('"symbols":', index)
             for item in manifest["parts"]:
-                self.assertIn(item["sha256"], index)
+                self.assertIn(item["sha256"], compact_integrity)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
             restored = base / "restored_compact.py"
@@ -528,7 +577,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse(part_dir.exists())
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
 
-    def test_compact_index_rejects_corrupted_embedded_metadata(self) -> None:
+    def test_compact_integrity_file_rejects_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "compact.py"
@@ -544,12 +593,100 @@ class EngineWorkflowTests(unittest.TestCase):
                 0,
             )
             part_dir = next(output.glob("*_part"))
-            index_path = part_dir / "INDEX.md"
-            index_path.write_text("<!-- RIRI_COMPACT_MANIFEST\n{broken}\nRIRI_COMPACT_MANIFEST_END -->\n", encoding="utf-8")
+            integrity_path = part_dir / riri_engine.COMPACT_METADATA
+            integrity_path.write_text("{broken}\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 riri_engine.load_part_manifest(part_dir)
 
 
+    def test_legacy_embedded_compact_index_remains_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "legacy.py"
+            output = base / "generated"
+            source.write_text("".join(f"def item_{i}():\n    return {i}\n\n" for i in range(12)), encoding="utf-8")
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "4", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            manifest = riri_engine.load_part_manifest(part_dir)
+            manifest.pop("index_format", None)
+            index = riri_engine._render_compact_source_index_legacy(manifest)
+            (part_dir / riri_engine.COMPACT_METADATA).unlink()
+            (part_dir / "INDEX.md").write_bytes(index.encode("utf-8"))
+            loaded = riri_engine.load_part_manifest(part_dir)
+            self.assertTrue(loaded.get("_legacy_embedded_metadata"))
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_legacy_extended_index_and_readme_remain_verifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "legacy_extended.py"
+            output = base / "generated"
+            source.write_text(
+                "import math\n\n" + "".join(f"def item_{i}():\n    return math.sqrt({i})\n\n" for i in range(16)),
+                encoding="utf-8",
+            )
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "5", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            manifest_path = part_dir / "manifest.json"
+            manifest = riri_engine.load_part_manifest(part_dir)
+            manifest.pop("index_format", None)
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            (part_dir / "INDEX.md").write_bytes(
+                riri_engine._render_source_index_legacy(manifest).encode("utf-8")
+            )
+            (part_dir / "README_AI.md").write_bytes(
+                riri_engine._render_ai_readme_legacy(manifest).encode("utf-8")
+            )
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_class_symbol_map_covers_every_part_in_its_span(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "wide_class.py"
+            output = base / "generated"
+            source.write_text(
+                "class WideClass:\n"
+                + "".join(f"    def method_{i}(self):\n        return {i}\n\n" for i in range(24)),
+                encoding="utf-8",
+            )
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            class_row = next(line for line in index.splitlines() if "`WideClass`" in line)
+            self.assertGreater(class_row.count("[P"), 1)
+            self.assertIn("Cross-part symbols", index)
+
+    def test_log_messages_escape_control_characters(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            riri_engine._emit("source.py\n[ERROR] forged\x1b[2J")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("source.py\\x0a[ERROR] forged\\x1b[2J", lines[0])
+
+    def test_markdown_table_cells_escape_user_controlled_names(self) -> None:
+        self.assertEqual(
+            riri_engine._markdown_cell("folder\\name|part`x\nnext"),
+            "folder&#92;name&#124;part&#96;x&#92;x0anext",
+        )
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
         for extended in (False, True):
             with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:
@@ -607,6 +744,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(part_dirs), 2)
                 self.assertFalse((output / "subpart" / "INDEX.md").exists())
                 project_index = (output / "INDEX.md").read_text(encoding="utf-8")
+                self.assertIn("Source index", project_index)
                 for part_dir in part_dirs:
                     self.assertTrue((part_dir / "INDEX.md").is_file())
                     self.assertIn(part_dir.relative_to(output).as_posix(), project_index)

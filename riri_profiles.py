@@ -27,8 +27,8 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "max_tokens": 9000,
     "threshold_lines": 300,
     "threshold_bytes_kb": 32,
-    "context_lines": 12,
-    "extended_context": True,
+    "context_lines": 0,
+    "extended_context": False,
     "group_multi_file_parts": True,
     "create_gitignore": False,
     "max_file_mb": 128.0,
@@ -61,6 +61,10 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
         for key in DEFAULT_PROFILE:
             if key in value:
                 profile[key] = value[key]
+        if value and "extended_context" not in value:
+            profile["extended_context"] = True
+            if "context_lines" not in value:
+                profile["context_lines"] = 12
     profile["name"] = str(profile["name"] or f"Project {index}")[:48]
     minimums = {
         "target_parts": 2,

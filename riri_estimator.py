@@ -60,60 +60,14 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     if not math.isfinite(max_file_mb) or max_file_mb < 0:
         raise ValueError("Maximum file size must be a finite, non-negative number.")
     max_file_bytes = max_file_mb * 1024 * 1024 if max_file_mb > 0 else 0
-    paths: list[Path] = []
-    output_scan_exclusion: Path | None = None
-    if source_path.is_dir():
-        try:
-            output_relative = output_path.relative_to(source_path)
-            if output_relative.parts:
-                output_scan_exclusion = source_path / output_relative.parts[0]
-        except ValueError:
-            pass
-
-    if source_path.is_file():
-        paths = [source_path]
-    elif source_path.is_dir():
-        for current, directories, filenames in os.walk(source_path):
-            current_path = Path(current)
-            if not include_subfolders and current_path == source_path:
-                directories[:] = []
-            kept = []
-            for name in directories:
-                child = current_path / name
-                if child.is_symlink() or engine._is_junction(child):
-                    continue
-                relative = str(child.relative_to(source_path))
-                child_resolved = child.resolve()
-                output_excluded = (
-                    child_resolved == output_resolved
-                    or (
-                        output_scan_exclusion is not None
-                        and child_resolved == output_scan_exclusion.resolve()
-                    )
-                )
-                ignored = (
-                    name in engine.DEFAULT_IGNORED_DIRS
-                    or any(fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns)
-                    or output_excluded
-                )
-                if not ignored:
-                    kept.append(name)
-            directories[:] = kept
-            for filename in filenames:
-                candidate = current_path / filename
-                if candidate.is_symlink() or engine._is_junction(candidate):
-                    continue
-                if filter_extensions and candidate.suffix.lower() not in extensions:
-                    continue
-                relative = str(candidate.relative_to(source_path))
-                if any(fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns):
-                    continue
-                candidate_resolved = candidate.resolve()
-                if candidate_resolved == output_resolved:
-                    continue
-                paths.append(candidate)
-    else:
-        raise FileNotFoundError(f"Source path does not exist: {source_path}")
+    paths, scan_report = engine.scan_source_files(
+        source_path,
+        output_path,
+        recursive=include_subfolders,
+        extensions=extensions,
+        filter_extensions=filter_extensions,
+        ignored_patterns=patterns,
+    )
 
     max_lines = max(1, int(settings["max_lines"]))
     soft_max_lines = max_lines + (
@@ -125,13 +79,14 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     threshold_bytes = max(0, int(settings["threshold_bytes_kb"]) * 1024)
     target_parts = max(2, int(settings.get("target_parts", 4)))
     exact_parts = settings.get("strategy") == "exact_parts"
-    include_sensitive = bool(settings.get("include_sensitive"))
+    include_sensitive = settings.get("include_sensitive") is True
 
     files = 0
     split_candidates = 0
     skipped_sensitive = 0
     skipped_binary = 0
     skipped_large = 0
+    skipped_unreadable = 0
     total_bytes = 0
     split_source_bytes = 0
     total_lines = 0
@@ -161,6 +116,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             with path.open("rb") as stream:
                 sample = stream.read(SAMPLE_BYTES)
         except OSError:
+            skipped_unreadable += 1
             continue
         if engine._is_binary(sample):
             skipped_binary += 1
@@ -173,6 +129,46 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         sampled = not whole_file_sample and bool(sample)
         lines = max(1, len(engine.physical_lines(sample_text))) if sample_text else (1 if size else 0)
         tokens = engine.rough_tokens(sample_text) if sample_text else 0
+        available_atoms: int | None = None
+        exact_plan_feasible: bool | None = None
+        exact_plan_error = ""
+        if not sampled:
+            try:
+                codec, bom, full_text = engine.detect_encoding(
+                    sample, path, str(settings.get("encoding", "auto"))
+                )
+                atoms = engine.make_atoms(full_text, codec, bom, max_bytes, max_tokens)
+                available_atoms = len(atoms)
+                if exact_parts:
+                    if target_parts > available_atoms:
+                        exact_plan_feasible = False
+                        exact_plan_error = (
+                            f"only {available_atoms} non-empty split atom(s) are available"
+                        )
+                    else:
+                        try:
+                            engine.make_partition(
+                                atoms,
+                                engine.analyse_source(full_text, path),
+                                max_lines=max_lines,
+                                max_bytes=max_bytes,
+                                max_tokens=max_tokens,
+                                target_parts=target_parts,
+                            )
+                            exact_plan_feasible = True
+                        except RuntimeError as exc:
+                            exact_plan_error = str(exc)
+                            lowered = exact_plan_error.casefold()
+                            if "safe limit" in lowered or "safe work limit" in lowered:
+                                exact_plan_feasible = None
+                            else:
+                                exact_plan_feasible = False
+            except (OSError, ValueError, RuntimeError) as exc:
+                # Do not claim exact-part feasibility if decoding, atomization,
+                # or the bounded planner could not verify the complete file.
+                available_atoms = None
+                exact_plan_feasible = None
+                exact_plan_error = str(exc)
         if sampled:
             multiplier = size / len(sample)
             lines = max(1, round(lines * multiplier))
@@ -216,6 +212,12 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             "parts_by_tolerance": relaxed_required,
             "part_count_drivers": drivers,
             "minimum_budget_parts": minimum_parts,
+            "available_atoms": available_atoms,
+            "exact_parts_feasibility": (
+                "planner_verified" if exact_plan_feasible is True else
+                "planner_infeasible" if exact_plan_feasible is False else
+                ("sampled_unverified" if sampled else "planner_unverified")
+            ),
             "soft_line_limit": soft_max_lines,
             "estimated_parts_min": tolerant_minimum_parts,
             "estimated_parts_max": minimum_parts,
@@ -246,16 +248,35 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                     f"Requested {target_parts} parts cannot satisfy all configured budgets. "
                     f"At least {minimum_parts} parts are required; limiting driver: {driver_text}."
                 )
+            elif exact_plan_feasible is False:
+                infeasible_files += 1
+                parts = 0
+                file_item["estimated_parts_min"] = 0
+                file_item["estimated_parts_max"] = 0
+                file_item["estimated_parts_delta"] = 0
+                file_item["status"] = "infeasible"
+                file_item["reason"] = (
+                    f"Requested {target_parts} parts cannot be produced by the current exact planner: "
+                    f"{exact_plan_error or 'no valid contiguous partition satisfies every budget.'}"
+                )
             else:
                 parts = target_parts
                 file_item["estimated_parts_min"] = target_parts
                 file_item["estimated_parts_max"] = target_parts
                 file_item["estimated_parts_delta"] = 0
-                file_item["status"] = "split"
-                file_item["reason"] = (
-                    f"Exact count of {target_parts} parts requested. Budget-based minimum is "
-                    f"{minimum_parts} part(s); tightest dimension: {', '.join(drivers)}."
-                )
+                file_item["status"] = "split" if exact_plan_feasible is True else "unverified"
+                if exact_plan_feasible is None:
+                    file_item["reason"] = (
+                        f"Requested {target_parts} parts meets the aggregate budget lower bound "
+                        f"({minimum_parts}), but the exact planner could not verify feasibility "
+                        f"({exact_plan_error or 'only a prefix sample was available'})."
+                    )
+                else:
+                    file_item["reason"] = (
+                        f"Exact planner verified {target_parts} contiguous parts within all configured budgets; "
+                        f"the aggregate budget lower bound is {minimum_parts} part(s) and "
+                        f"{available_atoms} split atoms are available."
+                    )
         else:
             if tolerant_minimum_parts <= 1:
                 file_item["estimated_parts_min"] = 0
@@ -282,7 +303,10 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 f"the upper end enforces the strict line target. Part-count driver: {', '.join(drivers)}."
             )
 
-        split_candidates += 1 if file_item["status"] == "split" else 0
+        split_candidates += 1 if file_item["status"] in {"split", "unverified"} else 0
+        if parts <= 0:
+            file_details.append(file_item)
+            continue
         split_source_bytes += size
         total_parts += parts
         total_parts_min += int(file_item.get("estimated_parts_min", parts))
@@ -361,6 +385,9 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "skipped_sensitive": skipped_sensitive,
         "skipped_binary": skipped_binary,
         "skipped_large": skipped_large,
+        "skipped_unreadable": skipped_unreadable,
+        "scan_errors": scan_report.get("errors", []),
+        "incomplete_scan": bool(scan_report.get("errors")),
         "infeasible_files": infeasible_files,
         "files_detail": file_details,
         "sampling_note": (
