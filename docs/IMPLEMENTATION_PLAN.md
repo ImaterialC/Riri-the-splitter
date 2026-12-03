@@ -93,3 +93,16 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Confirm exact branch, head SHA, PR state, and latest CI result.
 - [x] Confirm that `main` remains untouched and the PR is still unmerged.
 - [x] Leave the PR draft; no authorization to mark ready or merge was given.
+
+## Phase 7 — Output folder behavior and index hierarchy
+
+- [x] Add **Open Folder** beside Browse Output; open the effective destination or its existing parent before creation.
+- [x] Change the default optional output folder from `.riri_output` to `part` and migrate existing default profiles.
+- [x] Make **Use subfolder** optional; direct single-file output beside the source is supported.
+- [x] Remove automatic `.gitignore` generation; retain the ownership marker used by safe Clean Output.
+- [x] Group multi-file folder-scan results beneath one `subpart/` directory.
+- [x] Keep exactly two index roles: per-source `.parts/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
+- [x] Add tests for direct single-file output and grouped multi-file output.
+- [ ] Verify Open Folder, visual layout, and Explorer behavior in a real Windows 10/11 session.
+
+**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. The per-source index is always retained; the project index is created only for multi-file folder scans and lists paths beneath `subpart/`. No third index or automatic `.gitignore` appears.

@@ -62,17 +62,13 @@ Current V4 creates two output levels.
 
 ### Output root
 
-For the example output parent `D:/Reference/Misora-Reference/misora_partv3`, the root currently receives:
+For the selected output parent, the root receives `.ai-code-splitter-root.json`, the ownership marker used by safe Clean Output. A project-level `INDEX.md` is created only for folder scans with multiple candidate source files; its paths point to each per-source directory beneath `subpart/`.
 
-- `.ai-code-splitter-root.json`: ownership marker used by safe Clean Output.
-- `.gitignore`: protects generated output from accidental source-control inclusion.
-- `INDEX.md`: project-level index assembled after a split scan.
-
-The root marker is safety metadata, not AI context. It is important because Clean Output refuses to operate on an unmarked directory.
+Riri does not need or create `.gitignore`. That file only changes Git's treatment of generated files; it is not needed for split/verify/join/clean. The root marker is different: Clean Output refuses to operate on an unmarked output root.
 
 ### Per-source part directory
 
-The source file gets a directory named `misora.py.parts`, containing:
+Each source file gets a directory named `<source-name>.parts`. For a folder scan with multiple candidates, all these directories are grouped beneath `subpart/`; each directory contains:
 
 - The exact source-byte part files.
 - One `*.context.md` sidecar per part.
@@ -80,7 +76,7 @@ The source file gets a directory named `misora.py.parts`, containing:
 - `INDEX.md`, a human-readable source-level part map.
 - `README_AI.md`, which explains how an AI should read and edit this set.
 
-The current `INDEX.md` already displays the full source SHA-256 and estimated per-part lines/bytes/tokens, but it does not yet display each part's own SHA-256 in the table. Add that in both output modes.
+The per-source `INDEX.md` displays the source SHA-256, each part's SHA-256, and the line/byte/token map. It remains mandatory in both Compact and Extended modes.
 
 The current V4 manifest is also used by cache validation, Verify Parts, Join Parts, stale-output detection, and Clean Output. Therefore simply hiding or deleting `manifest.json` would break more than display: it would break important maintenance operations.
 
@@ -95,7 +91,7 @@ Keep the current V4 behavior:
 - `manifest.json`.
 - `README_AI.md`.
 - Detailed `INDEX.md` with the full source and each part's SHA-256.
-- Root ownership marker and protective `.gitignore`.
+- Root ownership marker.
 - Project-level root index for folder scans.
 
 ### Disabled — compact V1-style index
@@ -108,7 +104,7 @@ It does not contain a separate `manifest.json`, `README_AI.md`, or `*.context.md
 
 The compact `INDEX.md` carries an embedded, documented machine-readable metadata block so Verify, Join, cache, stale-output, and Clean remain fully functional. This is an internal index payload, not a separate JSON artifact; the block is size-bounded and schema-validated before maintenance operations.
 
-The root ownership marker and protective `.gitignore` remain in both modes. They protect the selected output root and are not per-part AI context. A project-level root `INDEX.md` is useful for folder scans, but should not be duplicated for a single-file input.
+The root ownership marker remains in both modes because Clean Output uses it to verify the selected output root. No `.gitignore` is generated. The project-level root `INDEX.md` is created only for multi-file folder scans and stays above `subpart/`; each per-source `.parts` directory keeps its own `INDEX.md`.
 
 ## 6. Quick Estimate — current gap and intended model
 

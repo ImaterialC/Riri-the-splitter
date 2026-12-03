@@ -22,7 +22,7 @@ Folder sources expose **Include subfolders** and **Target extensions** beside th
 
 ## Output destination
 
-The Output field selects a parent folder. **Use subfolder** appends the named subfolder (default `.riri_output`); when unchecked, its text field is disabled and results are written directly to the selected folder. The effective destination is the parent plus the optional subfolder. Paths are normalized to the host operating system's native separator.
+The Output field selects the destination parent. **Use subfolder** appends the named folder (default `part`); when unchecked, Riri writes directly into the selected Output folder. Turning it off does not disable Split. For a single-file source, direct output beside that file is supported; folder scans still require an output folder separate from the source folder. **Open Folder** opens the effective output folder, or its selected parent before the subfolder has been created. Paths are normalized to the host operating system's native separator.
 
 ## Choose the generated context level
 
@@ -30,25 +30,40 @@ The profile-persisted checkbox **Generate extended AI context (V4)** controls op
 
 ### Off — compact V1-style index
 
-For a single source file, the selected output root contains the safety files and one per-source `.parts` directory:
+For one source file, the output root contains its ownership marker and one per-source `.parts` directory. With **Use subfolder** enabled, this example is under `output/part/`; with it disabled, it is directly under `output/`:
 
 ~~~text
 output/
 ├── .ai-code-splitter-root.json
-├── .gitignore
 └── misora.py.parts/
     ├── misora_part_001_....py
     ├── misora_part_002_....py
     └── INDEX.md
 ~~~
 
+For a folder scan with more than one candidate source file, the per-source directories are grouped under `subpart/`. The project-level index stays at the output root and lists paths into that group:
+
+~~~text
+output/
+├── .ai-code-splitter-root.json
+├── INDEX.md
+└── subpart/
+    ├── alpha.py.parts/
+    │   └── INDEX.md
+    └── nested/
+        └── beta.py.parts/
+            └── INDEX.md
+~~~
+
+There are only two index levels: each `.parts/INDEX.md` is the important source/part map; the output-root `INDEX.md` is a project overview for multi-file folder scans. The `subpart` container itself has no third index.
+
 `INDEX.md` contains source and per-part full SHA-256 hashes, original line ranges, line counts, bytes, and estimated tokens. A bounded machine-readable integrity block is embedded inside the Markdown index so Verify, Join, caching, stale-output checks, force refresh, and safe Clean continue to work without a separate `manifest.json`.
 
-Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. The root `.ai-code-splitter-root.json` and `.gitignore` remain because they are output ownership and source-control safety files, not optional AI context. Folder scans additionally use a project-level `INDEX.md` to summarize source files; a single-file run does not create a redundant root index.
+Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. The root `.ai-code-splitter-root.json` is retained so Clean Output can verify that the selected output root belongs to Riri. Riri no longer creates a `.gitignore`; that file only tells Git to ignore generated output and is not required by splitting, Verify, Join, or Clean. A project-level `INDEX.md` is created only for folder scans with multiple candidate files; a single-file run does not create a redundant root index.
 
 ### On — extended V4 context pack
 
-The `.parts` directory contains the byte-exact source part files, one `.context.md` sidecar per part, `manifest.json`, `INDEX.md`, and `README_AI.md`. The sidecars provide structural breadcrumbs and read-only neighboring context; the manifest supports integrity and maintenance operations.
+Each `.parts` directory contains the byte-exact source part files, one `.context.md` sidecar per part, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. In a multi-file folder scan, these directories sit under `subpart/`; the separate project overview stays at the output root. The sidecars provide structural breadcrumbs and read-only neighboring context; the manifest supports integrity and maintenance operations.
 
 Existing profiles that predate this checkbox default to Extended V4 mode to preserve their previous behavior.
 

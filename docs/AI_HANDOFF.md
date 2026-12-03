@@ -58,7 +58,7 @@ Add one profile-persisted checkbox named **Generate extended AI context (V4)**.
 - Unchecked: create a compact V1-inspired part directory containing source part files and a single human-readable `INDEX.md` with full source and per-part SHA-256 checksums. Do not emit per-part context files, `manifest.json`, or `README_AI.md`.
 - The compact mode is inspired by V1's uncluttered output, **not** a rollback to V1's unsafe byte handling. In both modes source part files must remain exact original source bytes and retain current verify/join integrity guarantees.
 - The full SHA-256 digests must be visible in the index; do not truncate them to V1's 12–16-character display.
-- Keep the root ownership marker and protective `.gitignore` required for safe output ownership/cleanup. Explain these two safety files in the UI tooltip and docs.
+- Keep the root ownership marker required for safe output ownership/cleanup. Do not create `.gitignore`; Git ignore rules are optional user policy and are not needed by the application.
 - For a single-file source, avoid creating a redundant project-level root `INDEX.md`; the per-source `<filename>.parts/INDEX.md` is sufficient.
 - For folder scans, keep the project-level root index as the overview of multiple source files.
 - Existing profiles created before this setting must default to extended V4 mode so their existing behavior is preserved.
@@ -80,40 +80,44 @@ Tooltips explain effect and risk, not just repeat the control label. In particul
 
 ## 3. Output layout contract
 
-Example: source file `misora.py`, output parent `D:/Reference/Misora-Reference/misora_partv3`.
+The **Output folder** is the destination parent. When **Use subfolder** is checked, the default child name is `part`; when unchecked, results are written directly into the selected Output folder. Turning the option off never disables Split. For single-file input, the source's own parent folder is a valid direct output destination. For folder input, choose an output folder outside the source folder.
 
-### Compact mode (checkbox off)
+### Single source file
 
 ```text
-misora_partv3/
-├── .ai-code-splitter-root.json   # hidden safety/ownership marker
-├── .gitignore                    # prevents accidental source-control inclusion
+output/
+├── .ai-code-splitter-root.json   # Clean Output ownership/safety marker
 └── misora.py.parts/
     ├── misora_part_001_....py
     ├── misora_part_002_....py
     └── INDEX.md                  # source SHA-256 + each part SHA-256 and map
 ```
 
-There must be no `manifest.json`, `README_AI.md`, or `*.context.md` files in the compact per-source directory.
+### Multiple files from a folder scan
 
-### Extended V4 mode (checkbox on)
+When the folder scan has more than one candidate source file, keep every per-source `.parts` directory under one `subpart/` container. Keep the project overview at the output root:
 
 ```text
-misora_partv3/
+output/
 ├── .ai-code-splitter-root.json
-├── .gitignore
-└── misora.py.parts/
-    ├── misora_part_001_....py
-    ├── misora_part_001.context.md
-    ├── misora_part_002_....py
-    ├── misora_part_002.context.md
-    ├── manifest.json
-    ├── INDEX.md
-    └── README_AI.md
+├── INDEX.md                      # project overview; paths point into subpart/
+└── subpart/
+    ├── alpha.py.parts/
+    │   └── INDEX.md              # per-source index (required)
+    └── nested/
+        └── beta.py.parts/
+            └── INDEX.md          # per-source index (required)
 ```
 
-For folder input only, a root `INDEX.md` may also summarize the multiple source-file result directories.
+There are only two index roles:
+- **Per-source `.parts/INDEX.md`** is mandatory for every generated source-part directory. It contains the source and part hashes, line/range map, and embedded integrity metadata needed by Verify/Join/cache/Clean.
+- **Output-root `INDEX.md`** is a project overview for multi-file folder scans. It lists each source's relative result path. It is not duplicated inside `subpart/`; that container has no separate index.
 
+A single-file run or a folder scan with only one candidate file does not receive a redundant project-level root index. Riri does not create `.gitignore`. The root ownership marker remains because Clean Output refuses to operate on an unmarked root and removes only validated, tool-owned `.parts` directories.
+
+### Extended V4 per-source directory
+
+When **Generate extended AI context (V4)** is checked, each per-source `.parts` directory also contains its `*.context.md` sidecars, `manifest.json`, and `README_AI.md`. Its own `INDEX.md` remains present. The output-root project index, when applicable, is a separate overview rather than a replacement for per-source indexes.
 ## 4. Version workflow deployment checklist
 
 The automation is committed at `.github/workflows/version-bump-after-merge.yml`. Before relying on it in production, a repository administrator must verify:
