@@ -205,11 +205,6 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         }
 
         if not threshold_triggered:
-            file_item["reason"] = "Below split thresholds; the source remains whole."
-            file_details.append(file_item)
-            continue
-
-        if not threshold_triggered:
             file_item["estimated_parts_min"] = 0
             file_item["estimated_parts_max"] = 0
             file_item["estimated_parts_delta"] = 0
@@ -331,10 +326,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "parts": total_parts,
         "parts_min": total_parts_min,
         "parts_max": total_parts_max,
-        "parts_delta": max(
-            (total_parts + 1) // 2 - total_parts_min,
-            total_parts_max - (total_parts + 1) // 2,
-        ),
+        "parts_delta": math.ceil((total_parts_max - total_parts_min) / 2),
         "soft_max_lines": soft_max_lines,
         "line_overshoot_percent": engine.SEMANTIC_LINE_OVERSHOOT_PERCENT,
         "lines": total_lines,
