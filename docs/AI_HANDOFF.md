@@ -193,6 +193,7 @@ The GUI now opens at a normal `1120x740` window size with a `900x620` minimum; i
 The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary navigation labels have been shortened where unambiguous (`File…`, `Folder…`, `Output…`, `Open`, `Save`).
 
 Quick Estimate and Activity now share one optional, collapsible **Details** area with tabs. It starts collapsed to preserve project workspace height. Estimate automatically expands/selects its tab when invoked; engine operations expand/select Activity. This keeps both information views available without displaying both simultaneously. The tab content is constructed once and reused; do not rebuild widgets when switching tabs.
+Secondary **Scan & Safety** settings are also collapsed by default behind **Advanced options**. Core split strategy and line/byte/token budgets remain visible. Expanding the section restores the two-column Split / Options layout; collapsing it lets Split use the full workspace width. Do not move required source/output path controls or the six primary actions into this secondary section.
 
 The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially at the minimum width and with long project paths/profile names.
 
