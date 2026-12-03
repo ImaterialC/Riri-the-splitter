@@ -53,8 +53,8 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Report “kept whole” when thresholds are reached but all budgets still fit, matching engine behavior.
 - [x] For Exact parts, compare requested count with minimum budget-driven count and flag infeasibility.
 - [x] Label full-file versus sampled estimates and the token heuristic limitations.
-- [ ] Add tests where lines are the only driver, bytes are the only driver, tokens are the only driver, and multiple drivers tie.
-- [ ] Add tests for small full-file estimates, large sampled estimates, exact count feasible/infeasible cases, filtered files, and output-mode metadata sizing.
+- [x] Add tests where lines are the only driver, bytes are the only driver, tokens are the only driver, and multiple drivers tie.
+- [x] Add tests for small full-file estimates, large sampled estimates, exact count feasible/infeasible cases, filtered files, and output-mode metadata sizing.
 - [x] Add a scrollable file/part estimate tree to the GUI, cap rendered rows, and report omitted rows.
 
 **Acceptance:** a user can see why the estimate expects a certain part count and, for each predicted part, whether line, size, or token utilization is closest to its configured limit. The estimate clearly states that it is approximate and may differ from semantic partitioning.
@@ -73,17 +73,19 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 ## Phase 5 — Regression and platform verification
 
-- [ ] Run all unittest tests.
-- [ ] Run compile checks for every runtime module.
-- [ ] Run GitHub Actions Python matrix (3.10, 3.12, 3.13).
-- [ ] Test split/verify/join for Compact and Extended modes.
-- [ ] Test directory mode and single-file mode for both modes.
-- [ ] Test force refresh with unchanged output, edited parts, changed index, and extra user files.
-- [ ] Verify current profile migration from the old profile schema.
+- [x] Run all unittest tests.
+- [x] Run compile checks for every runtime module.
+- [x] Run GitHub Actions Python matrix (3.10, 3.12, 3.13).
+- [x] Test split/verify/join for Compact and Extended modes.
+- [x] Test directory mode and single-file mode for both modes.
+- [x] Test force refresh with unchanged output, edited parts, changed index, and extra user files.
+- [x] Verify current profile migration from the old profile schema.
 - [ ] On Windows 10/11, manually test Tkinter layout, tooltips, path display, `python.exe`/`pythonw.exe`, launchers, Explorer drag-and-drop, and output folder contents.
 
 **Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
 
+
+**Latest automated verification:** the CI matrix completed successfully for Python 3.10, 3.12, and 3.13 on commit `004e4f597d639d5863b47edc418cc4997b151b7a`. It ran compile checks and the complete unittest suite. Windows 10/11 Tkinter rendering, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
 - [ ] Update user documentation and PR body with behavior changes and limitations.
