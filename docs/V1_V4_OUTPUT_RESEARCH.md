@@ -106,7 +106,7 @@ The per-source directory contains only:
 
 It does not contain a separate `manifest.json`, `README_AI.md`, or `*.context.md` files.
 
-The compact `INDEX.md` must carry an embedded, documented machine-readable metadata block so the existing Verify, Join, cache, stale-output, and Clean workflows remain fully functional. This is an internal index payload, not a separate JSON artifact. It must be parsed and schema-validated before any file operation.
+The compact `INDEX.md` carries an embedded, documented machine-readable metadata block so Verify, Join, cache, stale-output, and Clean remain fully functional. This is an internal index payload, not a separate JSON artifact; the block is size-bounded and schema-validated before maintenance operations.
 
 The root ownership marker and protective `.gitignore` remain in both modes. They protect the selected output root and are not per-part AI context. A project-level root `INDEX.md` is useful for folder scans, but should not be duplicated for a single-file input.
 
@@ -142,7 +142,10 @@ Use labels understandable without knowledge of internal architecture:
 - Use “Estimated tokens” everywhere; never call them exact tokens.
 - Every actionable control needs a tooltip that explains what it does, what is affected, and any meaningful risk.
 
-## 8. Design decision
+## 8. Implementation status on the active branch
+
+The active feature branch implements the compact/extended selector, profile persistence, embedded compact metadata, full per-part checksums, and Compact/Extended Verify/Join/cache/Clean support. Quick Estimate returns per-file and per-part projections and identifies independent Lines/Size/Tokens drivers. The GUI has a scrollable estimate breakdown and a reusable tooltip helper attached to the project controls and primary actions. Automated CI still needs to pass after the latest fixes; Windows-only GUI/Explorer visual verification remains a separate acceptance step.
+## 9. Design decision
 
 The target is a **V4 engine with a selectable V1-style compact output**.
 
