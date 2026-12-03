@@ -244,10 +244,10 @@ class AuditRegressionTests(unittest.TestCase):
             output = src / "riri-output"
             (root / "docs").mkdir(parents=True)
             output.mkdir(parents=True)
-            (src / "core.py").write_text("core = 1\\n", encoding="utf-8")
-            (src / "parser.py").write_text("parser = 1\\n", encoding="utf-8")
-            (root / "docs" / "guide.py").write_text("guide = 1\\n", encoding="utf-8")
-            (output / "generated.py").write_text("generated = 1\\n", encoding="utf-8")
+            (src / "core.py").write_text("core = 1\n", encoding="utf-8")
+            (src / "parser.py").write_text("parser = 1\n", encoding="utf-8")
+            (root / "docs" / "guide.py").write_text("guide = 1\n", encoding="utf-8")
+            (output / "generated.py").write_text("generated = 1\n", encoding="utf-8")
 
             files, report = riri_engine.scan_source_files(
                 root, output, recursive=True, extensions={".py"},
@@ -270,7 +270,7 @@ class AuditRegressionTests(unittest.TestCase):
             root.mkdir()
             source = root / "main.py"
             source.write_text(
-                "".join(f"value_{index} = {index}\\n" for index in range(40)),
+                "".join(f"value_{index} = {index}\n" for index in range(40)),
                 encoding="utf-8",
             )
             code = riri_engine.main([
@@ -289,7 +289,7 @@ class AuditRegressionTests(unittest.TestCase):
             base = Path(folder)
             root = base / "source"
             root.mkdir()
-            (root / "two_lines.py").write_text("alpha = 1\\nbeta = 2\\n", encoding="utf-8")
+            (root / "two_lines.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
             result = estimate_source(
                 root, base / "output",
                 estimate_settings(
@@ -309,7 +309,7 @@ class AuditRegressionTests(unittest.TestCase):
             base = Path(folder)
             source = base / "notes.txt"
             output = base / "generated"
-            source.write_text(("paragraph text\\n\\n" * 30), encoding="utf-8")
+            source.write_text(("paragraph text\n\n" * 30), encoding="utf-8")
             code = riri_engine.main([
                 "split", str(source), "--output", str(output),
                 "--max-lines", "5", "--max-bytes", "4096",
@@ -351,7 +351,7 @@ class AuditRegressionTests(unittest.TestCase):
             output = base / "output"
             source.mkdir()
             for name in ("one.py", "two.py"):
-                (source / name).write_text("value = 1\\n" * 20, encoding="utf-8")
+                (source / name).write_text("value = 1\n" * 20, encoding="utf-8")
             args = [
                 "split", str(source), "--output", str(output),
                 "--max-lines", "3", "--max-bytes", "4096",
@@ -375,7 +375,7 @@ class AuditRegressionTests(unittest.TestCase):
             output = base / "output"
             source.mkdir()
             for name in ("one.py", "two.py"):
-                (source / name).write_text("value = 1\\n" * 20, encoding="utf-8")
+                (source / name).write_text("value = 1\n" * 20, encoding="utf-8")
             args = [
                 "split", str(source), "--output", str(output),
                 "--max-lines", "3", "--max-bytes", "4096",
@@ -384,7 +384,7 @@ class AuditRegressionTests(unittest.TestCase):
             ]
             self.assertEqual(riri_engine.main(args), 0)
             index = output / "INDEX.md"
-            index.write_text(index.read_text(encoding="utf-8") + "\\nUser notes.\\n", encoding="utf-8")
+            index.write_text(index.read_text(encoding="utf-8") + "\nUser notes.\n", encoding="utf-8")
             (source / "two.py").unlink()
             self.assertEqual(riri_engine.main(args), 0)
             self.assertTrue(index.is_file())
