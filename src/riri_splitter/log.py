@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
+import tempfile
+import threading
 from datetime import datetime
 
 _TIMESTAMP = re.compile(
@@ -63,3 +66,88 @@ def format_log_record(value: str, now: datetime | None = None) -> tuple[str, str
     message = message.replace(r"\x09", "    ")
     message = message.replace(r"\x0a", "\n        ")
     return stamp, level, message
+
+
+def render_formatted_record(record: tuple[str, str, str]) -> str:
+    """Render a record using the GUI's timestamp and continuation layout."""
+    stamp, level, message = record
+    lines = message.split("\n")
+    indent = " " * (len(stamp) + len(level) + 5)
+    return (
+        f"{stamp}  [{level}] {(lines[0] if lines else '')}\n"
+        + "".join(indent + line + "\n" for line in lines[1:])
+    )
+
+
+class SessionLog:
+    """Thread-safe session history that rolls from memory to a temporary disk file."""
+
+    def __init__(self, max_memory_bytes: int = 1024 * 1024) -> None:
+        if max_memory_bytes < 1:
+            raise ValueError("The in-memory log spool limit must be positive.")
+        self._stream = tempfile.SpooledTemporaryFile(
+            max_size=max_memory_bytes,
+            mode="w+t",
+            encoding="utf-8",
+            newline="\n",
+        )
+        self._lock = threading.RLock()
+        self._read_offset = 0
+        self._closed = False
+
+    def append(self, value: str) -> tuple[str, str, str]:
+        """Format and persist one record; safe for GUI and subprocess-reader threads."""
+        record = format_log_record(value)
+        with self._lock:
+            if self._closed:
+                raise ValueError("The activity log is already closed.")
+            self._stream.seek(0, 2)
+            self._stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return record
+
+    def read_new(self, limit: int = 500) -> list[tuple[str, str, str]]:
+        """Return a bounded batch of unread records without discarding export history."""
+        if limit < 1:
+            raise ValueError("The log read limit must be positive.")
+        with self._lock:
+            if self._closed:
+                return []
+            self._stream.flush()
+            self._stream.seek(self._read_offset)
+            records: list[tuple[str, str, str]] = []
+            while len(records) < limit:
+                line = self._stream.readline()
+                if not line:
+                    break
+                item = json.loads(line)
+                if isinstance(item, list) and len(item) == 3:
+                    records.append((str(item[0]), str(item[1]), str(item[2])))
+            self._read_offset = self._stream.tell()
+            return records
+
+    def write_to(self, handle) -> int:
+        """Export the complete history, regardless of how many rows the viewer trims."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("The activity log is already closed.")
+            self._stream.flush()
+            previous_position = self._stream.tell()
+            count = 0
+            try:
+                self._stream.seek(0)
+                for line in self._stream:
+                    item = json.loads(line)
+                    if isinstance(item, list) and len(item) == 3:
+                        record = (str(item[0]), str(item[1]), str(item[2]))
+                        handle.write(render_formatted_record(record))
+                        count += 1
+            finally:
+                self._stream.seek(previous_position)
+            return count
+
+    def close(self) -> None:
+        """Close the temporary spool and release its memory or disk resource."""
+        with self._lock:
+            if not self._closed:
+                self._stream.close()
+                self._closed = True

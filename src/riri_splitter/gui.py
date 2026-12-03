@@ -20,7 +20,7 @@ from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
 from .profiles import PROFILE_COUNT, load_store, save_store
 from .paths import normalize_path_text, resolve_output_path
 from .version import VERSION
-from .log import format_log_record
+from .log import SessionLog
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_LOG_LINES = 10000
@@ -111,6 +111,9 @@ class RiriDashboard:
         self.active_profile = 0
         self.profile_ready = False
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.history = SessionLog()
+        self._history_error_reported = False
+        self._log_exporting = False
         self._source_probe_token = 0
         self._source_probe_after: str | None = None
         self._source_kind = "missing"
@@ -120,7 +123,6 @@ class RiriDashboard:
         self.loading_profile = False
         self.updating_output = False
         self.drop_target: WindowsFileDropTarget | None = None
-        self._pending_log_records: list[str] = []
         self.log: scrolledtext.ScrolledText | None = None
         self.status = tk.StringVar(value="Preparing workspace…")
         self.profile_name = tk.StringVar()
@@ -197,10 +199,6 @@ class RiriDashboard:
         self.log_placeholder.destroy()
         self._build_estimate(self.estimate_tab)
         self._build_log(self.log_tab)
-        if self._pending_log_records:
-            pending = self._pending_log_records
-            self._pending_log_records = []
-            self._append_log_records(pending)
         for button in self.action_buttons:
             button.configure(state="normal")
         if not self.profile_store_writable:
@@ -641,7 +639,7 @@ class RiriDashboard:
             toolbar, text="Save Log…", command=self._save_log, width=11
         )
         self.save_log_button.pack(side="right")
-        self._tip(self.save_log_button, "Export the visible activity log as UTF-8 text.")
+        self._tip(self.save_log_button, "Export the complete activity history, including lines trimmed from the viewer.")
         self._log_trimmed = False
         self.log = scrolledtext.ScrolledText(
             box, wrap="word", height=3, font=("Consolas", 9),
@@ -655,15 +653,11 @@ class RiriDashboard:
         self.log.tag_configure("phase", foreground="#245B91")
         self._tip(self.log, "Timestamped operation output. Embedded CLI line breaks are shown as readable, indented lines.")
 
-    def _append_log_records(self, records: list[str]) -> None:
-        if not records:
-            return
-        if self.log is None:
-            self._pending_log_records.extend(records)
+    def _append_log_records(self, records: list[tuple[str, str, str]]) -> None:
+        if not records or self.log is None:
             return
         self.log.configure(state="normal")
-        for record in records:
-            stamp, level, message = format_log_record(record)
+        for stamp, level, message in records:
             tag = level.casefold().replace(" ", "_")
             self.log.insert("end", f"{stamp}  ", ("timestamp",))
             self.log.insert("end", f"[{level}] ", (tag,))
@@ -683,7 +677,10 @@ class RiriDashboard:
         self.log.configure(state="disabled")
 
     def _log(self, text: str) -> None:
-        self._append_log_records([str(text)])
+        try:
+            self.history.append(str(text))
+        except Exception as exc:
+            self.messages.put(("history_error", str(exc)))
 
     def _save_log(self) -> None:
         initial_name = f"Riri-activity-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
@@ -695,13 +692,22 @@ class RiriDashboard:
         )
         if not destination:
             return
-        try:
-            with open(destination, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(self.log.get("1.0", "end-1c"))
-        except OSError as exc:
-            messagebox.showerror("Save Log", str(exc))
+        if self._log_exporting:
             return
-        self.status.set(f"Log saved: {destination}")
+        self._log_exporting = True
+        self.save_log_button.configure(state="disabled")
+        self.status.set("Exporting complete activity history...")
+
+        def worker() -> None:
+            try:
+                with open(destination, "w", encoding="utf-8", newline="\n") as handle:
+                    self.history.write_to(handle)
+            except Exception as exc:
+                self.messages.put(("log_export_error", (destination, str(exc))))
+            else:
+                self.messages.put(("log_export_done", destination))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _load_profile(self, index: int) -> None:
         self.loading_profile = True
@@ -1305,8 +1311,16 @@ class RiriDashboard:
                     creationflags=flags,
                 )
                 assert process.stdout is not None
+                history_error = ""
                 for line in process.stdout:
-                    self.messages.put(("log", line.rstrip("\r\n")))
+                    if not history_error:
+                        try:
+                            self.history.append(line.rstrip("\r\n"))
+                        except Exception as exc:
+                            # Continue draining stdout so the child cannot block on a full pipe.
+                            history_error = str(exc)
+                if history_error:
+                    self.messages.put(("history_error", history_error))
                 self.messages.put(("process_done", (label, process.wait())))
             except Exception as exc:
                 self.messages.put(("process_error", str(exc)))
@@ -1378,17 +1392,12 @@ class RiriDashboard:
             self._run_engine(["clean", str(folder), "--yes"], "clean")
 
     def _drain_messages(self) -> None:
-        log_batch: list[str] = []
-        completion_events: list[str] = []
         for _ in range(500):
             try:
                 kind, payload = self.messages.get_nowait()
             except queue.Empty:
                 break
-            if kind == "log":
-                if payload:
-                    log_batch.append(str(payload))
-            elif kind == "source_probe_done":
+            if kind == "source_probe_done":
                 token, raw, probed_kind = payload
                 if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
                     self._source_kind = probed_kind
@@ -1425,7 +1434,26 @@ class RiriDashboard:
                     f"{label.title()} finished." if code == 0
                     else f"{label.title()} returned exit code {code}."
                 )
-                completion_events.append(f"[{label.upper()}] Exit code: {code}")
+                self._log(f"[{label.upper()}] Exit code: {code}")
+            elif kind == "history_error":
+                if not self._history_error_reported:
+                    self._history_error_reported = True
+                    self.status.set("Activity history storage failed; the exported log may be incomplete.")
+                    messagebox.showwarning(
+                        "Activity Log",
+                        "Riri could not retain every activity record in its session log spool. "
+                        f"The log export may be incomplete.\n\n{payload}",
+                    )
+            elif kind == "log_export_done":
+                self._log_exporting = False
+                self.save_log_button.configure(state="normal")
+                self.status.set(f"Complete log saved: {payload}")
+            elif kind == "log_export_error":
+                destination, error = payload
+                self._log_exporting = False
+                self.save_log_button.configure(state="normal")
+                self.status.set("Could not export the complete activity log.")
+                messagebox.showerror("Save Log", f"{destination}\n\n{error}")
             elif kind == "open_folder_done":
                 self.status.set(f"Opened output folder: {payload}")
             elif kind == "open_folder_error":
@@ -1436,15 +1464,19 @@ class RiriDashboard:
                 self.status.set("The operation could not be started.")
                 self._log(f"[ERROR] Could not start operation: {payload}")
                 messagebox.showerror("Riri Splitter", str(payload))
-        self._append_log_records(log_batch)
-        self._append_log_records(completion_events)
+
+        try:
+            self._append_log_records(self.history.read_new(limit=500))
+        except Exception as exc:
+            if not self._history_error_reported:
+                self.messages.put(("history_error", str(exc)))
         self.root.after(100, self._drain_messages)
 
     def _close(self) -> None:
-        if self.busy:
+        if self.busy or self._log_exporting:
             messagebox.showwarning(
                 "Operation in Progress",
-                "A Riri operation is still running. Wait for it to finish before closing the application.",
+                "A Riri operation or log export is still running. Wait for it to finish before closing the application.",
             )
             return
         if self.profile_ready and self.profile_store_writable:
@@ -1463,6 +1495,7 @@ class RiriDashboard:
                 self.drop_target.close()
             except Exception as exc:
                 self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        self.history.close()
         self.root.destroy()
 
 

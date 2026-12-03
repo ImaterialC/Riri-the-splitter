@@ -201,5 +201,16 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
         self.assertIn('threading.Thread(target=worker, daemon=True).start()', settings_source)
 
 
+    def test_gui_spools_engine_logs_and_exports_complete_history(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "src" / "riri_splitter" / "gui.py").read_text(encoding="utf-8")
+        self.assertIn("self.history.append(line.rstrip", source)
+        self.assertIn("self.history.read_new(limit=500)", source)
+        self.assertIn("self.history.write_to(handle)", source)
+        self.assertIn("self.history.close()", source)
+        self.assertNotIn('self.messages.put(("log"', source)
+        self.assertIn("MAX_LOG_LINES = 10000", source)
+
+
 if __name__ == "__main__":
     unittest.main()
