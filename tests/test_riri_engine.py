@@ -51,6 +51,23 @@ class EngineWorkflowTests(unittest.TestCase):
         self.assertEqual(len(ranges), 2)
         self.assertTrue(all(count <= 600 for count in line_counts))
 
+    def test_semantic_line_tolerance_never_relaxes_token_budget(self) -> None:
+        source_text = (
+            "def on_replace_all():\n"
+            + "    value = 12345678901234567890\n" * 631
+            + "def trailing_work():\n"
+            + "    value = 2\n" * 59
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 1000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=1000,
+        )
+        self.assertGreater(len(ranges), 1)
+        for start, end, _before, _after in ranges:
+            self.assertLessEqual(sum(atom.token_estimate for atom in atoms[start:end]), 1000)
+
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
