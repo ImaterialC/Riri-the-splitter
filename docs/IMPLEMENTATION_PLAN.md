@@ -157,6 +157,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 - [x] Open the GUI in a normal-size window instead of maximizing by default; set a practical minimum size.
 - [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
+- [x] Collapse secondary Scan & Safety controls behind Advanced options by default; let the core Split budget panel use the full width while collapsed.
 - [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
 - [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
 - [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
