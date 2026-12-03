@@ -16,6 +16,7 @@ from riri_estimator import estimate_source
 from riri_dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
 from riri_profiles import PROFILE_COUNT, load_store, save_store
 from riri_paths import normalize_path_text, resolve_output_path
+from riri_version import VERSION
 
 APP_DIR = Path(__file__).resolve().parent
 ENGINE_FILE = APP_DIR / "riri_engine.py"
@@ -25,7 +26,7 @@ MAX_LOG_LINES = 3000
 class RiriDashboard:
     def __init__(self, root: tk.Tk, startup_paths: list[str] | None = None) -> None:
         self.root = root
-        self.root.title("Riri Splitter 4.0")
+        self.root.title(f"Riri Splitter {VERSION}")
         self.root.geometry("1240x900")
         self.root.minsize(1080, 760)
         try:
@@ -114,7 +115,7 @@ class RiriDashboard:
             header,
             text="Project-focused source splitting for AI-assisted development.",
         ).pack(side="left", padx=16, pady=(7, 0))
-        ttk.Label(header, text="v4.0").pack(side="right", pady=(7, 0))
+        ttk.Label(header, text=f"v{VERSION}").pack(side="right", pady=(7, 0))
 
         self._build_profiles(outer)
         self._build_paths(outer)
