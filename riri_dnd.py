@@ -115,8 +115,11 @@ class WindowsFileDropTarget:
                     self.GWLP_WNDPROC,
                     ctypes.cast(self._wndproc, ctypes.c_void_p),
                 )
-                if not old_proc and ctypes.get_last_error():
-                    raise ctypes.WinError(ctypes.get_last_error())
+                if not old_proc:
+                    error_code = ctypes.get_last_error()
+                    if error_code:
+                        raise ctypes.WinError(error_code)
+                    raise RuntimeError("Could not retrieve the existing Windows window procedure.")
                 self._windows.append((hwnd_value, old_proc))
                 self._shell32.DragAcceptFiles(hwnd, True)
 
