@@ -316,10 +316,13 @@ class EngineWorkflowTests(unittest.TestCase):
                     args.append("--compact-output")
                 self.assertEqual(riri_engine.main(args), 0)
                 self.assertTrue((output / "INDEX.md").is_file())
-                part_dirs = sorted(output.glob("*.parts"))
+                part_dirs = sorted((output / "subpart").rglob("*.parts"))
                 self.assertEqual(len(part_dirs), 2)
+                self.assertFalse((output / "subpart" / "INDEX.md").exists())
+                project_index = (output / "INDEX.md").read_text(encoding="utf-8")
                 for part_dir in part_dirs:
                     self.assertTrue((part_dir / "INDEX.md").is_file())
+                    self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
                     manifest = riri_engine.load_part_manifest(part_dir)
                     self.assertEqual(manifest["extended_output"], extended)
                     if extended:
