@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
 from .extensions import SUPPORTED_EXTENSIONS
-from .dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
+from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
 from .profiles import PROFILE_COUNT, load_store, save_store
 from .paths import normalize_path_text, resolve_output_path
 from .version import VERSION
@@ -114,6 +114,7 @@ class RiriDashboard:
         self._source_probe_token = 0
         self._source_probe_after: str | None = None
         self._source_kind = "missing"
+        self._pending_drop_raw: str | None = None
         self.busy = False
         self.output_is_auto = True
         self.loading_profile = False
@@ -823,6 +824,9 @@ class RiriDashboard:
     def _source_changed(self, *_args: Any) -> None:
         # Do not touch the filesystem on Tk's event thread. In particular, a
         # saved UNC/network path must not delay the first window paint.
+        raw = self.source.get().strip().strip('"')
+        if self._pending_drop_raw is not None and raw != self._pending_drop_raw:
+            self._pending_drop_raw = None
         self._schedule_source_probe()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
@@ -906,29 +910,18 @@ class RiriDashboard:
 
     def _handle_drop(self, items: list[str]) -> None:
         try:
-            source = resolve_single_drop(items)
-        except (ValueError, OSError) as exc:
+            source = single_drop_path(items)
+        except ValueError as exc:
             self.status.set("Drag-and-drop was not accepted.")
             messagebox.showwarning("Drag-and-Drop", str(exc))
             return
 
+        raw = normalize_path_text(source)
         self.output_is_auto = True
-        self.source.set(normalize_path_text(source))
-        self._update_default_output()
-        self._update_source_indicator()
+        self._pending_drop_raw = raw
+        self.source.set(raw)
         self._clear_metrics()
-        kind = source_kind(source)
-        self._source_kind = kind
-        self._update_source_indicator()
-        self._update_source_controls()
-        if kind == "file":
-            self.status.set(f"Loaded one source file: {source.name}")
-            self._log(f"[DROP] FILE MODE — 1 file: {source}")
-        else:
-            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
-            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
-            self.status.set(f"Loaded one source folder: {source.name} ({scan_note})")
-            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {source}")
+        self.status.set("Checking dropped source path in the background...")
         self._update_profile_buttons()
 
     def _output_changed(self, *_args: Any) -> None:
@@ -1401,6 +1394,22 @@ class RiriDashboard:
                     self._source_kind = probed_kind
                     self._update_source_indicator()
                     self._update_source_controls()
+                    if self._pending_drop_raw == raw:
+                        self._pending_drop_raw = None
+                        if probed_kind == "missing":
+                            self.status.set("Dropped source could not be found or accessed.")
+                            messagebox.showwarning(
+                                "Drag-and-Drop",
+                                f"The dropped source is not an accessible file or folder:\n{raw}",
+                            )
+                        elif probed_kind == "file":
+                            self.status.set(f"Loaded one source file: {Path(raw).name}")
+                            self._log(f"[DROP] FILE MODE — 1 file: {raw}")
+                        else:
+                            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
+                            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
+                            self.status.set(f"Loaded one source folder: {Path(raw).name} ({scan_note})")
+                            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {raw}")
             elif kind == "estimate_done":
                 self._set_busy(False)
                 self._show_estimate(payload)

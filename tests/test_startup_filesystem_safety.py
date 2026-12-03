@@ -180,7 +180,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             node.name: node for node in ast.walk(gui)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        guarded = {"_read_settings", "_engine_args", "_clean", "_output_initial_dir"}
+        guarded = {"_read_settings", "_engine_args", "_clean", "_output_initial_dir", "_handle_drop"}
 
         for name in guarded:
             with self.subTest(method=name):

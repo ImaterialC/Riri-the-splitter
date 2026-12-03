@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from riri_splitter.dnd import resolve_single_drop, source_kind
+from riri_splitter.dnd import resolve_single_drop, single_drop_path, source_kind
 
 
 class DropPathTests(unittest.TestCase):
@@ -48,6 +48,19 @@ class DropPathTests(unittest.TestCase):
     def test_rejects_empty_drop(self) -> None:
         with self.assertRaisesRegex(ValueError, "Drop one source"):
             resolve_single_drop([])
+
+
+    def test_syntactic_drop_path_does_not_probe_the_filesystem(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(Path, "exists", side_effect=AssertionError("filesystem access")), \
+             mock.patch.object(Path, "is_file", side_effect=AssertionError("filesystem access")), \
+             mock.patch.object(Path, "is_dir", side_effect=AssertionError("filesystem access")), \
+             mock.patch.object(Path, "resolve", side_effect=AssertionError("filesystem access")):
+            result = single_drop_path([r"Z:\\slow-network\\source folder"])
+
+        self.assertTrue(result.is_absolute())
+        self.assertEqual(result.name, "source folder")
 
 
 if __name__ == "__main__":
