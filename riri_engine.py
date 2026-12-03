@@ -1496,11 +1496,18 @@ def _secret_warning_count(text: str) -> int:
     return sum(len(pattern.findall(text)) for pattern in SECRET_PATTERNS)
 
 
-def _is_binary(raw: bytes) -> bool:
+def _is_binary(raw: bytes, requested_encoding: str = "auto") -> bool:
     sample = raw[:8192]
     if b"\x00" in sample:
-        # UTF-16/32 have NUL bytes by design; BOM handled by encoding detector.
-        if sample.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
+        # BOMs identify Unicode encodings in auto mode. With an explicit
+        # UTF-16/32 codec, a BOM is optional and NUL bytes are expected.
+        codec = re.sub(r"[-_ ]", "", str(requested_encoding).casefold())
+        explicit_wide_unicode = codec in {
+            "utf16", "utf16le", "utf16be", "utf32", "utf32le", "utf32be",
+        }
+        if explicit_wide_unicode or sample.startswith((
+            b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00",
+        )):
             return False
         return True
     if not sample:
@@ -1677,15 +1684,37 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
 
     phase("Read source")
     try:
-        size = source.stat().st_size
-        if args.max_file_mb > 0 and size > args.max_file_mb * 1024 * 1024:
-            return finish({"status": "skipped", "source": str(source), "bytes": size,
-                           "reason": f"file exceeds --max-file-mb ({size} bytes)"})
-        raw = source.read_bytes()
+        # O_NONBLOCK prevents a race-swapped FIFO from hanging the worker;
+        # fstat then rejects every non-regular file before reading any bytes.
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(str(source), open_flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            source_info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(source_info.st_mode):
+                return finish({
+                    "status": "skipped", "source": str(source),
+                    "reason": "not a regular file",
+                })
+            size = source_info.st_size
+            max_file_bytes = int(args.max_file_mb * 1024 * 1024) if args.max_file_mb > 0 else 0
+            if max_file_bytes and size > max_file_bytes:
+                return finish({"status": "skipped", "source": str(source), "bytes": size,
+                               "reason": f"file exceeds --max-file-mb ({size} bytes)"})
+            raw = handle.read(max_file_bytes + 1 if max_file_bytes else -1)
+        if max_file_bytes and len(raw) > max_file_bytes:
+            return finish({
+                "status": "skipped", "source": str(source), "bytes": len(raw),
+                "reason": "file grew beyond --max-file-mb while being read",
+            })
     except OSError as exc:
         return finish({"status": "error", "source": str(source), "reason": f"read failed: {exc}"})
     phase("Classify and decode")
-    if _is_binary(raw):
+    if _is_binary(raw, args.encoding):
         return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": "binary file"})
     if _looks_sensitive(source) and not args.include_sensitive:
         return finish({"status": "skipped", "source": str(source), "bytes": len(raw),
@@ -2543,6 +2572,13 @@ def scan_source_files(
                 )
             path = cur / filename
             if path.is_symlink() or _is_junction(path):
+                continue
+            try:
+                # os.walk also lists FIFOs, sockets and device nodes as files.
+                # Only regular files are valid splitter inputs.
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    continue
+            except OSError:
                 continue
             if output_key is not None and path_key(path) == output_key:
                 continue
