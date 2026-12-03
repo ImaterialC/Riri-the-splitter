@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import math
-import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -208,7 +207,7 @@ class RiriDashboard:
         ).pack(side="left")
         ttk.Label(
             indicator,
-            text="Drop one file or one folder anywhere in this window.",
+            text="Blank extensions = supported defaults · Drop one file or folder anywhere.",
             foreground="#666666",
         ).pack(side="right")
         self._update_output_subfolder_state()
@@ -366,6 +365,8 @@ class RiriDashboard:
         self._update_profile_buttons()
         self._clear_metrics()
         self._update_source_indicator()
+        self._update_source_controls()
+        self._update_output_subfolder_state()
 
     def _capture_profile(self) -> dict[str, Any]:
         return {
@@ -495,8 +496,10 @@ class RiriDashboard:
             self.status.set(f"Loaded one source file: {source.name}")
             self._log(f"[DROP] FILE MODE — 1 file: {source}")
         else:
-            self.status.set(f"Loaded one source folder: {source.name} (recursive scan)")
-            self._log(f"[DROP] FOLDER MODE — 1 folder, recursive scan: {source}")
+            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
+            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
+            self.status.set(f"Loaded one source folder: {source.name} ({scan_note})")
+            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {source}")
         self._update_profile_buttons()
 
     def _output_changed(self, *_args: Any) -> None:
@@ -744,10 +747,21 @@ class RiriDashboard:
     def _dry_run(self) -> None:
         self._split(dry_run=True)
 
+    def _output_initial_dir(self) -> str:
+        try:
+            selected = resolve_output_path(
+                self.output.get(),
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
+            return str(selected if selected.is_dir() else selected.parent)
+        except (OSError, ValueError):
+            return self.output.get() or str(Path.home())
+
     def _verify(self) -> None:
         folder = filedialog.askdirectory(
             title="Choose a generated .parts folder to verify",
-            initialdir=self.output.get() or str(Path.home()),
+            initialdir=self._output_initial_dir(),
         )
         if folder:
             self._run_engine(["verify", folder], "verify")
@@ -755,7 +769,7 @@ class RiriDashboard:
     def _join(self) -> None:
         folder = filedialog.askdirectory(
             title="Choose a generated .parts folder to join",
-            initialdir=self.output.get() or str(Path.home()),
+            initialdir=self._output_initial_dir(),
         )
         if not folder:
             return
@@ -765,11 +779,15 @@ class RiriDashboard:
             self._run_engine(["join", folder, "--output", destination], "join")
 
     def _clean(self) -> None:
-        raw = self.output.get().strip().strip('"')
-        if not raw:
-            messagebox.showerror("Check Settings", "Choose an output folder first.")
+        try:
+            folder = resolve_output_path(
+                self.output.get(),
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            ).expanduser()
+        except ValueError as exc:
+            messagebox.showerror("Check Settings", str(exc))
             return
-        folder = Path(raw).expanduser()
         if not folder.is_dir():
             messagebox.showerror("Output Not Found", f"The output folder does not exist:\n{folder}")
             return
