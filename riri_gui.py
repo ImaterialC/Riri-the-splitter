@@ -23,12 +23,19 @@ class RiriWindow:
         self.root.geometry("820x650")
         self.root.minsize(720, 570)
         self.config = load_config()
-        self.output_is_auto = not bool(self.config.get("output"))
+        saved_source = str(self.config.get("source", ""))
+        different_drop_target = False
+        if preselected and saved_source:
+            try:
+                different_drop_target = Path(preselected).expanduser().resolve() != Path(saved_source).expanduser().resolve()
+            except OSError:
+                different_drop_target = preselected != saved_source
+        self.output_is_auto = not bool(self.config.get("output")) or different_drop_target
         self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
         self.process: subprocess.Popen[str] | None = None
 
-        self.source_var = tk.StringVar(value=preselected or self.config.get("source", ""))
-        self.output_var = tk.StringVar(value=self.config.get("output", ""))
+        self.source_var = tk.StringVar(value=preselected or saved_source)
+        self.output_var = tk.StringVar(value="" if self.output_is_auto else self.config.get("output", ""))
         self.preset_var = tk.StringVar(value=self.config.get("preset", "2"))
         self.status_var = tk.StringVar(value="Pilih satu file atau folder proyek untuk memulai.")
 
@@ -73,7 +80,7 @@ class RiriWindow:
         preset_row = ttk.Frame(preset_box)
         preset_row.pack(fill="x")
         for key, item in PRESETS.items():
-            title = f"{key}. {item['name']}\n{item['hint']}"
+            title = f"{key}. {item['name']}\n{item['max_lines']} baris · {item['max_bytes'] // 1024} KB"
             ttk.Radiobutton(
                 preset_row, text=title, value=key, variable=self.preset_var,
                 style="Tool.TRadiobutton",

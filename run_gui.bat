@@ -4,24 +4,33 @@ chcp 65001 >nul
 set "PYTHONUTF8=1"
 
 where pyw >nul 2>nul
-if not errorlevel 1 (
-    pyw -3 "%~dp0riri_gui.py" %*
-    exit /b %ERRORLEVEL%
-)
-
+if not errorlevel 1 goto use_pyw
 where pythonw >nul 2>nul
-if not errorlevel 1 (
-    pythonw "%~dp0riri_gui.py" %*
-    exit /b %ERRORLEVEL%
-)
-
+if not errorlevel 1 goto use_pythonw
 echo [INFO] pythonw tidak tersedia; menjalankan GUI dengan console untuk diagnostik.
 where py >nul 2>nul
-if not errorlevel 1 (
-    py -3 "%~dp0riri_gui.py" %*
-) else (
-    python "%~dp0riri_gui.py" %*
-)
+if not errorlevel 1 goto use_py_console
+goto use_python_console
+
+:use_pyw
+pyw -3 "%~dp0riri_gui.py" %*
 set "RC=%ERRORLEVEL%"
+goto finished
+
+:use_pythonw
+pythonw "%~dp0riri_gui.py" %*
+set "RC=%ERRORLEVEL%"
+goto finished
+
+:use_py_console
+py -3 "%~dp0riri_gui.py" %*
+set "RC=%ERRORLEVEL%"
+goto finished
+
+:use_python_console
+python "%~dp0riri_gui.py" %*
+set "RC=%ERRORLEVEL%"
+
+:finished
 if not "%RC%"=="0" pause
 exit /b %RC%

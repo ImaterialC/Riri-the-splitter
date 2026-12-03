@@ -66,7 +66,7 @@ def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
 
 
 def default_output(source: Path) -> Path:
-    base = source.parent if source.is_file() else source
+    base = source.parent if source.is_file() or source.suffix else source
     return base / ".riri_output"
 
 
@@ -84,14 +84,14 @@ def build_engine_args(source: Path | str, output: Path | str, preset: str = "2",
     return args
 
 
-def _add_cli_preset(args: list[str]) -> list[str]:
+def _add_cli_preset(args: list[str]) -> list[str] | None:
     """Expand a preset shortcut without replacing explicit budget flags."""
     if not args or args[0] != "split" or "--preset" not in args:
         return args
     index = args.index("--preset")
     if index + 1 >= len(args) or args[index + 1] not in PRESETS:
         print("--preset harus bernilai 1 sampai 5.")
-        return ["--help"]
+        return None
     preset = PRESETS[args[index + 1]]
     result = args[:index] + args[index + 2:]
     options = (
@@ -187,7 +187,8 @@ def _run_wizard(preselected: Path | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] in COMMANDS:
-        return engine.main(_add_cli_preset(args))
+        expanded = _add_cli_preset(args)
+        return 2 if expanded is None else engine.main(expanded)
     if args and args[0] in {"-h", "--help", "--version"}:
         return engine.main(args)
     if args and args[0].startswith("-"):

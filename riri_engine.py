@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Riri Splitter 3.0
+"""Riri Splitter 4.0
 
 Structure-aware, byte-preserving source chunker for AI-assisted code review.
 
@@ -1765,16 +1765,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ai_code_splitter",
-        description="Structure-aware, byte-preserving splitter for AI-assisted code workflows.",
-        epilog="Example: ai_code_splitter split .\\Misora-Editor --max-lines 600 --max-bytes 65536 --max-tokens 9000",
+        prog="riri",
+        description="Riri Splitter: pecah file besar agar lebih mudah dibaca AI.",
+        epilog="Example: riri split .\\Project --max-lines 600 --max-bytes 65536 --max-tokens 9000",
     )
     parser.add_argument("--version", action="version", version=f"Riri Splitter {TOOL_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sp = sub.add_parser("split", help="Split one source file or scan a directory recursively")
     sp.add_argument("target", help="File or directory to process")
-    sp.add_argument("-o", "--output", help="Dedicated output root (default: .ai_code_splitter beside target/root)")
+    sp.add_argument("-o", "--output", help="Folder hasil terpisah (default: .riri_output di samping sumber)")
     sp.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
     sp.add_argument("--parts", dest="target_parts", type=int, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
     sp.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
