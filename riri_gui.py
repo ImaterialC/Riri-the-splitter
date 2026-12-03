@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
 from riri_estimator import estimate_source
+from riri_dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
 from riri_profiles import PROFILE_COUNT, load_store, save_store
 
 APP_DIR = Path(__file__).resolve().parent
@@ -21,7 +22,7 @@ MAX_LOG_LINES = 3000
 
 
 class RiriDashboard:
-    def __init__(self, root: tk.Tk, dropped_path: str = "") -> None:
+    def __init__(self, root: tk.Tk, startup_paths: list[str] | None = None) -> None:
         self.root = root
         self.root.title("Riri Splitter 4.0")
         self.root.geometry("1240x900")
@@ -73,11 +74,17 @@ class RiriDashboard:
         self.source.trace_add("write", self._source_changed)
         self.output.trace_add("write", self._output_changed)
         self._load_profile(self.active_profile)
-        if dropped_path:
-            self.output_is_auto = True
-            self.source.set(dropped_path)
-            self._update_default_output()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.update_idletasks()
+        self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
+        if sys.platform == "win32" and self.drop_target.enabled:
+            self._log("[DRAG & DROP] Explorer drop target is active. Drop one file or one folder anywhere in this window.")
+        elif sys.platform == "win32":
+            self._log(f"[WARN] Native Explorer drop target could not be enabled: {self.drop_target.error}")
+        else:
+            self._log("[INFO] Native Explorer drag-and-drop is available on Windows.")
+        if startup_paths:
+            self.root.after_idle(self._handle_drop, startup_paths)
         self.root.after(100, self._drain_messages)
 
     def _build(self) -> None:
@@ -145,6 +152,23 @@ class RiriDashboard:
         ttk.Button(box, text="Browse Output", command=self._browse_output).grid(
             row=1, column=2, columnspan=2, sticky="ew", padx=(6, 0)
         )
+
+        indicator = ttk.Frame(box)
+        indicator.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(7, 0))
+        self.source_lamp = tk.Canvas(
+            indicator, width=18, height=18, highlightthickness=0, bd=0
+        )
+        self.source_lamp.pack(side="left", padx=(0, 6))
+        self.source_lamp_dot = self.source_lamp.create_oval(
+            3, 3, 15, 15, fill="#8A8F98", outline=""
+        )
+        self.source_mode = tk.StringVar(value="NO SOURCE SELECTED")
+        ttk.Label(indicator, textvariable=self.source_mode, font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(
+            indicator,
+            text="Drop exactly one file or one folder anywhere in this window.",
+            foreground="#666666",
+        ).pack(side="right")
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         columns = ttk.Frame(parent)
@@ -297,6 +321,7 @@ class RiriDashboard:
         self._update_strategy()
         self._update_profile_buttons()
         self._clear_metrics()
+        self._update_source_indicator()
 
     def _capture_profile(self) -> dict[str, Any]:
         return {
@@ -356,8 +381,46 @@ class RiriDashboard:
         self.status.set(f"Loaded {self.profiles[index]['name']}.")
 
     def _source_changed(self, *_args: Any) -> None:
+        self._update_source_indicator()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
+
+    def _update_source_indicator(self) -> None:
+        raw = self.source.get().strip().strip('"')
+        if not raw:
+            color, label = "#8A8F98", "NO SOURCE SELECTED"
+        else:
+            kind = source_kind(raw)
+            if kind == "file":
+                color, label = "#28A45B", "FILE MODE  ·  1 FILE"
+            elif kind == "folder":
+                color, label = "#2788D8", "FOLDER MODE  ·  1 FOLDER  ·  RECURSIVE SCAN"
+            else:
+                color, label = "#D9534F", "SOURCE NOT FOUND"
+        self.source_lamp.itemconfigure(self.source_lamp_dot, fill=color)
+        self.source_mode.set(label)
+
+    def _handle_drop(self, items: list[str]) -> None:
+        try:
+            source = resolve_single_drop(items)
+        except (ValueError, OSError) as exc:
+            self.status.set("Drag-and-drop was not accepted.")
+            messagebox.showwarning("Drag-and-Drop", str(exc))
+            return
+
+        self.output_is_auto = True
+        self.source.set(str(source))
+        self._update_default_output()
+        self._update_source_indicator()
+        self._clear_metrics()
+        kind = source_kind(source)
+        if kind == "file":
+            self.status.set(f"Loaded one source file: {source.name}")
+            self._log(f"[DROP] FILE MODE — 1 file: {source}")
+        else:
+            self.status.set(f"Loaded one source folder: {source.name} (recursive scan)")
+            self._log(f"[DROP] FOLDER MODE — 1 folder, recursive scan: {source}")
+        self._update_profile_buttons()
 
     def _output_changed(self, *_args: Any) -> None:
         if not self.loading_profile and not self.updating_output:
@@ -668,13 +731,17 @@ class RiriDashboard:
                 f"Could not save the current profile:\n{exc}\n\nExit without saving?",
             ):
                 return
+        try:
+            self.drop_target.close()
+        except Exception as exc:
+            self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
         self.root.destroy()
 
 
 def main() -> None:
-    dropped_path = sys.argv[1] if len(sys.argv) > 1 else ""
+    startup_paths = sys.argv[1:]
     root = tk.Tk()
-    RiriDashboard(root, dropped_path)
+    RiriDashboard(root, startup_paths)
     root.mainloop()
 
 
