@@ -234,7 +234,7 @@ class EstimateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "source"
             root.mkdir()
-            (root / "balanced.txt").write_text(("x" * 460 + "\n") * 24, encoding="utf-8")
+            (root / "balanced.py").write_text(("x" * 460 + "\n") * 24, encoding="utf-8")
             result = estimate_source(
                 root, Path(folder) / "output",
                 settings(max_lines=4, max_bytes_kb=2, max_tokens=100000, threshold_lines=1, threshold_bytes_kb=0),
