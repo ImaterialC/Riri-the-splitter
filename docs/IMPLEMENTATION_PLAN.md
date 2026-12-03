@@ -148,6 +148,6 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Label per-part preview rows as conservative upper-count projections and state that the range is a structural scenario, not statistical confidence.
 - [x] Add regression tests for 632-line structural units, strict Exact parts, count ranges, whole-file keep behavior, and hard byte and token limits.
 - [x] Update the GUI tooltip, README, and mandatory AI handoff.
-- [x] Run full CI on the final implementation head `f2e734867a6ca45262f02b5c21aab064510685bc`; PR run [#264](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47112726272) passed on Python 3.10, 3.12, and 3.13.
+- [x] Run full CI on the final implementation head `d02ad4a12ed98c8b51f30a993ad4a47f3fa2ba47`; push run [#272](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47113026150) passed on Python 3.10, 3.12, and 3.13.
 
 **Acceptance:** with a 600-line target, a complete structural span may reach 660 lines only when byte/token budgets fit and the chosen segment starts and ends at a structure-aware boundary. A 632-line complete function should remain intact in Maximum budgets mode when the surrounding partition permits; a 1,500-line function still requires internal splitting. Quick Estimate reports the strict-to-tolerant part-count range (including ±), while Exact parts never exceeds the configured line cap.
