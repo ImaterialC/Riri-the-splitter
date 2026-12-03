@@ -1155,31 +1155,45 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def _owned_part_dir(path: Path) -> bool:
-    manifest = _load_json(path / SOURCE_MANIFEST) if path.is_dir() and not path.is_symlink() else None
+    if not path.is_dir() or path.is_symlink():
+        return False
+    try:
+        manifest = load_part_manifest(path)
+    except (OSError, ValueError, RuntimeError):
+        return False
     return bool(manifest and manifest.get("tool_id") == TOOL_ID and manifest.get("manifest_version") == 1)
 
 
 def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
-    manifest = _load_json(dest / SOURCE_MANIFEST) or {}
-    expected = {SOURCE_MANIFEST, INDEX_MD, README_AI}
+    try:
+        manifest = load_part_manifest(dest)
+    except (OSError, ValueError, RuntimeError):
+        return True, ["missing or invalid ownership metadata"]
+    extended = manifest.get("extended_output", True) is True
+    expected = {INDEX_MD}
+    if extended:
+        expected.update({SOURCE_MANIFEST, README_AI})
     changed: list[str] = []
     for item in manifest.get("parts", []):
         try:
             fname = _safe_manifest_filename(item.get("filename"))
-            cname = _safe_manifest_filename(item.get("context_filename"))
-        except RuntimeError:
-            return True, ["unsafe manifest path"]
-        expected.update({fname, cname})
-        fp = dest / fname
-        cp = dest / cname
-        if not fp.is_file() or sha256_bytes(fp.read_bytes()) != item.get("sha256"):
-            changed.append(fname)
-        if not cp.is_file() or sha256_bytes(cp.read_bytes()) != item.get("context_sha256"):
-            changed.append(cname)
+            expected.add(fname)
+            fp = dest / fname
+            if not fp.is_file() or sha256_bytes(fp.read_bytes()) != item.get("sha256"):
+                changed.append(fname)
+            if extended:
+                cname = _safe_manifest_filename(item.get("context_filename"))
+                expected.add(cname)
+                cp = dest / cname
+                if not cp.is_file() or sha256_bytes(cp.read_bytes()) != item.get("context_sha256"):
+                    changed.append(cname)
+        except (RuntimeError, OSError):
+            return True, ["unsafe manifest path or unreadable generated file"]
     try:
-        if (dest / INDEX_MD).read_text(encoding="utf-8") != render_source_index(manifest):
+        index_renderer = render_source_index if extended else render_compact_source_index
+        if (dest / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
             changed.append(INDEX_MD)
-        if (dest / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and (dest / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
             changed.append(README_AI)
     except (OSError, UnicodeError):
         changed.append("generated-index-or-readme-missing")
@@ -1248,44 +1262,42 @@ def _is_binary(raw: bytes) -> bool:
 
 
 def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> bool:
-    manifest = _load_json(part_dir / SOURCE_MANIFEST)
-    if not manifest or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
+    try:
+        manifest = load_part_manifest(part_dir)
+    except (OSError, ValueError, RuntimeError):
         return False
     if manifest.get("source_sha256") != source_sha or manifest.get("config_signature") != config_sig:
         return False
     parts = manifest.get("parts")
     if not isinstance(parts, list) or not parts:
         return False
+    extended = manifest.get("extended_output", True) is True
     for item in parts:
         if not isinstance(item, dict):
             return False
         try:
-            p = part_dir / _safe_manifest_filename(item.get("filename"))
-            cp = part_dir / _safe_manifest_filename(item.get("context_filename"))
-        except RuntimeError:
-            return False
-        if not p.is_file():
-            return False
-        try:
-            if sha256_bytes(p.read_bytes()) != item.get("sha256"):
+            part_path = part_dir / _safe_manifest_filename(item.get("filename"))
+            if not part_path.is_file() or sha256_bytes(part_path.read_bytes()) != item.get("sha256"):
                 return False
-        except OSError:
-            return False
-        if not cp.is_file():
-            return False
-        try:
-            if sha256_bytes(cp.read_bytes()) != item.get("context_sha256"):
-                return False
-        except OSError:
+            if extended:
+                context_path = part_dir / _safe_manifest_filename(item.get("context_filename"))
+                if not context_path.is_file() or sha256_bytes(context_path.read_bytes()) != item.get("context_sha256"):
+                    return False
+        except (RuntimeError, OSError):
             return False
     try:
-        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != render_source_index(manifest):
+        index_renderer = render_source_index if extended else render_compact_source_index
+        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
             return False
-        if (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+            return False
+        if not extended and any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
             return False
     except (OSError, UnicodeError):
         return False
     return True
+
+
 
 
 def _remove_stale_owned_parts(part_dir: Path) -> str:
@@ -1294,26 +1306,34 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         return ""
     if not _owned_part_dir(part_dir):
         return "Existing output directory is not verifiably tool-owned; left untouched."
-    manifest = _load_json(part_dir / SOURCE_MANIFEST) or {}
-    expected = {SOURCE_MANIFEST, INDEX_MD, README_AI}
+    try:
+        manifest = load_part_manifest(part_dir)
+    except (OSError, ValueError, RuntimeError):
+        return "Existing output metadata is invalid; output left untouched."
+    extended = manifest.get("extended_output", True) is True
+    expected = {INDEX_MD}
+    if extended:
+        expected.update({SOURCE_MANIFEST, README_AI})
     for item in manifest.get("parts", []):
         try:
             fname = _safe_manifest_filename(item.get("filename"))
-            cname = _safe_manifest_filename(item.get("context_filename"))
-        except RuntimeError:
-            return "Existing manifest contains unsafe names; output left untouched."
-        expected.add(fname)
-        expected.add(cname)
-        p = part_dir / fname
-        cp = part_dir / cname
-        if not p.is_file() or sha256_bytes(p.read_bytes()) != item.get("sha256"):
-            return "Old parts contain user edits or missing files; stale output left untouched."
-        if not cp.is_file() or sha256_bytes(cp.read_bytes()) != item.get("context_sha256"):
-            return "Old context sidecars contain user edits or missing files; stale output left untouched."
+            expected.add(fname)
+            part_path = part_dir / fname
+            if not part_path.is_file() or sha256_bytes(part_path.read_bytes()) != item.get("sha256"):
+                return "Old parts contain user edits or missing files; stale output left untouched."
+            if extended:
+                cname = _safe_manifest_filename(item.get("context_filename"))
+                expected.add(cname)
+                context_path = part_dir / cname
+                if not context_path.is_file() or sha256_bytes(context_path.read_bytes()) != item.get("context_sha256"):
+                    return "Old context sidecars contain user edits or missing files; stale output left untouched."
+        except (RuntimeError, OSError):
+            return "Manifest contains unsafe names or unreadable files; output left untouched."
     try:
-        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != render_source_index(manifest):
+        index_renderer = render_source_index if extended else render_compact_source_index
+        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
             return "Generated index was manually changed; stale output left untouched."
-        if (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
     except (OSError, UnicodeError):
         return "Generated index/readme is missing or unreadable; stale output left untouched."
@@ -1481,21 +1501,67 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
 def render_source_index(manifest: dict[str, Any]) -> str:
     lines = [
         f"# Split index — {manifest['source_name']}", "",
-        f"- Source: `{manifest['source_relative_path']}`",
-        f"- SHA-256: `{manifest['source_sha256']}`",
+        f"- Source: \`{manifest['source_relative_path']}\`",
+        f"- SHA-256: \`{manifest['source_sha256']}\`",
         f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
-        f"- Parser: `{manifest['parser']}`; status: `{manifest['parse_status']}`",
-        f"- Encoding: `{manifest['encoding']}`; BOM: `{manifest['bom_hex'] or 'none'}`",
+        f"- Parser: \`{manifest['parser']}\`; status: \`{manifest['parse_status']}\`",
+        f"- Encoding: \`{manifest['encoding']}\`; BOM: \`{manifest['bom_hex'] or 'none'}\`",
         "", "## Parts", "",
-        "| Part | Original lines / columns | Bytes | Est. tokens | Cut before | Cut after | Syntax | Context |",
-        "|---:|---|---:|---:|---|---|---|---|",
+        "| Part | Original lines / columns | Bytes | Est. tokens | SHA-256 | Cut before | Cut after | Syntax | Context |",
+        "|---:|---|---:|---:|---|---|---|---|---|",
     ]
     for p in manifest["parts"]:
-        lines.append(f"| {p['number']:03d} | L{p['start_line']}:{p['start_col']}–L{p['end_line']}:{p['end_col']} | {p['raw_bytes']} | {p['est_tokens']} | `{p['cut_before']}` | `{p['cut_after']}` | `{p.get('standalone_syntax', 'not_checked')}` | [{p['context_filename']}]({p['context_filename']}) |")
+        context = f"[{p['context_filename']}]({p['context_filename']})" if manifest.get("extended_output", True) else "—"
+        lines.append(
+            f"| {p['number']:03d} | L{p['start_line']}:{p['start_col']}–L{p['end_line']}:{p['end_col']} "
+            f"| {p['raw_bytes']} | {p['est_tokens']} | \`{p['sha256']}\` "
+            f"| \`{p['cut_before']}\` | \`{p['cut_after']}\` | \`{p.get('standalone_syntax', 'not_checked')}\` | {context} |"
+        )
         lines.append(f"  - Source: [{p['filename']}]({p['filename']})")
     lines.extend(["", "## Warnings", ""])
     lines.extend([f"- {w}" for w in manifest.get("warnings", [])] or ["- None"])
-    lines.extend(["", "## Integrity", "", f"- Reconstruction verified before publication: `{manifest['reconstruction_verified']}`", f"- Reconstructed SHA-256: `{manifest['reconstruction_sha256']}`", "", "Source part files contain exact source bytes only. Context sidecars are advisory and must not be merged into source.", ""])
+    lines.extend([
+        "", "## Integrity", "",
+        f"- Reconstruction verified before publication: \`{manifest['reconstruction_verified']}\`",
+        f"- Reconstructed SHA-256: \`{manifest['reconstruction_sha256']}\`",
+        "", "Source part files contain exact source bytes only. Context sidecars are advisory and must not be merged into source.", "",
+    ])
+    return "\n".join(lines)
+
+
+COMPACT_MANIFEST_START = "<!-- RIRI_COMPACT_MANIFEST"
+COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
+
+
+def render_compact_source_index(manifest: dict[str, Any]) -> str:
+    """Render a V1-inspired index with full digests and embedded maintenance metadata."""
+    lines = [
+        f"# Split index — {manifest['source_name']}", "",
+        f"- Source: \`{manifest['source_relative_path']}\`",
+        f"- Source SHA-256: \`{manifest['source_sha256']}\`",
+        f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
+        f"- Parser: \`{manifest['parser']}\`; status: \`{manifest['parse_status']}\`",
+        "", "## Parts", "",
+        "| Part | File | Original lines | Lines | Bytes | Est. tokens | SHA-256 |",
+        "|---:|---|---:|---:|---:|---:|---|",
+    ]
+    for p in manifest["parts"]:
+        lines.append(
+            f"| {p['number']:03d} | [{p['filename']}]({p['filename']}) "
+            f"| L{p['start_line']}–L{p['end_line']} | {p['line_count']} "
+            f"| {p['raw_bytes']} | {p['est_tokens']} | \`{p['sha256']}\` |"
+        )
+    payload = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    lines.extend([
+        "", "## Integrity", "",
+        "Part files contain original source bytes only. Full SHA-256 digests are used by Verify and Join.",
+        f"- Reconstructed source SHA-256: \`{manifest['reconstruction_sha256']}\`",
+        "", "<!-- Compact metadata is embedded for Verify, Join, cache, and safe cleanup. Do not edit this block.",
+        COMPACT_MANIFEST_START,
+        payload,
+        COMPACT_MANIFEST_END,
+        "-->", "",
+    ])
     return "\n".join(lines)
 
 
@@ -1627,68 +1693,123 @@ def cmd_split(args: argparse.Namespace) -> int:
         return 2
 
 
-def load_part_manifest(part_dir: Path) -> dict[str, Any]:
-    if not part_dir.is_dir():
-        raise FileNotFoundError(f"Part directory not found: {part_dir}")
-    manifest = _load_json(part_dir / SOURCE_MANIFEST)
-    if not manifest or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
+def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
+    if not isinstance(manifest, dict) or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
         raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
+    if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
+        raise RuntimeError("Part metadata has an invalid source SHA-256.")
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts or len(parts) > 100000:
+        raise RuntimeError("Part metadata has an invalid or excessive part list.")
+    extended = manifest.get("extended_output", True) is True
+    if not extended and manifest.get("extended_output") is not False:
+        raise RuntimeError("Part metadata has an invalid output-mode flag.")
+    for expected_number, item in enumerate(parts, 1):
+        if not isinstance(item, dict) or item.get("number") != expected_number:
+            raise RuntimeError("Part metadata contains an invalid part entry or sequence.")
+        _safe_manifest_filename(item.get("filename"))
+        if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
+            raise RuntimeError(f"Part {expected_number} has an invalid SHA-256.")
+        if extended:
+            _safe_manifest_filename(item.get("context_filename"))
+            if not isinstance(item.get("context_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["context_sha256"]):
+                raise RuntimeError(f"Part {expected_number} has an invalid context SHA-256.")
+        elif item.get("context_filename") != "" or item.get("context_sha256") != "":
+            raise RuntimeError(f"Compact part {expected_number} unexpectedly references context files.")
     return manifest
+
+
+def load_part_manifest(part_dir: Path) -> dict[str, Any]:
+    if not part_dir.is_dir() or part_dir.is_symlink():
+        raise FileNotFoundError(f"Part directory not found: {part_dir}")
+    manifest_path = part_dir / SOURCE_MANIFEST
+    if manifest_path.is_file():
+        manifest = _load_json(manifest_path)
+        if not manifest:
+            raise RuntimeError(f"Invalid {SOURCE_MANIFEST}: {manifest_path}")
+    else:
+        try:
+            index = (part_dir / INDEX_MD).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(f"Missing compact index metadata: {part_dir / INDEX_MD}") from exc
+        pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
+        match = re.search(pattern, index, flags=re.DOTALL)
+        if not match:
+            raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
+        try:
+            manifest = json.loads(match.group(1))
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
+        if manifest.get("extended_output") is not False:
+            raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
+    return _validate_part_manifest(manifest, part_dir)
 
 
 def _safe_manifest_filename(value: Any) -> str:
     if not isinstance(value, str) or not value or Path(value).name != value or "/" in value or "\\" in value:
         raise RuntimeError(f"Unsafe filename in manifest: {value!r}")
-    return value
+
+
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     part_dir = Path(args.part_dir).expanduser().resolve()
     try:
         manifest = load_part_manifest(part_dir)
+        extended = manifest.get("extended_output", True) is True
         chunks: list[bytes] = []
         problems: list[str] = []
+        expected_files = {INDEX_MD}
+        if extended:
+            expected_files.update({SOURCE_MANIFEST, README_AI})
         for item in manifest["parts"]:
             path = part_dir / _safe_manifest_filename(item.get("filename"))
+            expected_files.add(path.name)
             if not path.is_file():
                 problems.append(f"Missing part: {path.name}")
                 continue
             data = path.read_bytes()
-            digest = sha256_bytes(data)
-            if digest != item["sha256"]:
+            if sha256_bytes(data) != item["sha256"]:
                 problems.append(f"Hash mismatch: {path.name}")
             chunks.append(data)
-            context = part_dir / _safe_manifest_filename(item.get("context_filename"))
-            if not context.is_file():
-                problems.append(f"Missing context sidecar: {context.name}")
-            else:
-                try:
-                    context_digest = sha256_bytes(context.read_bytes())
-                    if context_digest != item.get("context_sha256"):
-                        problems.append(f"Context hash mismatch: {context.name}")
-                except OSError as exc:
-                    problems.append(f"Could not read context sidecar {context.name}: {exc}")
+            if extended:
+                context = part_dir / _safe_manifest_filename(item.get("context_filename"))
+                expected_files.add(context.name)
+                if not context.is_file():
+                    problems.append(f"Missing context sidecar: {context.name}")
+                else:
+                    try:
+                        if sha256_bytes(context.read_bytes()) != item.get("context_sha256"):
+                            problems.append(f"Context hash mismatch: {context.name}")
+                    except OSError as exc:
+                        problems.append(f"Could not read context sidecar {context.name}: {exc}")
         try:
-            if (part_dir / INDEX_MD).read_text(encoding="utf-8") != render_source_index(manifest):
-                problems.append("INDEX.md differs from manifest-generated content")
-            if (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
-                problems.append("README_AI.md differs from manifest-generated content")
+            index_renderer = render_source_index if extended else render_compact_source_index
+            if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
+                problems.append("INDEX.md differs from generated content")
+            if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+                problems.append("README_AI.md differs from generated content")
         except (OSError, UnicodeError):
             problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
-        rebuilt = b"".join(chunks)
-        digest = sha256_bytes(rebuilt)
+        actual_files = {p.name for p in part_dir.iterdir() if p.is_file()}
+        problems.extend(f"Unexpected file in part directory: {name}" for name in sorted(actual_files - expected_files))
+        problems.extend(f"Missing generated file: {name}" for name in sorted(expected_files - actual_files))
+        digest = sha256_bytes(b"".join(chunks))
         if digest != manifest["source_sha256"]:
             problems.append("Reconstructed SHA-256 differs from original source SHA-256")
         if problems:
             print("[FAIL] Verification failed:")
-            for p in problems:
-                print(f" - {p}")
+            for problem in problems:
+                print(f" - {problem}")
             return 1
         print(f"[OK] {len(manifest['parts'])} parts verified; reconstructed SHA-256 {digest}")
+        print("[OK] Compact index mode." if not extended else "[OK] Extended AI context mode.")
         return 0
     except Exception as exc:
         print(f"[ERROR] {exc}")
         return 2
+
+
 
 
 def cmd_join(args: argparse.Namespace) -> int:
