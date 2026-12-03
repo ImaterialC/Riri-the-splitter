@@ -5,13 +5,47 @@ import json
 import math
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .paths import normalize_path_text
 
 PROFILE_COUNT = 5
 STORE_VERSION = 1
+_PROFILE_SAVE_LOCK = threading.RLock()
+
+
+@contextmanager
+def _profile_store_lock(target: Path) -> Iterator[None]:
+    """Serialize profile replacement across threads and Riri processes."""
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(lock_path), flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(descriptor).st_size == 0:
+                os.write(descriptor, b"\\0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 DEFAULT_PROFILE: dict[str, Any] = {
     "name": "Project",
     "source": "",
@@ -204,22 +238,25 @@ def save_store(data: dict[str, Any], path: Path | None = None) -> Path:
         active = 0
     payload = {"store_version": STORE_VERSION, "active_profile": active, "profiles": profiles}
     serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    except BaseException:
+    # Unique temp files prevent symlink reuse/collisions; the stable lock file
+    # serializes the final replace across simultaneous app instances.
+    with _PROFILE_SAVE_LOCK, _profile_store_lock(target):
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        temporary = Path(temporary_name)
         try:
-            temporary.unlink()
-        except OSError:
-            pass
-        raise
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
     return target
