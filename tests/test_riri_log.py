@@ -93,8 +93,12 @@ class RiriLogFormatTests(unittest.TestCase):
             self.assertEqual(record[2], "first line.\n        second line.")
             exported = StringIO()
             history.write_to(exported)
-            self.assertIn("first line.\n" + " " * 13 + "second line.", exported.getvalue())
-            self.assertNotIn(" " * 21 + "second line.", exported.getvalue())
+            expected_indent = len(record[0]) + len(record[1]) + 5 + 8
+            expected = (
+                f"{record[0]}  [{record[1]}] first line.\n"
+                + " " * expected_indent + "second line.\n"
+            )
+            self.assertEqual(exported.getvalue(), expected)
         finally:
             history.close()
 
