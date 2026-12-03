@@ -173,5 +173,33 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             self.assertGreater(result["tokens"], 0)
 
 
+    def test_gui_path_settings_do_not_stat_user_paths_on_tk_thread(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        gui = ast.parse((root / "src" / "riri_splitter" / "gui.py").read_text(encoding="utf-8"))
+        methods = {
+            node.name: node for node in ast.walk(gui)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        guarded = {"_read_settings", "_engine_args", "_clean", "_output_initial_dir"}
+
+        for name in guarded:
+            with self.subTest(method=name):
+                method = methods[name]
+                calls = [
+                    node.func.attr
+                    for node in ast.walk(method)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                ]
+                self.assertFalse(
+                    {"is_dir", "is_file", "exists", "resolve", "stat"}.intersection(calls),
+                    f"{name} performs synchronous filesystem checks",
+                )
+
+        settings_source = (root / "src" / "riri_splitter" / "gui.py").read_text(encoding="utf-8")
+        self.assertIn('self._source_kind == "checking"', settings_source)
+        self.assertIn('"source_kind": self._source_kind', settings_source)
+        self.assertIn('threading.Thread(target=worker, daemon=True).start()', settings_source)
+
+
 if __name__ == "__main__":
     unittest.main()

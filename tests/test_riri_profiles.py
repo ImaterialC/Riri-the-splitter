@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from riri_splitter.profiles import DEFAULT_PROFILE, normalize_profile
+from riri_splitter.profiles import DEFAULT_PROFILE, normalize_profile, save_store
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
@@ -41,6 +46,45 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
         self.assertFalse(invalid["group_multi_file_parts"])
         self.assertFalse(invalid["create_gitignore"])
         self.assertFalse(DEFAULT_PROFILE["create_gitignore"])
+
+
+    def test_concurrent_saves_use_unique_atomic_temporary_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "profiles.json"
+
+            def save(index: int) -> None:
+                profile = {"name": f"Concurrent {index}", "source": f"/source/{index}"}
+                save_store({"active_profile": index % 5, "profiles": [profile]}, target)
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                list(executor.map(save, range(32)))
+
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["profiles"]), 5)
+            self.assertIn(payload["profiles"][payload["active_profile"]]["name"],
+                          {f"Concurrent {index}" for index in range(32)})
+            self.assertEqual(list(Path(folder).glob(".profiles.json.*.tmp")), [])
+            self.assertFalse((Path(folder) / "profiles.json.tmp").exists())
+
+    def test_save_does_not_follow_a_preexisting_fixed_temp_symlink(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("Symbolic links are unavailable")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "profiles.json"
+            sentinel = root / "sentinel.txt"
+            old_temp = root / "profiles.json.tmp"
+            sentinel.write_text("keep me", encoding="utf-8")
+            try:
+                old_temp.symlink_to(sentinel)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a symlink on this runner: {exc}")
+
+            save_store({"active_profile": 0, "profiles": [{"name": "Fresh"}]}, target)
+
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
+            self.assertTrue(old_temp.is_symlink())
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["profiles"][0]["name"], "Fresh")
 
 
 if __name__ == "__main__":
