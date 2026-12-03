@@ -1,5 +1,8 @@
 # Riri Splitter v4
 
+> **For AI contributors:** read [docs/AI_HANDOFF.md](docs/AI_HANDOFF.md) first. It is the mandatory project handoff and execution contract. Then read [V1 vs V4 Output Research](docs/V1_V4_OUTPUT_RESEARCH.md) and follow the phased [Implementation Plan](docs/IMPLEMENTATION_PLAN.md). These documents are the source of truth; do not rely on chat history.
+
+
 Riri Splitter turns large source files and project folders into structure-aware parts for AI-assisted development.
 
 ## Launch
