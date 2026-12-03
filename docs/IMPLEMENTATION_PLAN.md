@@ -155,8 +155,11 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 ## Phase 11 — Compact project-first dashboard
 
-- [x] Open the GUI in a compact `980×640` window instead of maximizing; set an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
+- [x] Open the GUI in a compact `940×600` window instead of maximizing; retain an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
 - [x] Arrange Projects in two compact rows: five profile slots, then profile name and save.
+- [x] Move source mode/count inline beside Source and remove the dedicated status row; keep scan scope explicit in the Subfolders and Extensions controls.
+- [x] Move Exact part count beside the Exact parts per file strategy and enable it only for that strategy.
+- [x] Fit the configuration tab area to the selected Split or Options page so Split does not inherit unused Options height.
 - [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
 - [x] Separate configuration into dedicated Split and Options tabs; keep scan, safety, and output preferences out of the Split workspace.
 - [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
