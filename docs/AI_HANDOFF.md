@@ -5,13 +5,13 @@
 ## 1. Repository state
 
 - Repository: `ImaterialC/Riri-the-splitter`
-- Active work branch: `v4/feedback-v4-polish`
+- Active work branch: `v4/compact-layout-followup`
 - Baseline PR #1 ([Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)) is merged.
-- Active pull request: [#2 — feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2), open as a draft.
-- Current branch: `v4/feedback-v4-polish`; target branch: `main`; implementation head validated by CI: `d02ad4a12ed98c8b51f30a993ad4a47f3fa2ba47`.
-- Do not push implementation changes directly to `main`. Keep PR #2 as draft unless the user explicitly asks otherwise.
-- Current application baseline: `4.0.1`. The next merged PR advances patch to `4.0.2`.
-- Latest verified CI at the time of this update: PR run [#223](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47105293858), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
+- PR #2 — feedback-driven UX and output/navigation polish — merged into `main`. Active follow-up PR: [#3 — adaptive compact workspace](https://github.com/ImaterialC/Riri-the-splitter/pull/3), open as a draft.
+- Current work branch: `v4/compact-layout-followup`; target branch: `main` at `3541b19d3c339ba2be0661a6493e61dc40230a19` (release baseline `4.0.2`).
+- Do not push implementation changes directly to `main`. Keep follow-up work in its own pull request.
+- Current application baseline: `4.0.2` after PR #2 merged.
+- Latest verified follow-up CI: [run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
 
@@ -188,23 +188,25 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 
 ## 7.1 — Compact project-first dashboard
 
-The GUI now opens at a compact `980x640` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. Widget padding, button heights, row gaps, path-entry requested widths, tab padding, and optional Details content heights were reduced together. The Projects panel uses two rows: five preset slots on top, then profile name and Save. The layout remains project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
+The GUI now opens at a compact `940x600` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. The main notebook has three pages: **Project**, **Estimate**, and **Log**. Project contains the five project profiles, Project Folders, nested Split / Options settings, and the six primary actions. Clicking Estimate switches to Estimate; Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output switch to Log when their workflows begin. The Projects panel uses two rows: five preset slots on top, then profile name and Save. Project Folders shows source mode/count inline beside Source, removing the dedicated status row; scan scope remains explicit through the shorter Subfolders and Extensions labels. Exact part count sits beside Exact parts per file and is enabled only for that strategy. Numeric settings use compact fixed-width fields (8 characters for budget/threshold values and file-size safety limit; 6 for exact part count), not stretched columns. The nested Split / Options tab container still resizes to the active page's requested height. When a saved profile has an empty extension list, the GUI fills it from `riri_engine.SUPPORTED_EXTENSIONS`; custom lists are preserved per profile.
 
 The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary path/profile controls use compact Unicode/emoji icon-only buttons: 📄 selects a source file, 📁 selects a source folder, 📂 selects the output folder, ↗ opens the output folder, and 💾 saves the active profile. Each has a descriptive tooltip; do not remove those tooltips. The icons use Windows' built-in Segoe UI Emoji font and add no third-party assets or runtime dependencies.
 
-Quick Estimate and Activity now share one optional, collapsible **Details** area with tabs. It starts collapsed to preserve project workspace height. Estimate automatically expands/selects its tab when invoked; engine operations expand/select Activity. This keeps both information views available without displaying both simultaneously. The tab content is constructed once and reused; do not rebuild widgets when switching tabs.
+Estimate and Log are now independent main tabs. Estimate displays the metrics and per-file projection table. Log contains the read-only process/activity stream. Keep the Estimate and Log pages separate; do not reintroduce the collapsible Details area.
 Configuration now uses a dedicated **Split / Options** tab bar. The Split tab contains strategy, per-part budgets, split thresholds, and context-line settings. The Options tab has its own stable, full-width workspace with separate Scanning, Safety, and Output groups; it does not share horizontal space with Split or resize the Split layout when selected. Keep future non-splitting controls in Options. Do not move required source/output path controls or the six primary actions into either tab.
 
-The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially at the minimum width and with long project paths/profile names.
+The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially main-tab switching, nested Split / Options height, the minimum width, and the long prefilled Extensions entry.
 
 ## 8. Last verified handoff snapshot
 
 - Snapshot date: December 3, 2026.
-- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`. The canonical application version on `main` is `4.0.1`.
-- PR #2 is open and draft: [Riri Splitter v4: feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2).
-- Current branch: `v4/feedback-v4-polish`. The latest complete-window compaction code revision is `8d6997915df7d271ed47491c1eb7ae7fe3dbd9a8`; it sets `980x640` startup geometry and `820x540` minimum size, compacts widget spacing and path-field requests, and lays out Projects in two rows. The latest branch head also includes synchronized README, plan, and handoff notes.
-- PR #2 base SHA / current main baseline: `b33bd30bfb973bc28fd3925e200ff9413ecea2bd`; the live main ref was rechecked at this SHA and the main version remains `4.0.1`. No implementation changes from this task were pushed to main.
-- Current PR head: `1d9ebeada3ed9790051c60d962f4f5e93c4ac3c9`. The compact-window implementation and synchronized documentation passed compile and the full unittest matrix on Python 3.10, 3.12, and 3.13 in [push CI run #313](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119910536) and [PR CI run #314](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119922039). The PR remains open, draft, and unmerged.
+- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`.
+- PR #2 merged into `main` at merge commit `1a4eedf7d7542bd099c55a53b843f435f5a13a8a`; the post-merge version workflow advanced the app to `4.0.2`.
+- Current `main` baseline: `3541b19d3c339ba2be0661a6493e61dc40230a19`. No follow-up layout changes have been pushed to `main`.
+- Active follow-up PR #3: [Riri Splitter v4: adaptive compact workspace follow-up](https://github.com/ImaterialC/Riri-the-splitter/pull/3), draft, targeting `main`.
+- Current branch: `v4/compact-layout-followup`; PR #3 tracks the live branch head.
+- Current follow-up includes the Project / Estimate / Log UI, compact numeric fields, automatic Extensions defaults, and a CLI help formatting fix: the literal percent in --max-lines help is escaped as %% in source. Regression coverage requests split --help and checks the rendered +10% lines text independent of terminal wrapping. CI matrix includes Python 3.15 to cover the user's runtime.
+- The current head passed compile and the full unittest matrix on Python 3.10, 3.12, 3.13, and 3.15 in [push CI run #365](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153311278) and [PR CI run #366](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153333701). Windows 10/11 visual inspection remains outstanding.
 - New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
 - Per-source INDEX.md carries a class/function jump map and explicit cross-part mapping in both output modes. Extended context is slimmer: imports and the most informative constructor hints appear once in README_AI.md; function-local assignments are not indexed. New profiles default to 12 neighboring context lines; saved existing values are preserved.
 - docs/FEEDBACK_V4_REVIEW.md records the AI feedback synthesis and the Git line-ending integrity caveat measured in the supplied Misora reference artifacts.

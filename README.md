@@ -9,14 +9,14 @@ Riri turns large source files and project folders into structure-aware parts for
 - GUI: double-click `run_gui.bat`.
 - CLI: double-click `run_cli.bat` for the interactive workflow, or pass command-line options.
 - GUI startup: drag exactly one source file or one project folder onto `run_gui.bat`. While the GUI is open, drop exactly one file or folder anywhere inside its window.
-- The source status indicator shows file mode or folder mode, including recursive/top-level and extension-filter status. Multiple simultaneous items are rejected.
+- The source mode and file/folder count are shown inline beside **Source**. **Subfolders** and **Extensions** remain explicit scan controls, with full explanations in tooltips. Multiple simultaneous drop items are rejected.
 - Every actionable GUI control and primary action button has a tooltip describing its effect and relevant safety considerations. Secondary path/profile controls use compact Unicode/emoji icons (file, folder, output, open, save); the six primary actions remain text-only.
-- The GUI opens as a compact `980×640` window (minimum `820×540`) rather than maximizing. The Projects panel places the five profile slots on one short row and the profile name/save control on a second row. Folder fields, control padding, tab spacing, and optional Details height are tightened to fit the smaller workspace. **Details** remains collapsible and combines **Estimate** and **Activity** in one tabbed area, opening the relevant tab when either task runs.
+- The GUI opens as a compact `940×600` window (minimum `820×540`) rather than maximizing. Its main tabs are **Project**, **Estimate**, and **Log**. All project/profile, folder, Split/Options, and action controls live in Project. Clicking **Estimate** opens the Estimate tab; Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output open Log when they start. Projects uses two rows; Project Folders shows source mode/count inline, with shorter **Subfolders** and **Extensions** labels. Exact part count sits beside its strategy. Numeric fields use compact fixed widths rather than stretching across the workspace.
 - Configuration is separated into **Split** and **Options** tabs. Split keeps the strategy, part budgets, thresholds, and context-line settings together; Options has its own full-width workspace for scanning, safety, and output preferences.
 
 ## Source scan options
 
-Folder sources expose **Include subfolders** and **Target extensions** beside the Source field. Both are disabled for a single-file source.
+Folder sources expose **Subfolders** and **Extensions** beside the Source field. Both are disabled for a single-file source. The editable Extensions field is prefilled from the engine's complete supported-extension list when a new or older saved profile has no custom list; custom per-profile lists are preserved.
 
 - **Include subfolders** on: scan nested folders. Off: scan only the selected folder's top level.
 - **Target extensions** on: use the comma-separated extension field. Leave the field blank to use Riri's supported default extensions.
