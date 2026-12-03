@@ -30,6 +30,7 @@ import stat
 import sys
 import tempfile
 import tokenize
+import traceback
 import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -37,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Optional
+from time import perf_counter
 
 from riri_version import VERSION
 
@@ -44,6 +46,8 @@ TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
 ROOT_MARKER = ".ai-code-splitter-root.json"
 SOURCE_MANIFEST = "manifest.json"
+COMPACT_METADATA = ".riri-metadata.json"
+SYMBOL_INDEX = "SYMBOLS.md"
 INDEX_MD = "INDEX.md"
 README_AI = "README_AI.md"
 
@@ -552,9 +556,10 @@ def analyse_python(text: str) -> Analysis:
                         resolved.add(candidate)
                 elif call in by_qual:
                     resolved.add(call)
-                elif len(by_short.get(short, [])) == 1:
+                elif "." not in call and len(by_short.get(short, [])) == 1:
                     resolved.add(by_short[short][0].qualified_name)
-            sym.calls = sorted(resolved) if resolved else sym.calls[:40]
+            # Omit unknown/external calls and builtins rather than guessing from receiver names.
+            sym.calls = sorted(resolved)
         reverse: dict[str, set[str]] = defaultdict(set)
         for sym in symbols:
             for call in sym.calls:
@@ -1160,9 +1165,6 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
         "", "## Nearby declarations",
         "- Previous: " + (f"`{before[-1].qualified_name}` (L{before[-1].start_line}–L{before[-1].end_line})" if before else "none"),
         "- Next: " + (f"`{after[0].qualified_name}` (L{after[0].start_line}–L{after[0].end_line})" if after else "none"),
-        "",
-        "Imports and constructor attributes are listed once in README_AI.md. "
-        "Do not load every context note or the machine-oriented manifest for routine navigation.",
     ])
     if context_lines > 0:
         prev_start = max(1, part.start_line - context_lines)
@@ -1194,12 +1196,7 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
     if analysis.warnings:
         lines.extend(["", "## Parser and safety warnings"])
         lines.extend([f"- {warning}" for warning in analysis.warnings])
-    lines.extend([
-        "", "## Editing rule",
-        "This is a source fragment, not necessarily a standalone Python module. "
-        "Edit only the numbered source part; context excerpts are read-only. Use Verify/Join to validate reconstruction.",
-        "",
-    ])
+    lines.extend(["", "- Advisory context only; the numbered source part is authoritative.", ""])
     return "\n".join(lines)
 
 
@@ -1702,6 +1699,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "parse_message": analysis.parse_message,
             "config": config,
             "config_signature": config_sig,
+            "symbol_index": True,
             "imports": analysis.imports,
             "symbols": [asdict(s) for s in analysis.symbols],
             "scopes": analysis.scopes,
@@ -1713,10 +1711,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         }
         index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
         _atomic_write(stage / INDEX_MD, index.encode("utf-8"))
+        _atomic_write(stage / SYMBOL_INDEX, render_symbol_index(manifest).encode("utf-8"))
         if extended_output:
             _atomic_write(stage / SOURCE_MANIFEST, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
+        else:
+            _atomic_write(stage / COMPACT_METADATA, _compact_metadata_text(manifest).encode("utf-8"))
         report("Publishing verified output directory.")
         _replace_owned_directory(stage, part_dir, args.force)
     except Exception:
@@ -1731,7 +1732,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "warnings": sorted(set(warnings))}
 
 
-def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
+def _render_legacy_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     """Create a full declaration map and a concise index of symbols crossing part boundaries."""
     parts = manifest.get("parts", [])
     symbols = [
@@ -1817,8 +1818,186 @@ COMPACT_MANIFEST_START = "<!-- RIRI_COMPACT_MANIFEST"
 COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 
+
+
+def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
+    """Create a source declaration map with correct full-span links."""
+    parts = manifest.get("parts", [])
+    symbols = [
+        item for item in manifest.get("symbols", [])
+        if item.get("kind") in {"class", "function", "async_function"}
+    ]
+    rows: list[tuple[int, str, int, str, list[dict[str, Any]]]] = []
+    for symbol in symbols:
+        start_line = int(symbol.get("start_line", 0))
+        end_line = int(symbol.get("end_line", start_line))
+        kind = str(symbol.get("kind", ""))
+        matching = [
+            part for part in parts
+            if not (
+                int(part.get("end_line", 0)) < start_line
+                or int(part.get("start_line", 0)) > end_line
+            )
+        ]
+        if matching:
+            rows.append((start_line, str(symbol.get("qualified_name") or symbol.get("name") or "?"),
+                         end_line, kind, matching))
+    rows.sort(key=lambda item: (item[0], item[1]))
+    lines = [
+        "", "## Symbol jump map", "",
+        "Search a class or function and open its linked source part(s).",
+        "", "| Symbol | Original lines | Part(s) |", "|---|---:|---|",
+    ]
+    for start_line, name, end_line, _kind, matching in rows:
+        links = ", ".join(f"[P{int(part['number']):03d}]({part['filename']})" for part in matching)
+        lines.append(f"| {name} | L{start_line}-L{end_line} | {links} |")
+    if not rows:
+        lines.append("| No class/function declarations | - | - |")
+    cross = [row for row in rows if row[3] != "class" and len(row[4]) > 1]
+    lines.extend(["", "## Cross-part symbols", ""])
+    if cross:
+        lines.extend(["| Symbol | Original lines | Parts |", "|---|---:|---|"])
+        for start_line, name, end_line, _kind, matching in cross:
+            links = ", ".join(f"[P{int(part['number']):03d}]({part['filename']})" for part in matching)
+            lines.append(f"| {name} | L{start_line}-L{end_line} | {links} |")
+    else:
+        lines.append("- No function spans more than one part.")
+    return lines
+
+
+def render_symbol_index(manifest: dict[str, Any]) -> str:
+    lines = [f"# Symbol map — {manifest['source_name']}", "",
+             "Search a class or function and open the linked source part(s).", ""]
+    lines.extend(_render_symbol_jump_map(manifest))
+    return "\n".join(lines) + "\n"
+
+
+def render_source_index(manifest: dict[str, Any]) -> str:
+    lines = [
+        f"# Split index — {manifest['source_name']}", "",
+        f"- Source: {manifest['source_relative_path']}",
+        f"- SHA-256: {manifest['source_sha256']}",
+        f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
+        f"- Parser: {manifest['parser']}; status: {manifest['parse_status']}",
+        f"- Encoding: {manifest['encoding']}; BOM: {manifest['bom_hex'] or 'none'}",
+        "", "## Parts", "",
+        "| Part | Source file | Original lines / columns | Bytes | Est. tokens | SHA-256 | Cut before | Cut after | Syntax | Context |",
+        "|---:|---|---|---:|---:|---|---|---|---|---|",
+    ]
+    for part in manifest["parts"]:
+        context = f"[context]({part['context_filename']})" if manifest.get("extended_output", True) else "-"
+        lines.append(
+            f"| {part['number']:03d} | [P{part['number']:03d}]({part['filename']}) "
+            f"| L{part['start_line']}:{part['start_col']}-L{part['end_line']}:{part['end_col']} "
+            f"| {part['raw_bytes']} | {part['est_tokens']} | {part['sha256']} "
+            f"| {part['cut_before']} | {part['cut_after']} | {part.get('standalone_syntax', 'not_checked')} | {context} |"
+        )
+    if manifest.get("symbol_index") is True:
+        lines.extend(["", f"- Symbol map: [{SYMBOL_INDEX}]({SYMBOL_INDEX})"])
+    else:
+        lines.extend(_render_symbol_jump_map(manifest))
+    warnings = manifest.get("warnings", [])
+    if warnings:
+        lines.extend(["", "## Warnings", ""])
+        lines.extend(f"- {warning}" for warning in warnings)
+    lines.extend([
+        "", "## Integrity", "",
+        f"- Reconstruction verified before publication: {manifest['reconstruction_verified']}",
+        f"- Reconstructed SHA-256: {manifest['reconstruction_sha256']}",
+        "", "Source part files contain exact source bytes only. Context sidecars are advisory.", "",
+    ])
+    return "\n".join(lines)
+
+
+COMPACT_MANIFEST_START = "<!-- RIRI_COMPACT_MANIFEST"
+COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
+
+
+def _compact_manifest_data(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Minimal machine state; intentionally separate from human-facing navigation."""
+    minimal = {
+        key: manifest[key]
+        for key in (
+            "tool_id", "manifest_version", "tool_version", "extended_output",
+            "created_at", "source_relative_path", "source_name", "source_sha256",
+            "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
+            "bom_hex", "newline_types", "parser", "parse_status", "parse_message",
+            "config", "config_signature", "warnings", "reconstruction_sha256",
+            "reconstruction_verified", "symbol_index",
+        ) if key in manifest
+    }
+    minimal["symbols"] = [
+        {key: symbol.get(key) for key in ("name", "qualified_name", "kind", "start_line", "end_line")}
+        for symbol in manifest.get("symbols", [])
+        if symbol.get("kind") in {"class", "function", "async_function"}
+    ]
+    minimal["parts"] = [
+        {key: part.get(key) for key in (
+            "number", "filename", "start_line", "end_line", "start_col", "end_col",
+            "start_byte", "end_byte", "line_count", "raw_bytes", "est_tokens",
+            "cut_before", "cut_after", "sha256", "context_filename", "context_sha256",
+        )} for part in manifest["parts"]
+    ]
+    return minimal
+
+
+def _compact_metadata_text(manifest: dict[str, Any]) -> str:
+    return json.dumps(_compact_manifest_data(manifest), ensure_ascii=False, indent=2) + "\n"
+
+
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    """Render a compact V1-inspired symbol index with embedded integrity metadata."""
+    """Human-only Compact index; machine state is stored separately."""
+    tick = chr(96)
+    source_name = manifest["source_name"]
+    source_path = manifest["source_relative_path"]
+    source_sha = manifest["source_sha256"]
+    source_lines = manifest["source_lines"]
+    source_bytes = manifest["source_bytes"]
+    source_tokens = manifest["source_estimated_tokens"]
+    parser = manifest["parser"]
+    parse_status = manifest["parse_status"]
+    lines = [
+        f"# Split index — {source_name}", "",
+        f"- Source: {tick}{source_path}{tick}",
+        f"- Source SHA-256: {tick}{source_sha}{tick}",
+        f"- Original: {source_lines} lines, {source_bytes} bytes, ~{source_tokens} estimated tokens",
+        f"- Parser: {tick}{parser}{tick}; status: {tick}{parse_status}{tick}",
+        "", "## Parts", "",
+        "| Part | File | Original lines | Lines | Bytes | Est. tokens | SHA-256 |",
+        "|---:|---|---:|---:|---:|---:|---|",
+    ]
+    for part in manifest["parts"]:
+        number = int(part["number"])
+        filename = part["filename"]
+        start_line = part["start_line"]
+        end_line = part["end_line"]
+        line_count = part["line_count"]
+        raw_bytes = part["raw_bytes"]
+        est_tokens = part["est_tokens"]
+        digest = part["sha256"]
+        lines.append(
+            f"| {number:03d} | [P{number:03d}]({filename}) | L{start_line}-L{end_line} | {line_count} "
+            f"| {raw_bytes} | {est_tokens} | {tick}{digest}{tick} |"
+        )
+    if manifest.get("symbol_index") is True:
+        lines.extend(["", f"- Symbol map: [{SYMBOL_INDEX}]({SYMBOL_INDEX})"])
+    else:
+        lines.extend(_render_symbol_jump_map(manifest))
+    warnings = manifest.get("warnings", [])
+    if warnings:
+        lines.extend(["", "## Warnings", ""])
+        lines.extend(f"- {warning}" for warning in warnings)
+    verified = manifest["reconstruction_verified"]
+    digest = manifest["reconstruction_sha256"]
+    lines.extend(["", "## Integrity",
+                  f"- Reconstruction verified: {tick}{verified}{tick}",
+                  f"- Reconstructed SHA-256: {tick}{digest}{tick}", ""])
+    return "\n".join(lines)
+
+
+def render_compact_source_index_legacy(manifest: dict[str, Any]) -> str:
+    """Render the pre-external-metadata Compact index for backward compatibility."""
+    return     """Render a compact V1-inspired symbol index with embedded integrity metadata."""
     tick = chr(96)
     lines = [
         f"# Split index — {manifest['source_name']}", "",
@@ -1836,7 +2015,7 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
             f"| L{part['start_line']}–L{part['end_line']} | {part['line_count']} "
             f"| {part['raw_bytes']} | {part['est_tokens']} | {tick}{part['sha256']}{tick} |"
         )
-    lines.extend(_render_symbol_jump_map(manifest))
+    lines.extend(_render_legacy_symbol_jump_map(manifest))
     minimal = {
         key: manifest[key]
         for key in (
@@ -1874,49 +2053,27 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
 
 
 
+
+
+def _render_index_for_manifest(manifest: dict[str, Any]) -> str:
+    if manifest.get("extended_output", True) is True:
+        return render_source_index(manifest)
+    if manifest.get("_legacy_embedded_metadata") is True:
+        return render_compact_source_index_legacy(manifest)
+    return render_compact_source_index(manifest)
+
 def render_ai_readme(manifest: dict[str, Any]) -> str:
-    lines = [
-        f"# AI reading guide — {manifest['source_name']}", "",
-        "This directory is a reference view of one source file; numbered parts are not guaranteed to be importable modules.", "",
-        "1. Read `INDEX.md` and search its **Symbol jump map** for the class/function you need.",
-        "2. Open only the linked source part(s), matching context note(s), and adjacent parts when a symbol crosses a boundary.",
-        "3. Use **Cross-part symbols** to find functions continued in another part.",
-        "4. Context notes are advisory; numbered source parts are authoritative.",
-        "5. Do not load every context note or the machine-oriented `manifest.json` for routine analysis.",
-        "6. After intentional edits, use `join`; modified parts are rejected by default.",
-        "", "## Shared source context (read once)", "",
-        "Imports and constructor hints are listed once here instead of being repeated in every part context note.",
-        "", "### Imports",
-    ]
-    imports = manifest.get("imports", [])
-    lines.extend([f"- `{item}`" for item in imports] or ["- No imports detected"])
-    constructors = [
-        item for item in manifest.get("symbols", [])
-        if item.get("qualified_name", "").endswith(".__init__")
-    ]
-    constructor = max(
-        constructors,
-        key=lambda item: len(item.get("self_attributes", [])),
-        default=None,
-    )
-    if constructor and constructor.get("self_attributes"):
-        attrs = constructor["self_attributes"]
-        preview = attrs[:100]
-        lines.extend(["", "### Constructor attributes", "", ", ".join(f"`{item}`" for item in preview)])
-        if len(attrs) > len(preview):
-            lines.append(f"{len(attrs) - len(preview)} additional attributes omitted.")
-    lines.extend([
-        "", "## Parsing and confidence", "",
-        f"- Parser: `{manifest['parser']}`",
-        f"- Parse status: `{manifest['parse_status']}`",
-        f"- Message: {manifest.get('parse_message') or 'none'}",
-        "- Token counts are rough estimates, not exact tokens for any particular AI model.",
-        "", "## Safety", "",
-        "- Review for credentials/secrets before sharing generated source copies.",
-        "- Clean only removes verified Riri-owned part folders.",
-        "- Original files are never modified by `split`.", "",
+    """Short optional guide; navigation lives in INDEX.md and SYMBOLS.md."""
+    return "\n".join([
+        "# AI guide — " + str(manifest.get("source_name", "source")),
+        "",
+        "Search INDEX.md, then SYMBOLS.md for a class or function; open only the linked source part(s).",
+        "Read a matching .context.md only when scope or neighboring context is needed.",
+        "Source parts are authoritative fragments, not necessarily standalone modules.",
+        "manifest.json is machine-only for Verify/Join/cache/Clean; do not load it for code navigation.",
+        "Split never modifies the original source.",
+        "",
     ])
-    return "\n".join(lines)
 
 
 
