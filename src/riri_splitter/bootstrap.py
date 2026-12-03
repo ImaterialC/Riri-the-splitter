@@ -1,5 +1,6 @@
 """Minimal GUI bootstrap: paint the first window before importing the dashboard."""
 from __future__ import annotations
+from pathlib import Path
 import sys
 import time
 
@@ -15,6 +16,16 @@ def main() -> None:
         except Exception:
             pass
         return
+    # Use the repository's original 64x64 artwork for the first window too.
+    # Retain the PhotoImage on the root; Tk otherwise may release its image data.
+    try:
+        icon_path = Path(__file__).resolve().parents[2] / "Riri.png"
+        icon = tk.PhotoImage(file=str(icon_path))
+        root.iconphoto(True, icon)
+        root._riri_icon_photo = icon  # type: ignore[attr-defined]
+    except (OSError, tk.TclError):
+        pass
+
     startup_paths = sys.argv[1:]
     root.title("Riri Splitter")
     root.geometry("760x460")

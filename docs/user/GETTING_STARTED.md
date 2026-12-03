@@ -6,7 +6,7 @@ This guide covers the normal desktop workflow. For exact limits, output schemas,
 
 Use Windows 10 or 11 with Python 3.10 or newer. Install Python with **Tkinter** enabled; no third-party Python package is required.
 
-Open `run_gui.vbs` to start the desktop interface. Use `run_gui.bat` when you prefer a visible command wrapper. For a terminal workflow, run `run_cli.bat --help` from the repository.
+Open `run_gui.vbs` to start the desktop interface. Use `run_gui.bat` when you prefer a visible command wrapper. To create a desktop shortcut with the Riri icon, double-click `Create Riri Shortcut.vbs` once; keep the repository folder in place so the shortcut can find the launcher and icon. For a terminal workflow, run `run_cli.bat --help` from the repository.
 
 You can drag one source file or one project folder onto `run_gui.bat`. In the open window, drop one file or folder anywhere in the application. Riri processes one source selection at a time.
 

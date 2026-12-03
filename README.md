@@ -12,6 +12,8 @@ Requirements: **Windows 10/11** and **Python 3.10+** with Tkinter. Riri uses onl
 
 Drop one file or one folder onto the GUI launcher, or drop one item into the open application.
 
+To create a desktop shortcut with the Riri icon, double-click `Create Riri Shortcut.vbs` once. It creates `Riri Splitter.lnk` on the current user's Desktop. Keep the repository folder in place after creating the shortcut. The GUI uses the original `Riri.png`; the shortcut uses its matching `Riri.ico`. Windows controls the icons shown for the `.bat` and `.vbs` files themselves, so the custom artwork is applied to the shortcut and application window.
+
 ## Typical workflow
 
 1. Select a source file or project folder and an output parent folder.
