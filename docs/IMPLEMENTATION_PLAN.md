@@ -155,8 +155,11 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 ## Phase 11 — Compact project-first dashboard
 
-- [x] Open the GUI in a compact `980×640` window instead of maximizing; set an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
+- [x] Open the GUI in a compact `940×600` window instead of maximizing; retain an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
 - [x] Arrange Projects in two compact rows: five profile slots, then profile name and save.
+- [x] Move source mode/count inline beside Source and remove its dedicated status row; keep scan scope explicit through Subfolders and Extensions.
+- [x] Move Exact part count beside Exact parts per file; enable the count field only in that strategy.
+- [x] Fit the Split / Options tab area to the active page so Split does not reserve unused Options height.
 - [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
 - [x] Separate configuration into dedicated Split and Options tabs; keep scan, safety, and output preferences out of the Split workspace.
 - [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
@@ -164,7 +167,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
 - [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
 - [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
-- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 after compacting the complete window; push run [#313](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119910536) and PR run [#314](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119922039) passed.
+- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 after the adaptive layout follow-up; [run #327](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144237600) passed.
 - [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
 
 **Acceptance:** initial view prioritizes project setup and actions; six primary actions remain recognizable text buttons; Estimate and Activity never consume separate permanent dashboard regions; the user can collapse Details when neither is needed. Linux CI is not a substitute for physical Windows visual verification.
