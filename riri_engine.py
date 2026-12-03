@@ -57,6 +57,7 @@ SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 MAX_EXACT_DP_CELLS = 8_000_000
 MAX_EXACT_DP_TRANSITIONS = 30_000_000
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_RECONSTRUCTION_BYTES = 4 * 1024 * 1024 * 1024
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -2000,10 +2001,13 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
     if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
         raise RuntimeError("Part metadata has an invalid source SHA-256.")
-    if not isinstance(manifest.get("reconstruction_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["reconstruction_sha256"]):
-        raise RuntimeError("Part metadata has an invalid reconstruction SHA-256.")
-    if manifest.get("reconstruction_verified") is not True:
-        raise RuntimeError("Part metadata does not declare a verified reconstruction.")
+    source_bytes = manifest.get("source_bytes")
+    if isinstance(source_bytes, bool) or not isinstance(source_bytes, int) or source_bytes < 0:
+        raise RuntimeError("Part metadata has an invalid source byte count.")
+    if source_bytes > MAX_RECONSTRUCTION_BYTES:
+        raise RuntimeError(
+            f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+        )
     if not isinstance(manifest.get("reconstruction_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["reconstruction_sha256"]):
         raise RuntimeError("Part metadata has an invalid reconstruction SHA-256.")
     if manifest.get("reconstruction_verified") is not True:
@@ -2014,10 +2018,27 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
     extended = manifest.get("extended_output", True) is True
     if not extended and manifest.get("extended_output") is not False:
         raise RuntimeError("Part metadata has an invalid output-mode flag.")
+    declared_part_bytes = 0
     for expected_number, item in enumerate(parts, 1):
         if not isinstance(item, dict) or item.get("number") != expected_number:
             raise RuntimeError("Part metadata contains an invalid part entry or sequence.")
-        _safe_manifest_filename(item.get("filename"))
+        filename = _safe_manifest_filename(item.get("filename"))
+        raw_bytes = item.get("raw_bytes")
+        if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or raw_bytes < 1:
+            raise RuntimeError(f"Part {expected_number} has an invalid byte count.")
+        declared_part_bytes += raw_bytes
+        if declared_part_bytes > MAX_RECONSTRUCTION_BYTES:
+            raise RuntimeError(
+                f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+            )
+        part_path = part_dir / filename
+        if part_path.is_symlink() or _is_junction(part_path) or not part_path.is_file():
+            raise RuntimeError(f"Part {expected_number} is missing or is a reparse point.")
+        try:
+            if part_path.stat().st_size != raw_bytes:
+                raise RuntimeError(f"Part {expected_number} byte count differs from its manifest.")
+        except OSError as exc:
+            raise RuntimeError(f"Could not inspect part {expected_number}: {exc}") from exc
         if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
             raise RuntimeError(f"Part {expected_number} has an invalid SHA-256.")
         if extended:
@@ -2026,6 +2047,8 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
                 raise RuntimeError(f"Part {expected_number} has an invalid context SHA-256.")
         elif item.get("context_filename") != "" or item.get("context_sha256") != "":
             raise RuntimeError(f"Compact part {expected_number} unexpectedly references context files.")
+    if declared_part_bytes != source_bytes:
+        raise RuntimeError("Part byte counts do not match the manifest source byte count.")
     return manifest
 
 

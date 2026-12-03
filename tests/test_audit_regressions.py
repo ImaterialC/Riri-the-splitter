@@ -131,7 +131,15 @@ class AuditRegressionTests(unittest.TestCase):
             base = Path(folder)
             part_dir = self._split(base / "module.py", base / "generated")
             with mock.patch.object(riri_engine, "MAX_MANIFEST_BYTES", 16):
-                with self.assertRaisesRegex(RuntimeError, "Invalid or oversized"):
+                with self.assertRaisesRegex(RuntimeError, "exceeds the"):
+                    riri_engine.load_part_manifest(part_dir)
+
+    def test_declared_reconstruction_size_is_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            part_dir = self._split(base / "module.py", base / "generated")
+            with mock.patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1):
+                with self.assertRaisesRegex(RuntimeError, "Reconstruction exceeds"):
                     riri_engine.load_part_manifest(part_dir)
 
     def test_root_index_fallback_never_overwrites_unowned_user_files(self) -> None:
