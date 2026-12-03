@@ -158,7 +158,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Escape the literal percentage sign in the --max-lines argparse help text (%% in the source renders as %).
 - [x] Add a regression test that invokes split --help and asserts the +10% lines text renders successfully.
 - [x] Extend the CI version matrix to include Python 3.15, matching the user's runtime.
-- [ ] Run compile and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15.
+- [x] Run compile and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15; [push CI run #365](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153311278) and [PR CI run #366](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153333701) passed.
 
 **Acceptance:** building the parser and requesting split help must succeed on every supported CI version, and the displayed help must contain a literal percent sign.
 
