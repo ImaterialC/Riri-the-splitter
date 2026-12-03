@@ -1376,15 +1376,16 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         return {"status": "kept", "source": str(source), "reason": "below split thresholds" + (f"; {stale_note}" if stale_note else "")}
 
     source_sha = sha256_bytes(raw)
+    extended_output = not getattr(args, "compact_output", False)
     config = {
         "tool_version": TOOL_VERSION, "max_lines": args.max_lines, "max_bytes": args.max_bytes,
         "max_tokens": args.max_tokens, "target_parts": getattr(args, "target_parts", None),
-        "context_lines": args.context_lines,
+        "context_lines": args.context_lines, "extended_output": extended_output,
         "encoding": codec, "parser_mode": "auto-v1",
     }
     config_sig = sha256_bytes(json.dumps(config, sort_keys=True).encode("utf-8"))
     if _part_dir_cache_valid(part_dir, source_sha, config_sig) and not args.force:
-        return {"status": "cached", "source": str(source), "parts": len(_load_json(part_dir / SOURCE_MANIFEST).get("parts", [])), "output": str(part_dir)}
+        return {"status": "cached", "source": str(source), "parts": len(load_part_manifest(part_dir).get("parts", [])), "output": str(part_dir)}
 
     analysis = analyse_source(text, source)
     atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens)
@@ -1412,7 +1413,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             start_line, start_col = start_atom.line_start, start_atom.col_start
             end_line, end_col = end_atom.line_end, end_atom.col_end
             rel_part = f"{_safe_filename(source.stem, 56)}_part_{part_no:03d}_L{start_line}-L{end_line}{source.suffix}"
-            ctx_name = f"{_safe_filename(source.stem, 56)}_part_{part_no:03d}.context.md"
+            ctx_name = f"{_safe_filename(source.stem, 56)}_part_{part_no:03d}.context.md" if extended_output else ""
             symbols_here = [s.qualified_name for s in _symbols_for_part(analysis.symbols, start_line, end_line)]
             scopes_here = _scope_names_for_line(analysis.scopes, start_line)
             byte_start = start_atom.source_byte_start
@@ -1433,11 +1434,12 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                         byte_start, byte_end, line_count, len(data), rough_tokens("".join(a.text for a in subset)),
                         cut_before, cut_after, scopes_here, symbols_here, sha256_bytes(data), "", standalone_syntax)
             _atomic_write(stage / rel_part, data)
-            context = _render_context(part, analysis, analysis.symbols, analysis.imports, atoms,
-                                      args.context_lines, source_lines, source_rel, source_sha)
-            context_bytes = context.encode("utf-8")
-            part.context_sha256 = sha256_bytes(context_bytes)
-            _atomic_write(stage / ctx_name, context_bytes)
+            if extended_output:
+                context = _render_context(part, analysis, analysis.symbols, analysis.imports, atoms,
+                                          args.context_lines, source_lines, source_rel, source_sha)
+                context_bytes = context.encode("utf-8")
+                part.context_sha256 = sha256_bytes(context_bytes)
+                _atomic_write(stage / ctx_name, context_bytes)
             parts.append(part)
             manifest_parts.append(asdict(part))
 
@@ -1456,6 +1458,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "tool_id": TOOL_ID,
             "manifest_version": 1,
             "tool_version": TOOL_VERSION,
+            "extended_output": extended_output,
             "created_at": utc_now(),
             "source_relative_path": source_rel,
             "source_name": source.name,
@@ -1480,11 +1483,12 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "reconstruction_sha256": sha256_bytes(reconstructed),
             "reconstruction_verified": True,
         }
-        _atomic_write(stage / SOURCE_MANIFEST, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        index = render_source_index(manifest)
+        index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
         _atomic_write(stage / INDEX_MD, index.encode("utf-8"))
-        ai_readme = render_ai_readme(manifest)
-        _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
+        if extended_output:
+            _atomic_write(stage / SOURCE_MANIFEST, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            ai_readme = render_ai_readme(manifest)
+            _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
         _replace_owned_directory(stage, part_dir, args.force)
     except Exception:
         try:
@@ -1683,7 +1687,8 @@ def cmd_split(args: argparse.Namespace) -> int:
             print(f"[{status}] {path} — {msg}")
             for warning in result.get("warnings", []):
                 print(f"  [WARN] {warning}")
-        _write_root_index(output_root, results)
+        if target.is_dir():
+            _write_root_index(output_root, results)
         counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
         print("\n[SUMMARY] " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
         print(f"[INDEX] {output_root / INDEX_MD}")
@@ -1748,8 +1753,7 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
 def _safe_manifest_filename(value: Any) -> str:
     if not isinstance(value, str) or not value or Path(value).name != value or "/" in value or "\\" in value:
         raise RuntimeError(f"Unsafe filename in manifest: {value!r}")
-
-
+    return value
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -1942,6 +1946,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--threshold-lines", type=_non_negative_int, default=DEFAULT_THRESHOLD_LINES)
     sp.add_argument("--threshold-bytes", type=_non_negative_int, default=DEFAULT_THRESHOLD_BYTES)
     sp.add_argument("--context-lines", type=_non_negative_int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
+    sp.add_argument("--compact-output", action="store_true", help="Write source parts and an INDEX.md only; omit V4 context sidecars and JSON manifest")
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
