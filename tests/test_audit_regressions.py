@@ -301,8 +301,28 @@ class AuditRegressionTests(unittest.TestCase):
             detail = result["files_detail"][0]
             self.assertEqual(detail["available_atoms"], 2)
             self.assertEqual(detail["status"], "infeasible")
-            self.assertIn("only 2 split atom(s)", detail["reason"])
+            self.assertIn("only 2 non-empty split atom(s)", detail["reason"])
             self.assertEqual(detail["parts"], [])
+
+    def test_exact_parts_estimate_rejects_indivisible_atom_budget_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "source"
+            root.mkdir()
+            (root / "three_blocks.txt").write_text(("x" * 600 + "\n") * 3, encoding="utf-8")
+            result = estimate_source(
+                root, base / "output",
+                estimate_settings(
+                    strategy="exact_parts", target_parts=2,
+                    max_lines=100, max_bytes_kb=1, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"]["size"], 2)
+            self.assertEqual(detail["available_atoms"], 3)
+            self.assertEqual(detail["status"], "infeasible")
+            self.assertIn("cannot be produced by the current exact planner", detail["reason"])
 
     def test_ai_route_without_symbols_is_reported_as_part_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
