@@ -130,18 +130,45 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         lines = max(1, len(engine.physical_lines(sample_text))) if sample_text else (1 if size else 0)
         tokens = engine.rough_tokens(sample_text) if sample_text else 0
         available_atoms: int | None = None
+        exact_plan_feasible: bool | None = None
+        exact_plan_error = ""
         if not sampled:
             try:
                 codec, bom, full_text = engine.detect_encoding(
                     sample, path, str(settings.get("encoding", "auto"))
                 )
-                available_atoms = len(
-                    engine.make_atoms(full_text, codec, bom, max_bytes, max_tokens)
-                )
-            except (OSError, ValueError, RuntimeError):
-                # Do not claim exact-part atom feasibility when decoding or
-                # atomization could not be verified from the complete file.
+                atoms = engine.make_atoms(full_text, codec, bom, max_bytes, max_tokens)
+                available_atoms = len(atoms)
+                if exact_parts:
+                    if target_parts > available_atoms:
+                        exact_plan_feasible = False
+                        exact_plan_error = (
+                            f"only {available_atoms} non-empty split atom(s) are available"
+                        )
+                    else:
+                        try:
+                            engine.make_partition(
+                                atoms,
+                                engine.analyse_source(full_text, path),
+                                max_lines=max_lines,
+                                max_bytes=max_bytes,
+                                max_tokens=max_tokens,
+                                target_parts=target_parts,
+                            )
+                            exact_plan_feasible = True
+                        except RuntimeError as exc:
+                            exact_plan_error = str(exc)
+                            lowered = exact_plan_error.casefold()
+                            if "safe limit" in lowered or "safe work limit" in lowered:
+                                exact_plan_feasible = None
+                            else:
+                                exact_plan_feasible = False
+            except (OSError, ValueError, RuntimeError) as exc:
+                # Do not claim exact-part feasibility if decoding, atomization,
+                # or the bounded planner could not verify the complete file.
                 available_atoms = None
+                exact_plan_feasible = None
+                exact_plan_error = str(exc)
         if sampled:
             multiplier = size / len(sample)
             lines = max(1, round(lines * multiplier))
@@ -187,8 +214,9 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             "minimum_budget_parts": minimum_parts,
             "available_atoms": available_atoms,
             "exact_parts_feasibility": (
-                "verified" if available_atoms is not None else
-                ("sampled_unverified" if sampled else "decode_unverified")
+                "planner_verified" if exact_plan_feasible is True else
+                "planner_infeasible" if exact_plan_feasible is False else
+                ("sampled_unverified" if sampled else "planner_unverified")
             ),
             "soft_line_limit": soft_max_lines,
             "estimated_parts_min": tolerant_minimum_parts,
@@ -220,7 +248,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                     f"Requested {target_parts} parts cannot satisfy all configured budgets. "
                     f"At least {minimum_parts} parts are required; limiting driver: {driver_text}."
                 )
-            elif available_atoms is not None and target_parts > available_atoms:
+            elif exact_plan_feasible is False:
                 infeasible_files += 1
                 parts = 0
                 file_item["estimated_parts_min"] = 0
@@ -228,27 +256,26 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 file_item["estimated_parts_delta"] = 0
                 file_item["status"] = "infeasible"
                 file_item["reason"] = (
-                    f"Requested {target_parts} non-empty parts, but the complete source produces "
-                    f"only {available_atoms} split atom(s) under the configured byte/token limits. "
-                    "Reduce the requested count or change the part budgets."
+                    f"Requested {target_parts} parts cannot be produced by the current exact planner: "
+                    f"{exact_plan_error or 'no valid contiguous partition satisfies every budget.'}"
                 )
             else:
                 parts = target_parts
                 file_item["estimated_parts_min"] = target_parts
                 file_item["estimated_parts_max"] = target_parts
                 file_item["estimated_parts_delta"] = 0
-                file_item["status"] = "unverified" if available_atoms is None else "split"
-                if available_atoms is None:
+                file_item["status"] = "split" if exact_plan_feasible is True else "unverified"
+                if exact_plan_feasible is None:
                     file_item["reason"] = (
                         f"Requested {target_parts} parts meets the aggregate budget lower bound "
-                        f"({minimum_parts}), but exact atom feasibility is unverified because the "
-                        "file was sampled or could not be decoded completely."
+                        f"({minimum_parts}), but the exact planner could not verify feasibility "
+                        f"({exact_plan_error or 'only a prefix sample was available'})."
                     )
                 else:
                     file_item["reason"] = (
-                        f"Exact count of {target_parts} parts requested. Budget-based minimum is "
-                        f"{minimum_parts} part(s); {available_atoms} split atoms are available; "
-                        f"tightest dimension: {', '.join(drivers)}."
+                        f"Exact planner verified {target_parts} contiguous parts within all configured budgets; "
+                        f"the aggregate budget lower bound is {minimum_parts} part(s) and "
+                        f"{available_atoms} split atoms are available."
                     )
         else:
             if tolerant_minimum_parts <= 1:
