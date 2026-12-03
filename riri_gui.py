@@ -293,6 +293,7 @@ class RiriDashboard:
         columns.columnconfigure(1, weight=2)
 
         split = ttk.LabelFrame(columns, text="Split", padding=4)
+        self.split_panel = split
         split.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
@@ -336,6 +337,7 @@ class RiriDashboard:
             self._tip(entry, tip)
 
         scan = ttk.LabelFrame(columns, text="Options", padding=4)
+        self.scan_panel = scan
         scan.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         scan.columnconfigure(1, weight=1)
         encoding_label = ttk.Label(scan, text="Encoding")
@@ -387,6 +389,27 @@ class RiriDashboard:
         )
         self.gitignore_check.pack(side="left")
         self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
+
+        self.advanced_button = ttk.Button(
+            columns, text="Advanced options  ▸", command=self._toggle_advanced, width=20
+        )
+        self.advanced_button.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        self.advanced_open = False
+        scan.grid_remove()
+        split.grid_configure(columnspan=2, padx=0)
+
+
+    def _toggle_advanced(self) -> None:
+        if self.advanced_open:
+            self.scan_panel.grid_remove()
+            self.split_panel.grid_configure(columnspan=2, padx=0)
+            self.advanced_button.configure(text="Advanced options  ▸")
+            self.advanced_open = False
+        else:
+            self.scan_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+            self.split_panel.grid_configure(columnspan=1, padx=(0, 6))
+            self.advanced_button.configure(text="Advanced options  ▾")
+            self.advanced_open = True
 
 
     def _build_details(self, parent: ttk.Frame) -> None:
