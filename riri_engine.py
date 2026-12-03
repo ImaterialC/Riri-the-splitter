@@ -889,8 +889,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     if dp[part_no - 1][start] == inf:
                         continue
                     if not within_budgets(start, end):
-                        # Moving the start forward can only make this segment smaller.
-                        continue
+                        # Starts are visited right-to-left; earlier starts only enlarge the segment.
+                        break
                     lc, bc, tc = segment_metrics(start, end)
                     ratios = (lc / target_lines, bc / target_bytes, tc / target_tokens)
                     size_cost = sum((ratio - 1.0) ** 2 for ratio in ratios)
@@ -929,11 +929,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 if dp[start] == inf:
                     continue
                 if not within_budgets(start, end):
-                    # Physical line and byte totals are monotonic as start moves left.
-                    lc, bc, _tc = segment_metrics(start, end)
-                    if lc > max_lines or bc > max_bytes:
-                        break
-                    continue
+                    # Line, byte, and token totals are monotonic as start moves left.
+                    break
                 lc, bc, tc = segment_metrics(start, end)
                 max_ratio = max(lc / max_lines, bc / max_bytes, tc / max_tokens)
                 target_ratio = 0.78
@@ -1763,10 +1760,47 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
+
+
+def _at_least_two(value: str) -> int:
+    parsed = _positive_int(value)
+    if parsed < 2:
+        raise argparse.ArgumentTypeError("must be at least 2")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer") from None
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("cannot be negative")
+    return parsed
+
+
+def _non_negative_finite_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number") from None
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite, non-negative number")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="riri",
-        description="Riri Splitter: pecah file besar agar lebih mudah dibaca AI.",
+        description="Riri Splitter: split large source files into structure-aware parts for AI-assisted development.",
         epilog="Example: riri split .\\Project --max-lines 600 --max-bytes 65536 --max-tokens 9000",
     )
     parser.add_argument("--version", action="version", version=f"Riri Splitter {TOOL_VERSION}")
@@ -1775,14 +1809,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("split", help="Split one source file or scan a directory recursively")
     sp.add_argument("target", help="File or directory to process")
     sp.add_argument("-o", "--output", help="Separate output folder (default: .riri_output beside the source)")
-    sp.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
-    sp.add_argument("--parts", dest="target_parts", type=int, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
-    sp.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
-    sp.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"Approximate token budget per part (default {DEFAULT_MAX_TOKENS}; heuristic only)")
-    sp.add_argument("--threshold-lines", type=int, default=DEFAULT_THRESHOLD_LINES)
-    sp.add_argument("--threshold-bytes", type=int, default=DEFAULT_THRESHOLD_BYTES)
-    sp.add_argument("--context-lines", type=int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
-    sp.add_argument("--max-file-mb", type=float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
+    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
+    sp.add_argument("--parts", dest="target_parts", type=_at_least_two, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
+    sp.add_argument("--max-bytes", type=_positive_int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
+    sp.add_argument("--max-tokens", type=_positive_int, default=DEFAULT_MAX_TOKENS, help=f"Approximate token budget per part (default {DEFAULT_MAX_TOKENS}; heuristic only)")
+    sp.add_argument("--threshold-lines", type=_non_negative_int, default=DEFAULT_THRESHOLD_LINES)
+    sp.add_argument("--threshold-bytes", type=_non_negative_int, default=DEFAULT_THRESHOLD_BYTES)
+    sp.add_argument("--context-lines", type=_non_negative_int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
+    sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
     sp.add_argument("--ignore", action="append", help="Glob to ignore; may be repeated")
