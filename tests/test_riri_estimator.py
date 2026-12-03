@@ -23,6 +23,9 @@ def settings(**overrides):
         "include_sensitive": False,
         "strategy": "max_budget",
         "target_parts": 4,
+        "filter_extensions": True,
+        "include_subfolders": True,
+        "extended_context": True,
     }
     value.update(overrides)
     return value
@@ -125,6 +128,106 @@ class EstimateTests(unittest.TestCase):
 
             result = estimate_source(root, base / "output", settings())
             self.assertEqual(result["files"], 1)
+
+
+    def test_line_budget_is_reported_as_the_part_count_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "lines.py").write_text("x = 1\n" * 20, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(max_lines=4, max_bytes_kb=64, max_tokens=10000, threshold_lines=1, threshold_bytes_kb=0),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"], {"lines": 5, "size": 1, "tokens": 1})
+            self.assertEqual(detail["part_count_drivers"], ["lines"])
+            self.assertEqual(len(detail["parts"]), 5)
+            self.assertTrue(all("limiting_budget" in part and "utilization" in part for part in detail["parts"]))
+
+    def test_byte_budget_is_reported_as_the_part_count_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "minified.js").write_text("x" * 6000, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(max_lines=1000, max_bytes_kb=1, max_tokens=100000, threshold_lines=1, threshold_bytes_kb=0),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"]["lines"], 1)
+            self.assertGreater(detail["parts_by_budget"]["size"], 1)
+            self.assertEqual(detail["part_count_drivers"], ["size"])
+
+    def test_token_budget_is_reported_as_the_part_count_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "many_tokens.py").write_text("x = 1\n" * 100, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(max_lines=1000, max_bytes_kb=64, max_tokens=10, threshold_lines=1, threshold_bytes_kb=0),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"]["lines"], 1)
+            self.assertEqual(detail["parts_by_budget"]["size"], 1)
+            self.assertGreater(detail["parts_by_budget"]["tokens"], 1)
+            self.assertEqual(detail["part_count_drivers"], ["tokens"])
+
+    def test_exact_parts_below_budget_minimum_are_marked_infeasible(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "exact.py").write_text("x = 1\n" * 24, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    strategy="exact_parts", target_parts=2,
+                    max_lines=4, max_bytes_kb=64, max_tokens=10000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["status"], "infeasible")
+            self.assertEqual(detail["minimum_budget_parts"], 6)
+            self.assertIn("at least 6 parts", detail["reason"])
+
+    def test_exact_parts_at_or_above_budget_minimum_are_projected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "exact.py").write_text("x = 1\n" * 24, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    strategy="exact_parts", target_parts=8,
+                    max_lines=4, max_bytes_kb=64, max_tokens=10000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["status"], "split")
+            self.assertEqual(len(detail["parts"]), 8)
+            self.assertEqual(len(detail["part_count_drivers"]), 1)
+
+    def test_large_file_discloses_sampled_estimates_and_output_mode_changes_size(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "large.py").write_text("x = 123456789\n" * 12000, encoding="utf-8")
+            extended = estimate_source(
+                root, Path(folder) / "extended",
+                settings(max_lines=1000, max_bytes_kb=64, max_tokens=9000, threshold_lines=1, threshold_bytes_kb=0, extended_context=True),
+            )
+            compact = estimate_source(
+                root, Path(folder) / "compact",
+                settings(max_lines=1000, max_bytes_kb=64, max_tokens=9000, threshold_lines=1, threshold_bytes_kb=0, extended_context=False),
+            )
+            detail = extended["files_detail"][0]
+            self.assertTrue(detail["sampled"])
+            self.assertIn("64 KiB prefix", detail["confidence"])
+            self.assertLess(compact["output_mb"], extended["output_mb"])
+
 
 
 if __name__ == "__main__":
