@@ -134,6 +134,6 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Prevent generated `_part/` result directories and Riri root metadata from being re-scanned as input, including when the chosen Output is inside the source tree.
 - [x] Keep Clean compatible with the new `_part/` naming and legacy `.parts/` output directories.
 - [x] Update GUI tooltips, CLI defaults/help, README, and the mandatory AI handoff.
-- [ ] Run full compile/unit-test CI and inspect the final PR diff.
+- [x] Run full compile/unit-test CI and inspect the final PR diff (PR run #223 passed on Python 3.10, 3.12, and 3.13).
 
 **Acceptance:** for `Source = D:\\Project\\Monolit.py` and `Output = D:\\Project\\`, with **Use subfolder** off, the result directory is `D:\\Project\\Monolit_part\\`. The same parent-selection model works for folder scans, including selecting the source folder itself. Existing files in the selected Output parent remain untouched; Clean removes only verified Riri-owned result folders. Legacy `.parts/` directories remain verifiable and cleanable.
