@@ -1682,6 +1682,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         report(f"[TIME] Total file processing: {_format_elapsed(now - started)}")
         return result
 
+    if source.is_symlink() or _is_junction(source):
+        return finish({
+            "status": "skipped",
+            "source": str(source),
+            "reason": "symbolic link or junction source",
+        })
+
     phase("Read source")
     try:
         # O_NONBLOCK prevents a race-swapped FIFO from hanging the worker;
@@ -2507,6 +2514,10 @@ def scan_source_files(
     hide unrelated source files in that same directory.
     """
     target = target.expanduser().absolute()
+    # Reject a symlink/junction when it is itself the selected root. The
+    # no-follow rule for descendants also applies to the top-level path.
+    if target.is_symlink() or _is_junction(target):
+        raise ValueError(f"Source target must not be a symbolic link or junction: {target}")
     if target.is_file():
         if progress:
             progress(f"[SCAN] Single-file target: {target}")

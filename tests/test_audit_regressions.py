@@ -412,5 +412,47 @@ class AuditRegressionTests(unittest.TestCase):
 
 
 
+    def test_selected_file_symlink_is_rejected_by_scan_and_split(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            actual = base / "actual.py"
+            actual.write_text("value = 1\n", encoding="utf-8")
+            alias = base / "alias.py"
+            try:
+                alias.symlink_to(actual)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks are unavailable: {exc}")
+
+            with self.assertRaisesRegex(ValueError, "symbolic link or junction"):
+                riri_engine.scan_source_files(alias, base / "output")
+
+            result = riri_engine.split_one(
+                alias, base / "output", base,
+                type("Args", (), {"max_file_mb": 128})(),
+            )
+            self.assertEqual(result["status"], "skipped")
+            self.assertEqual(result["reason"], "symbolic link or junction source")
+            self.assertFalse((base / "output").exists())
+
+    def test_selected_directory_symlink_is_not_traversed_as_scan_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / "secret.py"
+            secret.write_text("credential = 'not-for-splitting'\n", encoding="utf-8")
+            alias = base / "linked-source"
+            try:
+                alias.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks are unavailable: {exc}")
+
+            with self.assertRaisesRegex(ValueError, "symbolic link or junction"):
+                riri_engine.scan_source_files(alias, base / "output")
+
+            self.assertTrue(secret.is_file())
+            self.assertFalse((base / "output").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
