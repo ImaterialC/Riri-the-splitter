@@ -114,7 +114,18 @@ misora_partv3/
 
 For folder input only, a root `INDEX.md` may also summarize the multiple source-file result directories.
 
-## 4. Ordered execution plan
+## 4. Version workflow deployment checklist
+
+The automation is committed at `.github/workflows/version-bump-after-merge.yml`. Before relying on it in production, a repository administrator must verify:
+
+1. **Settings → Actions → General → Workflow permissions** allows read and write access.
+2. `main` branch protection/rulesets do not prohibit a workflow-token push, or a specific exception is configured for `github-actions[bot]`.
+3. The first merged PR under this policy advances the source version from `4.0.0` to `4.0.1`; later merged PRs each add one to patch.
+4. The `.github/version-bumps.log` ledger contains one entry per merged PR and is checked before every increment.
+
+The workflow uses a retry loop to resolve concurrent push races. If a protected-branch rejection persists, do not edit the version manually on a feature branch; have the repository administrator update the policy settings or amend the release workflow deliberately.
+
+## 5. Ordered execution plan
 
 Work in the order below. Keep each phase reviewable and preserve this document as the authoritative contract.
 
@@ -126,7 +137,7 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - [ ] **Phase 5 — Verification**: add focused tests for version math, both output modes, all maintenance actions in both modes, profile migration, estimates for all three dimensions, exact-part infeasibility, and tooltip attachment coverage where testable. Run the full CI matrix.
 - [ ] **Phase 6 — Final PR handoff**: update README and PR description, report exact commit/CI state, list Windows-only checks still requiring a real Windows run, and leave the PR draft unless the user explicitly authorizes otherwise.
 
-## 5. Engineering constraints
+## 6. Engineering constraints
 
 - Preserve the V4 byte-exact splitting engine, source immutability, ownership checks, staged publication, secret-file defaults, and safe cleanup.
 - Do not reimplement the V1 engine or copy its content-normalization behavior.
@@ -139,7 +150,7 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Avoid an unbounded estimate table; cap rendered rows and state how many rows are omitted.
 - Tests running on Linux do not prove Tkinter layout, Windows path, `pyw/pythonw`, Explorer drag-and-drop, or Windows filesystem behavior. Do not claim those were physically tested unless they were.
 
-## 6. Required final report
+## 7. Required final report
 
 The next AI agent's handoff must identify:
 1. Which phases are complete and which remain.
