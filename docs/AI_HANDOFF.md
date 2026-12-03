@@ -204,9 +204,9 @@ The initial dimensions and compact paddings are design defaults, not verified Wi
 - PR #2 merged into `main` at merge commit `1a4eedf7d7542bd099c55a53b843f435f5a13a8a`; the post-merge version workflow advanced the app to `4.0.2`.
 - Current `main` baseline: `3541b19d3c339ba2be0661a6493e61dc40230a19`. No follow-up layout changes have been pushed to `main`.
 - Active follow-up PR #3: [Riri Splitter v4: adaptive compact workspace follow-up](https://github.com/ImaterialC/Riri-the-splitter/pull/3), draft, targeting `main`.
-- Current branch: `v4/compact-layout-followup`; current PR head before the next documentation sync: `a7201f7f856615c1f16fbddaf675c18bdbf8d460`.
+- Current branch: `v4/compact-layout-followup`; PR #3 tracks the live branch head.
 - Latest UI code change: `9c608c8d88bdcbef3ca8abdb6d3d5fdb540a4cc8`. It sets `940x600` startup geometry with an `820x540` minimum, inline source status, shorter scan labels, Exact count beside strategy, and active-tab-sized Split / Options height.
-- The branch head and documentation passed compile and the full unittest matrix on Python 3.10, 3.12, and 3.13 in [push CI run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129). Windows 10/11 visual inspection remains outstanding.
+- The current implementation and documentation passed compile and the full unittest matrix on Python 3.10, 3.12, and 3.13 in [push CI run #335](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144845365) and [PR CI run #336](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144856016). Windows 10/11 visual inspection remains outstanding.
 - New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
 - Per-source INDEX.md carries a class/function jump map and explicit cross-part mapping in both output modes. Extended context is slimmer: imports and the most informative constructor hints appear once in README_AI.md; function-local assignments are not indexed. New profiles default to 12 neighboring context lines; saved existing values are preserved.
 - docs/FEEDBACK_V4_REVIEW.md records the AI feedback synthesis and the Git line-ending integrity caveat measured in the supplied Misora reference artifacts.
