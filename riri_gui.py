@@ -35,6 +35,7 @@ class RiriWindow:
         self.process: subprocess.Popen[str] | None = None
 
         self.source_var = tk.StringVar(value=preselected or saved_source)
+        self.initial_source = self.source_var.get()
         self.output_var = tk.StringVar(value="" if self.output_is_auto else self.config.get("output", ""))
         self.preset_var = tk.StringVar(value=self.config.get("preset", "2"))
         self.status_var = tk.StringVar(value="Pilih satu file atau folder proyek untuk memulai.")
@@ -116,6 +117,9 @@ class RiriWindow:
         self.log.configure(state="disabled")
 
     def _on_source_change(self) -> None:
+        current = self.source_var.get().strip()
+        if current != self.initial_source:
+            self.output_is_auto = True
         if self.output_is_auto:
             self._update_auto_output()
 
