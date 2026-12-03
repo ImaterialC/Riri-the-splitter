@@ -12,7 +12,7 @@ Riri turns large source files and project folders into structure-aware parts for
 - The source status indicator shows file mode or folder mode, including recursive/top-level and extension-filter status. Multiple simultaneous items are rejected.
 - Every actionable GUI control and primary action button has a tooltip describing its effect and relevant safety considerations.
 - The GUI opens as a normal, compact project workspace rather than maximizing. The six primary actions remain text-labeled; optional **Details** is collapsible and combines **Estimate** and **Activity** in one tabbed area, opening the relevant tab when either task runs.
-- Secondary **Scan & Safety** settings are tucked into a collapsed **Advanced options** section; core split budgets stay visible. Expand it only when changing encoding, ignore rules, context generation, sensitive-file handling, force refresh, or output grouping/Git-ignore preferences.
+- Configuration is separated into **Split** and **Options** tabs. Split keeps the strategy, part budgets, thresholds, and context-line settings together; Options has its own full-width workspace for scanning, safety, and output preferences.
 
 ## Source scan options
 
