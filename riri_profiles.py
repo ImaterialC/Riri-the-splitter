@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "name": "Project",
     "source": "",
     "output": "",
+    "output_is_auto": True,
     "strategy": "max_budget",
     "target_parts": 4,
     "max_lines": 600,
@@ -51,24 +53,41 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
             if key in value:
                 profile[key] = value[key]
     profile["name"] = str(profile["name"] or f"Project {index}")[:48]
-    for key in (
-        "target_parts", "max_lines", "max_bytes_kb", "max_tokens",
-        "threshold_lines", "threshold_bytes_kb", "context_lines",
-    ):
+    minimums = {
+        "target_parts": 2,
+        "max_lines": 1,
+        "max_bytes_kb": 1,
+        "max_tokens": 1,
+        "threshold_lines": 0,
+        "threshold_bytes_kb": 0,
+        "context_lines": 0,
+    }
+    for key, minimum in minimums.items():
         try:
-            profile[key] = int(profile[key])
-        except (TypeError, ValueError):
+            profile[key] = max(minimum, int(profile[key]))
+        except (TypeError, ValueError, OverflowError):
             profile[key] = DEFAULT_PROFILE[key]
     try:
-        profile["max_file_mb"] = float(profile["max_file_mb"])
-    except (TypeError, ValueError):
+        max_file_mb = float(profile["max_file_mb"])
+        profile["max_file_mb"] = (
+            max_file_mb
+            if math.isfinite(max_file_mb) and max_file_mb >= 0
+            else DEFAULT_PROFILE["max_file_mb"]
+        )
+    except (TypeError, ValueError, OverflowError):
         profile["max_file_mb"] = DEFAULT_PROFILE["max_file_mb"]
     profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
     for key in ("source", "output", "encoding", "extensions", "ignore_patterns"):
         profile[key] = str(profile[key] or "")
     profile["encoding"] = profile["encoding"] or "auto"
-    profile["include_sensitive"] = bool(profile["include_sensitive"])
-    profile["force"] = bool(profile["force"])
+    # JSON booleans are expected. Strings such as "false" must not enable
+    # sensitive-file inclusion or force-refresh behavior through truthiness.
+    profile["include_sensitive"] = profile["include_sensitive"] is True
+    profile["force"] = profile["force"] is True
+    auto_flag = value.get("output_is_auto") if isinstance(value, dict) else None
+    profile["output_is_auto"] = (
+        auto_flag if isinstance(auto_flag, bool) else not bool(profile["output"])
+    )
     return profile
 
 
