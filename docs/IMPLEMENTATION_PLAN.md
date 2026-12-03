@@ -42,7 +42,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Do not generate a duplicate root-level project index for a single-file input.
 - [x] Make the estimator's output-size projection reflect the chosen output mode.
 
-**Acceptance:** a split run in either mode produces source parts with bytes identical to the original. Compact mode has only part files and one source index in the `.parts` directory; Extended mode includes the context package. Verify and Join succeed in both modes. Clean preserves manual edits/extra files in both modes. Old profiles still select Extended mode.
+**Acceptance:** a split run in either mode produces source parts with bytes identical to the original. Compact mode has only part files and one source index in the `*_part` directory (legacy `.parts` remains readable); Extended mode includes the context package. Verify and Join succeed in both modes. Clean preserves manual edits/extra files in both modes. Old profiles still select Extended mode.
 
 ## Phase 3 — Per-part Quick Estimate
 
@@ -97,13 +97,13 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 - [x] Add **Open Folder** beside Browse Output; open the effective destination or its existing parent before creation.
 - [x] Change the default optional output folder from `.riri_output` to `part` and migrate existing default profiles.
-- [x] Make **Use subfolder** optional; direct single-file output beside the source is supported.
+- [x] Make **Use subfolder** optional; direct per-source `*_part/` output beneath the chosen parent is supported for file and folder scans.
 - [x] Keep `.gitignore` generation off by default; retain the root ownership marker used by safe Clean Output.
 - [x] Keep the multi-file `subpart/` grouping default while making it independently configurable.
-- [x] Keep exactly two index roles: per-source `.parts/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
+- [x] Keep exactly two index roles: per-source `*_part/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
 - [x] Add tests for direct single-file output and grouped multi-file output.
 
-**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. Multi-file output can be grouped under `subpart/` or written flat by its separate setting. The per-source index is always retained; the project index is created only for multi-file folder scans.
+**Acceptance:** switching off Use subfolder writes per-source `*_part/` folders directly under the selected Output parent for both file and folder input. Multi-file output can be grouped under `subpart/` or written flat by its separate setting. The per-source index is always retained; the project index is created only for multi-file folder scans.
 
 ## Phase 8 — Feedback_v4 hybrid navigation and UX compacting
 
@@ -123,3 +123,17 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [ ] Physically test the Tkinter UI at normal and maximized sizes on Windows 10/11.
 
 **Acceptance:** both output layouts work; the compact index is searchable by symbol; a function crossing boundaries links to every affected part; context files do not repeat source-wide import/constructor inventories; the dashboard uses less vertical space; Git ignore rules are created only on explicit opt-in; integrity and Clean protections remain tested.
+
+## Phase 9 — User-directed output parent and extension-free result folders
+
+- [x] Treat Output as the parent directory chosen by the user for both single-file and folder input.
+- [x] Create one readable `<source-stem>_part/` folder for every split source; do not append the source extension or a dot-based suffix to that directory name.
+- [x] Keep source part files byte-exact and retain their original source extensions.
+- [x] Disambiguate source files whose normalized output folder names would collide.
+- [x] Permit an Output directory that is the source folder, its parent, or another existing directory; do not reject the selection based only on path ancestry.
+- [x] Prevent generated `_part/` result directories and Riri root metadata from being re-scanned as input, including when the chosen Output is inside the source tree.
+- [x] Keep Clean compatible with the new `_part/` naming and legacy `.parts/` output directories.
+- [x] Update GUI tooltips, CLI defaults/help, README, and the mandatory AI handoff.
+- [ ] Run full compile/unit-test CI and inspect the final PR diff.
+
+**Acceptance:** for `Source = D:\\Project\\Monolit.py` and `Output = D:\\Project\\`, with **Use subfolder** off, the result directory is `D:\\Project\\Monolit_part\\`. The same parent-selection model works for folder scans, including selecting the source folder itself. Existing files in the selected Output parent remain untouched; Clean removes only verified Riri-owned result folders. Legacy `.parts/` directories remain verifiable and cleanable.
