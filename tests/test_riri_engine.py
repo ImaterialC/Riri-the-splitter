@@ -20,6 +20,24 @@ class EngineWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(analysis)
         self.assertEqual(line_builder.call_count, 1)
 
+    def test_giant_single_line_atomization_bounds_token_probe_slices(self) -> None:
+        text = "x" * 5000
+        original_token_counter = riri_engine.rough_tokens
+        probed_lengths: list[int] = []
+
+        def tracked_token_counter(value: str) -> int:
+            probed_lengths.append(len(value))
+            return original_token_counter(value)
+
+        with patch.object(riri_engine, "rough_tokens", side_effect=tracked_token_counter):
+            atoms = riri_engine.make_atoms(
+                text, "utf-8", b"", max_bytes=128, max_tokens=9000,
+            )
+
+        self.assertTrue(probed_lengths)
+        self.assertLessEqual(max(probed_lengths), 128)
+        self.assertEqual(b"".join(atom.data for atom in atoms), text.encode("utf-8"))
+
     def test_collect_targets_reports_incremental_scan_progress(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

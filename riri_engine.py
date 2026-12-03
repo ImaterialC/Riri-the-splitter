@@ -305,9 +305,14 @@ def make_atoms(text: str, codec: str, bom: bytes, max_bytes: int, max_tokens: in
         if fits(line):
             pieces.append((0, len(line), line))
         else:
+            # No candidate can fit more encoded bytes than max_bytes, and the
+            # token estimate cannot accept more than about four ASCII chars
+            # per token. Bound the search window before probing a huge line.
+            extra_bytes = len(bom) if first_line_has_bom else 0
+            candidate_char_limit = max(1, min(max_bytes - extra_bytes, max_tokens * 4))
             pos = 0
             while pos < len(line):
-                lo, hi = 1, len(line) - pos
+                lo, hi = 1, min(len(line) - pos, candidate_char_limit)
                 best = 0
                 while lo <= hi:
                     mid = (lo + hi) // 2
