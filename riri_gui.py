@@ -860,7 +860,6 @@ class RiriDashboard:
                     "",
                     "end",
                     text=file_item.get("source", ""),
-                    text=file_item.get("source", ""),
                     values=(
                         file_item.get("status", "").upper(),
                         f"{file_item.get('lines', 0):,}",
