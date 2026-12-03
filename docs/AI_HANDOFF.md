@@ -150,7 +150,17 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Avoid an unbounded estimate table; cap rendered rows and state how many rows are omitted.
 - Tests running on Linux do not prove Tkinter layout, Windows path, `pyw/pythonw`, Explorer drag-and-drop, or Windows filesystem behavior. Do not claim those were physically tested unless they were.
 
-## 7. Required final report
+## 7. Last verified handoff snapshot
+
+- Snapshot date: December 3, 2026.
+- PR #1 is open, draft, and not merged. The user's work branch is `v4/ux-first-rebuild`; always read the live PR page for its exact current head because documentation commits can advance it.
+- The feature branch's canonical version is `4.0.0`. The first merged PR under the post-merge policy should advance it to `4.0.1`, provided GitHub Actions write permissions and `main` branch rules allow the bot commit.
+- `main` was verified at `cd5832b26f47cadc862cba6a01aecdb1bda0f196`, equal to PR #1's base SHA at this snapshot. No implementation changes were pushed to or merged into `main`.
+- The latest fully successful CI run at this snapshot was on code/documentation commit `81d7ecdadae36b327184736f9129db3075f2a20f`; both push run #157 and PR run #158 passed compile checks and the complete unittest suite on Python 3.10, 3.12, and 3.13.
+- Windows 10/11 GUI layout, tooltip focus/click/keyboard behavior, launchers, native paths, and Explorer drag-and-drop have not been physically tested. Do not claim those tests passed.
+- Whether the repository's Actions workflow-write setting and `main` branch protection currently permit the post-merge bot push has not been verified. A repository administrator must check the deployment checklist above.
+
+## 8. Required final report
 
 The next AI agent's handoff must identify:
 1. Which phases are complete and which remain.
