@@ -159,15 +159,18 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Arrange Projects in two compact rows: five profile slots, then profile name and save.
 - [x] Move source mode/count inline beside Source and remove its dedicated status row; keep scan scope explicit through Subfolders and Extensions.
 - [x] Move Exact part count beside Exact parts per file; enable the count field only in that strategy.
+- [x] Give numeric settings compact fixed-width fields; do not stretch number inputs to fill wide grid columns.
+- [x] Populate empty/default Extensions values from `riri_engine.SUPPORTED_EXTENSIONS` while preserving custom saved per-profile extension lists.
 - [x] Fit the Split / Options tab area to the active page so Split does not reserve unused Options height.
 - [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
 - [x] Separate configuration into dedicated Split and Options tabs; keep scan, safety, and output preferences out of the Split workspace.
 - [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
 - [x] Use compact Unicode/emoji icons for secondary file, folder, output, open, and save controls; retain descriptive tooltips for icon-only buttons.
-- [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
-- [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
+- [x] Provide three main workspace tabs: Project (all project/folder/configuration/action controls), Estimate, and Log.
+- [x] Automatically open Estimate when Estimate is clicked and Log when any of the other five actions starts.
+- [x] Keep Split and Options as nested configuration tabs within Project.
 - [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
-- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 on the post-merge follow-up branch; [run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129) passed.
+- [ ] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 for the three-main-tab UI, compact numeric fields, and automatic Extensions default.
 - [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
 
-**Acceptance:** initial view prioritizes project setup and actions; six primary actions remain recognizable text buttons; Estimate and Activity never consume separate permanent dashboard regions; the user can collapse Details when neither is needed. Linux CI is not a substitute for physical Windows visual verification.
+**Acceptance:** Project contains all profile, folder, configuration, and primary action controls; Estimate opens its own tab; the five process actions open Log; numeric settings remain compact at minimum width; empty profile extension lists are populated from the engine's supported set. Linux CI is not a substitute for physical Windows visual verification.
