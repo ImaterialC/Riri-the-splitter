@@ -1594,13 +1594,14 @@ COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    """Render a V1-inspired symbol index with embedded integrity metadata."""
+    """Render a compact V1-inspired symbol index with embedded integrity metadata."""
+    tick = chr(96)
     lines = [
         f"# Split index — {manifest['source_name']}", "",
-        f"- Source: \\`{manifest['source_relative_path']}\\`",
-        f"- Source SHA-256: \\`{manifest['source_sha256']}\\`",
+        f"- Source: {tick}{manifest['source_relative_path']}{tick}",
+        f"- Source SHA-256: {tick}{manifest['source_sha256']}{tick}",
         f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
-        f"- Parser: \\`{manifest['parser']}\\`; status: \\`{manifest['parse_status']}\\`",
+        f"- Parser: {tick}{manifest['parser']}{tick}; status: {tick}{manifest['parse_status']}{tick}",
         "", "## Parts", "",
         "| Part | File | Original lines | Lines | Bytes | Est. tokens | SHA-256 |",
         "|---:|---|---:|---:|---:|---:|---|",
@@ -1609,7 +1610,7 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
         lines.append(
             f"| {part['number']:03d} | [{part['filename']}]({part['filename']}) "
             f"| L{part['start_line']}–L{part['end_line']} | {part['line_count']} "
-            f"| {part['raw_bytes']} | {part['est_tokens']} | \\`{part['sha256']}\\` |"
+            f"| {part['raw_bytes']} | {part['est_tokens']} | {tick}{part['sha256']}{tick} |"
         )
     lines.extend(_render_symbol_jump_map(manifest))
     minimal = {
@@ -1636,10 +1637,16 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
         )} for part in manifest["parts"]
     ]
     payload = (json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
-               .replace("&", "\\\\u0026").replace("<", "\\\\u003c").replace(">", "\\\\u003e"))
-    lines.extend(["", "Embedded metadata supports Verify, Join, cache and safe Clean.",
-                  COMPACT_MANIFEST_START, payload, COMPACT_MANIFEST_END, ""])
-    return "\\n".join(lines)
+               .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
+    lines.extend([
+        "",
+        "Embedded metadata supports Verify, Join, cache and safe Clean.",
+        COMPACT_MANIFEST_START,
+        payload,
+        COMPACT_MANIFEST_END,
+        "",
+    ])
+    return "\n".join(lines)
 
 
 
