@@ -144,7 +144,7 @@ Use labels understandable without knowledge of internal architecture:
 
 ## 8. Implementation status on the active branch
 
-The active feature branch implements the compact/extended selector, profile persistence, embedded compact metadata, full per-part checksums, and Compact/Extended Verify/Join/cache/Clean support. Quick Estimate returns per-file and per-part projections and identifies independent Lines/Size/Tokens drivers. The GUI has a scrollable estimate breakdown and a reusable tooltip helper attached to the project controls and primary actions. Automated CI still needs to pass after the latest fixes; Windows-only GUI/Explorer visual verification remains a separate acceptance step.
+The active feature branch implements the compact/extended selector, profile persistence, embedded compact metadata, full per-part checksums, and Compact/Extended Verify/Join/cache/Clean support. Quick Estimate returns per-file and per-part projections and identifies independent Lines/Size/Tokens drivers. The GUI has a scrollable estimate breakdown and a reusable tooltip helper attached to the project controls and primary actions. Automated CI passes on the active branch for Python 3.10, 3.12, and 3.13, including the added Compact/Extended, estimator, cleanup-preservation, and force-refresh tests. Windows-only GUI/Explorer visual verification remains a separate acceptance step.
 ## 9. Design decision
 
 The target is a **V4 engine with a selectable V1-style compact output**.
