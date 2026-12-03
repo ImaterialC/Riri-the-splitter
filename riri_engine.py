@@ -138,7 +138,8 @@ SENSITIVE_NAMES = {
     "application_default_credentials.json", "kubeconfig", "known_hosts",
     "authorized_keys", "token.json", "access_tokens.db",
 }
-SENSITIVE_DIR_NAMES = {".docker", ".aws", ".azure", ".kube", ".ssh", ".gnupg"}
+SENSITIVE_DIR_NAMES = {".docker", ".aws", ".azure", ".kube", ".ssh", ".gnupg", "github cli"}
+SENSITIVE_PATH_SEQUENCES = {(".config", "gh"), (".config", "gcloud")}
 SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
 SECRET_PATTERNS = [
     re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\b\s*[:=]\s*(['\"])[^'\"\r\n]{8,}\2"),
@@ -1478,13 +1479,23 @@ def _source_part_dir(
 def _looks_sensitive(path: Path) -> bool:
     """Recognize well-known credential files and credential-store directories."""
     name = path.name.casefold()
-    parts = {part.casefold() for part in path.parts}
+    normalized_parts = tuple(part.casefold() for part in path.parts)
     if name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.casefold() in SENSITIVE_SUFFIXES:
         return True
-    if parts.intersection(SENSITIVE_DIR_NAMES):
+    if set(normalized_parts).intersection(SENSITIVE_DIR_NAMES):
         return True
-    normalized = "/".join(part.casefold() for part in path.parts)
-    return normalized.endswith(".config/gcloud/application_default_credentials.json")
+    if any(
+        normalized_parts[index:index + len(sequence)] == sequence
+        for sequence in SENSITIVE_PATH_SEQUENCES
+        for index in range(len(normalized_parts) - len(sequence) + 1)
+    ):
+        return True
+    normalized = "/".join(normalized_parts)
+    return (
+        normalized.endswith(".config/gcloud/application_default_credentials.json")
+        or normalized.endswith("/github cli/hosts.yml")
+        or normalized.endswith("/github cli/hosts.yaml")
+    )
 
 
 def _secret_warning_count(text: str) -> int:
@@ -1906,7 +1917,7 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
 
 
 def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int) -> dict[str, Any]:
-    """Estimate project index -> source index -> code part(s) for a symbol lookup."""
+    """Estimate a symbol lookup, or explicitly-labelled part fallback when no symbols exist."""
     manifest = summary["manifest"]
     parts = manifest.get("parts", [])
     tokens_by_number = summary["part_tokens_by_number"]
@@ -1931,17 +1942,21 @@ def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int
         routes.append(index_chain + code_tokens)
         context_routes.append(sum(context_by_number.get(number, 0) for number in numbers))
         symbol_count += 1
+    part_fallback_count = 0
     if not routes and parts:
         for part in parts:
             number = int(part["number"])
             routes.append(index_chain + tokens_by_number.get(number, int(part.get("est_tokens", 0))))
             context_routes.append(context_by_number.get(number, 0))
+        part_fallback_count = len(routes)
     average_route = (sum(routes) + len(routes) // 2) // len(routes) if routes else index_chain
     baseline = int(manifest.get("source_estimated_tokens", 0))
     saving = (1.0 - average_route / baseline) * 100.0 if baseline > 0 else 0.0
     context_average = (sum(context_routes) + len(context_routes) // 2) // len(context_routes) if context_routes else 0
     return {
-        "symbol_count": symbol_count or len(routes),
+        "symbol_count": symbol_count,
+        "part_fallback_count": part_fallback_count,
+        "route_basis": "symbol" if symbol_count else ("part" if part_fallback_count else "index_only"),
         "route_min": min(routes) if routes else index_chain,
         "route_average": average_route,
         "route_max": max(routes) if routes else index_chain,
@@ -2405,83 +2420,138 @@ def _contains_reparse_point(root: Path) -> bool:
     return False
 
 
-def collect_targets(target: Path, output_root: Path, args: argparse.Namespace,
-                    progress: Optional[Callable[[str], None]] = None) -> tuple[list[Path], Path]:
-    # Keep the caller's absolute path spelling; resolve() may replace a Windows
-    # long path with an 8.3 alias while os.walk() still yields the long form.
+def scan_source_files(
+    target: Path,
+    output_root: Path | None,
+    *,
+    recursive: bool = True,
+    extensions: Optional[set[str]] = None,
+    filter_extensions: bool = True,
+    ignored_patterns: Optional[list[str]] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Shared, output-aware filesystem scan for Estimate and Split.
+
+    The selected output directory is pruned only at its actual path. Ancestor
+    directories are still traversed, so output nested under source/src does not
+    hide unrelated source files in that same directory.
+    """
     target = target.expanduser().absolute()
     if target.is_file():
         if progress:
             progress(f"[SCAN] Single-file target: {target}")
-        return [target], target.parent
+        return [target], {"directories": 0, "entries": 1, "errors": []}
     if not target.is_dir():
         raise FileNotFoundError(f"Target does not exist: {target}")
+
+    def path_key(path: Path) -> str:
+        return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+    output_key = path_key(output_root.expanduser().absolute()) if output_root is not None else None
+    patterns = [item for item in (ignored_patterns or []) if item]
+    allowed_extensions = {item.lower() for item in (extensions or set())}
     files: list[Path] = []
-    ignored_patterns = args.ignore or []
-    output_resolved = output_root.resolve()
-    output_scan_exclusion: Path | None = None
-    try:
-        output_absolute = output_root.expanduser().absolute()
-        output_relative = output_absolute.relative_to(target)
-        if output_relative.parts:
-            output_scan_exclusion = target / output_relative.parts[0]
-    except ValueError:
-        pass
-    visited_directories = 0
-    visited_entries = 0
-    for current, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
-        visited_directories += 1
+    errors: list[str] = []
+    directories_visited = 0
+    entries_visited = 0
+
+    def on_walk_error(exc: OSError) -> None:
+        errors.append(f"{getattr(exc, 'filename', None) or '<unknown>'}: {exc}")
+        if progress:
+            progress(f"[SCAN][WARN] Could not inspect directory: {errors[-1]}")
+
+    for current, dirnames, filenames in os.walk(
+        target, topdown=True, followlinks=False, onerror=on_walk_error
+    ):
+        directories_visited += 1
         cur = Path(current)
-        if progress and (visited_directories == 1 or visited_directories % 25 == 0):
+        if progress and (directories_visited == 1 or directories_visited % 25 == 0):
             progress(
-                f"[SCAN] Visited {visited_directories:,} directories; "
+                f"[SCAN] Visited {directories_visited:,} directories; "
                 f"{len(files):,} candidate file(s) found so far: {cur}"
             )
-        if getattr(args, "no_recursive", False) and cur == target:
+        if not recursive and cur == target:
             dirnames[:] = []
-        kept = []
+
+        kept: list[str] = []
         for dirname in dirnames:
-            dpath = cur / dirname
-            if dpath.is_symlink() or _is_junction(dpath):
+            child = cur / dirname
+            if child.is_symlink() or _is_junction(child):
                 continue
-            if (
-                dirname in DEFAULT_IGNORED_DIRS
-                or dpath.resolve() == output_resolved
-                or (output_scan_exclusion is not None and dpath.resolve() == output_scan_exclusion.resolve())
+            if dirname in DEFAULT_IGNORED_DIRS or _is_interrupted_part_stage(dirname):
+                continue
+            if output_key is not None and path_key(child) == output_key:
+                continue
+            if _owned_part_dir(child):
+                continue
+            relative = str(child.relative_to(target))
+            if any(
+                fnmatch.fnmatch(dirname, pattern) or fnmatch.fnmatch(relative, pattern)
+                for pattern in patterns
             ):
-                continue
-            if _owned_part_dir(dpath) or _is_interrupted_part_stage(dirname):
-                continue
-            if any(fnmatch.fnmatch(str(dpath.relative_to(target)), pat) or fnmatch.fnmatch(dirname, pat) for pat in ignored_patterns):
                 continue
             kept.append(dirname)
         dirnames[:] = kept
+
         for filename in filenames:
-            visited_entries += 1
-            if progress and visited_entries % 5000 == 0:
+            entries_visited += 1
+            if progress and entries_visited % 5000 == 0:
                 progress(
-                    f"[SCAN] Inspected {visited_entries:,} directory entries; "
+                    f"[SCAN] Inspected {entries_visited:,} directory entries; "
                     f"{len(files):,} candidate file(s) found."
                 )
             path = cur / filename
-            if path.is_symlink() or _is_junction(path) or path.resolve() == output_resolved or _is_generated_root_artifact(path):
+            if path.is_symlink() or _is_junction(path):
                 continue
-            rel = str(path.relative_to(target))
-            if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(filename, pat) for pat in ignored_patterns):
+            if output_key is not None and path_key(path) == output_key:
                 continue
-            if not getattr(args, "all_extensions", False) and path.suffix.lower() not in args.extensions:
+            if _is_generated_root_artifact(path):
                 continue
-            if _looks_sensitive(path) and not args.include_sensitive:
-                # Still include in report as a skipped target; split_one handles it.
-                files.append(path)
-            else:
-                files.append(path)
+            relative = str(path.relative_to(target))
+            if any(
+                fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(relative, pattern)
+                for pattern in patterns
+            ):
+                continue
+            if filter_extensions and path.suffix.lower() not in allowed_extensions:
+                continue
+            files.append(path)
+
     if progress:
         progress(
-            f"[SCAN] Complete: {visited_directories:,} directories and "
-            f"{visited_entries:,} entries inspected; {len(files):,} candidate file(s)."
+            f"[SCAN] Complete: {directories_visited:,} directories and "
+            f"{entries_visited:,} entries inspected; {len(files):,} candidate file(s); "
+            f"{len(errors):,} scan error(s)."
         )
-    return sorted(files), target
+    return sorted(files), {
+        "directories": directories_visited,
+        "entries": entries_visited,
+        "errors": errors,
+    }
+
+
+def collect_targets(
+    target: Path,
+    output_root: Path,
+    args: argparse.Namespace,
+    progress: Optional[Callable[[str], None]] = None,
+    scan_report: Optional[dict[str, Any]] = None,
+) -> tuple[list[Path], Path]:
+    # Keep the caller's absolute path spelling; resolving a Windows long path
+    # can replace it with an 8.3 alias and break source-relative output paths.
+    target = target.expanduser().absolute()
+    files, report = scan_source_files(
+        target,
+        output_root,
+        recursive=not getattr(args, "no_recursive", False),
+        extensions=set(getattr(args, "extensions", set())),
+        filter_extensions=not getattr(args, "all_extensions", False),
+        ignored_patterns=getattr(args, "ignore", None),
+        progress=progress,
+    )
+    if scan_report is not None:
+        scan_report.update(report)
+    return files, target if target.is_dir() else target.parent
 
 
 def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
@@ -2570,14 +2640,26 @@ def cmd_split(args: argparse.Namespace) -> int:
     )
     try:
         _emit(f"Starting target scan: {target}", "SCAN")
+        scan_report: dict[str, Any] = {}
         files, input_root = collect_targets(
             target, output_root, args,
             progress=lambda message: _emit(message, "SCAN"),
+            scan_report=scan_report,
         )
+        if scan_report.get("errors"):
+            _emit(
+                f"Scan was incomplete: {len(scan_report['errors']):,} directory read error(s). "
+                "Review skipped paths before trusting the result.",
+                "WARN",
+            )
+            for error in scan_report["errors"][:20]:
+                _emit(error, "SCAN ERROR")
         if not files:
             _emit("No supported source/text files found; no output was generated.", "RESULT")
+            if scan_report.get("errors"):
+                _emit("Result status: PARTIAL SCAN; one or more directories could not be inspected.", "RESULT")
             _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}.", "RESULT")
-            return 0
+            return 1 if scan_report.get("errors") else 0
         args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
         stem_groups: dict[tuple[Path, str], list[Path]] = {}
         for source_path in files:
@@ -2671,11 +2753,20 @@ def cmd_split(args: argparse.Namespace) -> int:
         for result, summary in part_summaries:
             route = _simulate_ai_symbol_route(summary, root_tokens)
             source_label = Path(str(result.get("source", result.get("output", "source")))).name
+            if route["route_basis"] == "symbol":
+                route_description = f"across {route['symbol_count']:,} indexed symbol lookup(s)"
+            elif route["route_basis"] == "part":
+                route_description = (
+                    f"part-based fallback across {route['part_fallback_count']:,} part(s); "
+                    "no indexed symbols were found"
+                )
+            else:
+                route_description = "index-only; no source parts were available"
             _emit(
                 f"AI route for {source_label}: project INDEX ~{root_tokens:,} + source INDEX ~{summary['index_tokens']:,} + "
                 f"required code parts ~{route['route_min'] - root_tokens - summary['index_tokens']:,}–"
                 f"{route['route_max'] - root_tokens - summary['index_tokens']:,} heuristic tokens; average route ~{route['route_average']:,} "
-                f"heuristic tokens across {route['symbol_count']:,} symbol lookups.",
+                f"heuristic tokens ({route_description}).",
                 "AI ROUTE",
             )
             if route["whole_source_tokens"]:
