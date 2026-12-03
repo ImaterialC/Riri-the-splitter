@@ -105,5 +105,87 @@ class EngineWorkflowTests(unittest.TestCase):
             ])
 
 
+    def test_compact_output_supports_verify_join_cache_and_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "compact.py"
+            output = base / "generated"
+            original = "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(30)).encode("utf-8")
+            source.write_bytes(original)
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+            self.assertEqual(code, 0)
+            part_dirs = list(output.glob("*.parts"))
+            self.assertEqual(len(part_dirs), 1)
+            part_dir = part_dirs[0]
+
+            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertTrue((output / ".gitignore").is_file())
+            self.assertFalse((output / "INDEX.md").exists(), "single-file runs must not create a duplicate root index")
+            self.assertTrue((part_dir / "INDEX.md").is_file())
+            self.assertFalse((part_dir / "manifest.json").exists())
+            self.assertFalse((part_dir / "README_AI.md").exists())
+            self.assertEqual(list(part_dir.glob("*.context.md")), [])
+            part_files = sorted(part_dir.glob("*.py"))
+            self.assertGreaterEqual(len(part_files), 2)
+            self.assertEqual(b"".join(item.read_bytes() for item in part_files), original)
+
+            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertFalse(manifest["extended_output"])
+            self.assertIn(riri_engine.sha256_bytes(original), index)
+            for item in manifest["parts"]:
+                self.assertIn(item["sha256"], index)
+
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+            restored = base / "restored_compact.py"
+            self.assertEqual(
+                riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                0,
+            )
+            self.assertEqual(restored.read_bytes(), original)
+
+            self.assertEqual(
+                riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ]),
+                0,
+            )
+
+            self.assertEqual(riri_engine.main(["clean", str(output), "--yes"]), 0)
+            self.assertFalse(part_dir.exists())
+            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+
+    def test_compact_index_rejects_corrupted_embedded_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "compact.py"
+            output = base / "generated"
+            source.write_text("x = 1\n" * 20, encoding="utf-8")
+            self.assertEqual(
+                riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "3", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ]),
+                0,
+            )
+            part_dir = next(output.glob("*.parts"))
+            index_path = part_dir / "INDEX.md"
+            index_path.write_text("<!-- RIRI_COMPACT_MANIFEST\n{broken}\nRIRI_COMPACT_MANIFEST_END -->\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                riri_engine.load_part_manifest(part_dir)
+
+
+
 if __name__ == "__main__":
     unittest.main()
