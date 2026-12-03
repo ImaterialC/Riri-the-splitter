@@ -8,7 +8,7 @@
 - Active work branch: `v4/feedback-v4-polish`
 - Baseline PR #1 ([Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)) is merged.
 - Active pull request: [#2 — feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2), open as a draft.
-- Current branch: `v4/feedback-v4-polish`; target branch: `main`; implementation head validated by CI: `ac2180eb082b803b86b302f53ac0473e3d6d2b26`.
+- Current branch: `v4/feedback-v4-polish`; target branch: `main`; implementation head validated by CI: `f2e734867a6ca45262f02b5c21aab064510685bc`.
 - Do not push implementation changes directly to `main`. Keep PR #2 as draft unless the user explicitly asks otherwise.
 - Current application baseline: `4.0.1`. The next merged PR advances patch to `4.0.2`.
 - Latest verified CI at the time of this update: PR run [#223](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47105293858), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
