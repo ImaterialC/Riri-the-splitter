@@ -103,8 +103,8 @@ Switching profiles preserves the current slot and loads the selected slot. Use *
 
 ## Split strategy and actions
 
-- **Maximum budgets** selects the minimum number of parts required to satisfy the line, byte, and estimated-token budgets.
-- **Exact parts per file** requests a specified number of parts for each eligible source file. Exact counts below the budget-imposed minimum are infeasible; Quick Estimate warns before splitting.
+- **Maximum budgets** seeks the smallest practical part count using the configured line target, with up to +10% allowed only to preserve a complete structural span. Byte and estimated-token budgets remain hard limits.
+- **Exact parts per file** requests a specified number of parts for each eligible source file and keeps all three configured budgets strict. Exact counts below the strict budget-imposed minimum are infeasible; Quick Estimate warns before splitting.
 
 The dashboard provides **Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, and **Clean Output**. Clean removes only unchanged, verifiably Riri-owned generated part directories. Modified parts, edited indexes, extra user files, and unowned directories are preserved. Force refresh stages new output and keeps a backup when the existing generated directory contains user changes.
 
