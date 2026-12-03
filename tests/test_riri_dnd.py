@@ -57,7 +57,7 @@ class DropPathTests(unittest.TestCase):
              mock.patch.object(Path, "is_file", side_effect=AssertionError("filesystem access")), \
              mock.patch.object(Path, "is_dir", side_effect=AssertionError("filesystem access")), \
              mock.patch.object(Path, "resolve", side_effect=AssertionError("filesystem access")):
-            result = single_drop_path([r"Z:\\slow-network\\source folder"])
+            result = single_drop_path([str(Path("slow-network") / "source folder")])
 
         self.assertTrue(result.is_absolute())
         self.assertEqual(result.name, "source folder")
