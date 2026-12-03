@@ -8,6 +8,49 @@ import riri_engine
 
 
 class EngineWorkflowTests(unittest.TestCase):
+    def test_max_budget_keeps_complete_structural_function_within_ten_percent(self) -> None:
+        large_function_lines = 632
+        trailing_function_lines = 60
+        source_text = (
+            "def on_replace_all():\\n"
+            + "    value = 1\\n" * (large_function_lines - 1)
+            + "def trailing_work():\\n"
+            + "    value = 2\\n" * (trailing_function_lines - 1)
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=9000,
+        )
+        projected = [
+            (atoms[start].line_start, atoms[end - 1].line_end)
+            for start, end, _before, _after in ranges
+        ]
+        self.assertIn((1, large_function_lines), projected)
+        self.assertTrue(all(end - start + 1 <= 660 for start, end in projected))
+
+    def test_exact_parts_keep_the_configured_line_limit_strict(self) -> None:
+        source_text = (
+            "def on_replace_all():\\n"
+            + "    value = 1\\n" * 631
+            + "def trailing_work():\\n"
+            + "    value = 2\\n" * 59
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=9000,
+            target_parts=2,
+        )
+        line_counts = [
+            atoms[end - 1].line_end - atoms[start].line_start + 1
+            for start, end, _before, _after in ranges
+        ]
+        self.assertEqual(len(ranges), 2)
+        self.assertTrue(all(count <= 600 for count in line_counts))
+
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
