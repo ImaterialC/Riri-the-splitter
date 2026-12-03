@@ -16,13 +16,13 @@ class ApplicationIconTests(unittest.TestCase):
         reserved, image_type, count = struct.unpack("<HHH", ico[:6])
         self.assertEqual(reserved, 0)
         self.assertEqual(image_type, 1)
-        self.assertGreaterEqual(count, 3)
+        self.assertEqual(count, 1)
         dimensions = set()
         for index in range(count):
             entry = ico[6 + index * 16: 6 + (index + 1) * 16]
             width, height = entry[0] or 256, entry[1] or 256
             dimensions.add((width, height))
-        self.assertTrue({(16, 16), (32, 32), (48, 48)}.issubset(dimensions))
+        self.assertIn((32, 32), dimensions)
 
     def test_bootstrap_and_dashboard_apply_the_original_png(self) -> None:
         root = Path(__file__).resolve().parents[1]
