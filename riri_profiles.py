@@ -27,7 +27,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "max_tokens": 9000,
     "threshold_lines": 300,
     "threshold_bytes_kb": 32,
-    "context_lines": 24,
+    "context_lines": 12,
     "extended_context": True,
     "group_multi_file_parts": True,
     "create_gitignore": False,
