@@ -11,6 +11,7 @@ Riri turns large source files and project folders into structure-aware parts for
 - GUI startup: drag exactly one source file or one project folder onto `run_gui.bat`. While the GUI is open, drop exactly one file or folder anywhere inside its window.
 - The source status indicator shows file mode or folder mode, including recursive/top-level and extension-filter status. Multiple simultaneous items are rejected.
 - Every actionable GUI control and primary action button has a tooltip describing its effect and relevant safety considerations.
+- The GUI opens as a normal, compact project workspace rather than maximizing. The six primary actions remain text-labeled; optional **Details** is collapsible and combines **Estimate** and **Activity** in one tabbed area, opening the relevant tab when either task runs.
 
 ## Source scan options
 
