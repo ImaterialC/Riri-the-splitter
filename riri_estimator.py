@@ -118,7 +118,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         except OSError:
             skipped_unreadable += 1
             continue
-        if engine._is_binary(sample):
+        if engine._is_binary(sample, str(settings.get("encoding", "auto"))):
             skipped_binary += 1
             continue
 
