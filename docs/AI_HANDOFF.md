@@ -5,13 +5,13 @@
 ## 1. Repository state
 
 - Repository: `ImaterialC/Riri-the-splitter`
-- Active work branch: `v4/feedback-v4-polish`
+- Active work branch: `v4/compact-layout-followup`
 - Baseline PR #1 ([Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)) is merged.
-- Active pull request: [#2 — feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2), open as a draft.
-- Current branch: `v4/feedback-v4-polish`; target branch: `main`; implementation head validated by CI: `d02ad4a12ed98c8b51f30a993ad4a47f3fa2ba47`.
-- Do not push implementation changes directly to `main`. Keep PR #2 as draft unless the user explicitly asks otherwise.
-- Current application baseline: `4.0.1`. The next merged PR advances patch to `4.0.2`.
-- Latest verified CI at the time of this update: PR run [#223](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47105293858), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
+- PR #2 — feedback-driven UX and output/navigation polish — merged into `main`. The compact-layout follow-up is being developed from the post-merge `main` baseline.
+- Current work branch: `v4/compact-layout-followup`; target branch: `main` at `3541b19d3c339ba2be0661a6493e61dc40230a19` (release baseline `4.0.2`).
+- Do not push implementation changes directly to `main`. Keep follow-up work in its own pull request.
+- Current application baseline: `4.0.2` after PR #2 merged.
+- Latest adaptive layout CI: [run #327](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144237600), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
 
@@ -188,14 +188,14 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 
 ## 7.1 — Compact project-first dashboard
 
-The GUI now opens at a compact `980x640` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. Widget padding, button heights, row gaps, path-entry requested widths, tab padding, and optional Details content heights were reduced together. The Projects panel uses two rows: five preset slots on top, then profile name and Save. The layout remains project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
+The GUI now opens at a compact `940x600` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. Widget padding, button heights, row gaps, path-entry requested widths, tab padding, and optional Details content heights were reduced together. The Projects panel uses two rows: five preset slots on top, then profile name and Save. Project Folders shows source mode/count inline beside Source, removing the dedicated status row; scan scope remains explicit through the shorter Subfolders and Extensions labels. Exact part count sits beside Exact parts per file and is enabled only for that strategy. The Split / Options tab container resizes to the active page's requested height rather than reserving the tallest page's height. The layout remains project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
 
 The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary path/profile controls use compact Unicode/emoji icon-only buttons: 📄 selects a source file, 📁 selects a source folder, 📂 selects the output folder, ↗ opens the output folder, and 💾 saves the active profile. Each has a descriptive tooltip; do not remove those tooltips. The icons use Windows' built-in Segoe UI Emoji font and add no third-party assets or runtime dependencies.
 
 Quick Estimate and Activity now share one optional, collapsible **Details** area with tabs. It starts collapsed to preserve project workspace height. Estimate automatically expands/selects its tab when invoked; engine operations expand/select Activity. This keeps both information views available without displaying both simultaneously. The tab content is constructed once and reused; do not rebuild widgets when switching tabs.
 Configuration now uses a dedicated **Split / Options** tab bar. The Split tab contains strategy, per-part budgets, split thresholds, and context-line settings. The Options tab has its own stable, full-width workspace with separate Scanning, Safety, and Output groups; it does not share horizontal space with Split or resize the Split layout when selected. Keep future non-splitting controls in Options. Do not move required source/output path controls or the six primary actions into either tab.
 
-The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially at the minimum width and with long project paths/profile names.
+The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially for active-tab height switching, the minimum width, and long project paths/profile names.
 
 ## 8. Last verified handoff snapshot
 
