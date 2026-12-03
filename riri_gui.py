@@ -83,12 +83,8 @@ class RiriDashboard:
     def __init__(self, root: tk.Tk, startup_paths: list[str] | None = None) -> None:
         self.root = root
         self.root.title(f"Riri Splitter {VERSION}")
-        self.root.geometry("1240x900")
-        self.root.minsize(1080, 760)
-        try:
-            self.root.state("zoomed")
-        except tk.TclError:
-            pass
+        self.root.geometry("980x640")
+        self.root.minsize(820, 540)
 
         self.store = load_store()
         self.profiles = self.store["profiles"]
@@ -108,6 +104,8 @@ class RiriDashboard:
         self.include_subfolders = tk.BooleanVar(value=True)
         self.filter_extensions = tk.BooleanVar(value=True)
         self.extended_context = tk.BooleanVar(value=True)
+        self.group_multi_file_parts = tk.BooleanVar(value=True)
+        self.create_gitignore = tk.BooleanVar(value=False)
         self.strategy = tk.StringVar()
         self.target_parts = tk.StringVar()
         self.max_lines = tk.StringVar()
@@ -163,123 +161,129 @@ class RiriDashboard:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Header.TLabel", font=("Segoe UI", 21, "bold"))
-        style.configure("Metric.TLabel", font=("Segoe UI", 14, "bold"))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 8))
+        style.configure("Header.TLabel", font=("Segoe UI", 15, "bold"))
+        style.configure("Metric.TLabel", font=("Segoe UI", 11, "bold"))
+        style.configure("TButton", padding=(3, 0))
+        style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"), padding=(5, 0))
+        style.configure("Profile.TButton", font=("Segoe UI", 8, "bold"), padding=(3, 0))
+        style.configure("Utility.TButton", font=("Segoe UI Emoji", 9), padding=(1, 0))
 
-        outer = ttk.Frame(self.root, padding=14)
+        outer = ttk.Frame(self.root, padding=4)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(6, weight=1)
 
         header = ttk.Frame(outer)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         ttk.Label(header, text="Riri Splitter", style="Header.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="Project-focused source splitting for AI-assisted development.",
-        ).pack(side="left", padx=16, pady=(7, 0))
-        ttk.Label(header, text=f"v{VERSION}").pack(side="right", pady=(7, 0))
+            text="Project workspace",
+        ).pack(side="left", padx=10, pady=(5, 0))
+        ttk.Label(header, text=f"v{VERSION}").pack(side="right", pady=(5, 0))
 
         self._build_profiles(outer)
         self._build_paths(outer)
         self._build_settings(outer)
-        self._build_estimate(outer)
         self._build_actions(outer)
-        self._build_log(outer)
+        self._build_details(outer)
 
         footer = ttk.Frame(outer)
-        footer.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        footer.grid(row=7, column=0, sticky="ew", pady=(2, 0))
         ttk.Label(footer, textvariable=self.status).pack(side="left", fill="x", expand=True)
         ttk.Label(footer, text="Python 3.10+ | Standard library only").pack(side="right")
 
     def _build_profiles(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Project Profiles", padding=8)
-        box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        box = ttk.LabelFrame(parent, text="Projects", padding=2)
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 3))
+
+        preset_row = ttk.Frame(box)
+        preset_row.pack(fill="x")
         for index in range(PROFILE_COUNT):
             button = ttk.Button(
-                box, text=f"{index + 1}\nProject {index + 1}",
+                preset_row, text=f"{index + 1} · Project {index + 1}",
                 command=lambda slot=index: self._switch_profile(slot),
+                style="Profile.TButton", width=12,
             )
-            button.pack(side="left", padx=(0, 6), ipadx=5)
+            button.pack(side="left", padx=(0, 3), ipadx=0)
             self.profile_buttons.append(button)
             self._tip(button, f"Switch to Project Profile {index + 1}. Each profile keeps its own source, output, scan options, budgets, and output format.")
-        ttk.Separator(box, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Label(box, text="Profile name").pack(side="left", padx=(2, 6))
-        self.profile_name_entry = ttk.Entry(box, textvariable=self.profile_name, width=22)
+
+        name_row = ttk.Frame(box)
+        name_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(name_row, text="Profile name").pack(side="left", padx=(2, 6))
+        self.profile_name_entry = ttk.Entry(name_row, textvariable=self.profile_name, width=18)
         self.profile_name_entry.pack(side="left")
         self._tip(self.profile_name_entry, "Name the active project profile. This label helps distinguish the five independent configurations.")
-        save_button = ttk.Button(box, text="Save Profile", command=self._save_profile)
-        save_button.pack(side="right", padx=(6, 0))
+        save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
+        save_button.pack(side="left", padx=(5, 0))
         self._tip(save_button, "Save the active profile's current settings immediately to your user configuration folder.")
-        ttk.Label(box, text="Each slot saves its own paths and complete configuration.").pack(side="right", padx=12)
-
 
 
     def _build_paths(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Project Paths", padding=10)
-        box.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        box = ttk.LabelFrame(parent, text="Project Folders", padding=3)
+        box.grid(row=2, column=0, sticky="ew", pady=(0, 3))
         box.columnconfigure(1, weight=3)
         box.columnconfigure(6, weight=1)
 
-        ttk.Label(box, text="Source").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=5)
-        self.source_entry = ttk.Entry(box, textvariable=self.source, width=38)
-        self.source_entry.grid(row=0, column=1, sticky="ew", pady=5)
+        ttk.Label(box, text="Source").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.source_entry = ttk.Entry(box, textvariable=self.source, width=30)
+        self.source_entry.grid(row=0, column=1, sticky="ew", pady=2)
         self.source_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.source))
         self._tip(self.source_entry, "Path to one source file or a project folder. Folder scan options apply only when this path is a folder.")
-        browse_file = ttk.Button(box, text="Browse File", command=self._browse_file)
-        browse_file.grid(row=0, column=2, padx=(6, 0), pady=5)
+        browse_file = ttk.Button(box, text="📄", command=self._browse_file, style="Utility.TButton", width=3)
+        browse_file.grid(row=0, column=2, padx=(4, 0), pady=2)
         self._tip(browse_file, "Choose one source file. Recursive scan and extension filtering are disabled for single-file input.")
-        browse_folder = ttk.Button(box, text="Browse Folder", command=self._browse_folder)
-        browse_folder.grid(row=0, column=3, padx=(6, 0), pady=5)
+        browse_folder = ttk.Button(box, text="📁", command=self._browse_folder, style="Utility.TButton", width=3)
+        browse_folder.grid(row=0, column=3, padx=(4, 0), pady=2)
         self._tip(browse_folder, "Choose a project folder to scan. Include subfolders and Target extensions then control the scan scope.")
         self.include_subfolders_check = ttk.Checkbutton(
             box, text="Include subfolders", variable=self.include_subfolders,
             command=self._source_options_changed,
         )
-        self.include_subfolders_check.grid(row=0, column=4, sticky="w", padx=(12, 4), pady=5)
+        self.include_subfolders_check.grid(row=0, column=4, sticky="w", padx=(8, 3), pady=2)
         self._tip(self.include_subfolders_check, "On: scan the selected folder and its nested folders. Off: scan only files directly inside the selected folder.")
         self.filter_extensions_check = ttk.Checkbutton(
             box, text="Target extensions", variable=self.filter_extensions,
             command=self._source_options_changed,
         )
-        self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(6, 4), pady=5)
+        self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(4, 3), pady=2)
         self._tip(self.filter_extensions_check, "On: include only the extensions listed beside this checkbox (blank uses Riri's supported defaults). Off: include all non-binary files.")
-        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=24)
-        self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(4, 0), pady=5)
+        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=16)
+        self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(3, 0), pady=2)
         self._tip(self.extensions_entry, "Comma-separated extensions such as .py,.md,.json. This field is used only when Target extensions is enabled.")
 
-        ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=5)
-        self.output_entry = ttk.Entry(box, textvariable=self.output, width=38)
-        self.output_entry.grid(row=1, column=1, sticky="ew", pady=5)
+        ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.output_entry = ttk.Entry(box, textvariable=self.output, width=30)
+        self.output_entry.grid(row=1, column=1, sticky="ew", pady=2)
         self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
-        self._tip(self.output_entry, "Parent output directory. Riri writes generated results here, optionally inside the subfolder named to the right.")
-        browse_output = ttk.Button(box, text="Browse Output", command=self._browse_output)
-        browse_output.grid(row=1, column=2, padx=(6, 0), pady=5)
+        self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
+        browse_output = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
+        browse_output.grid(row=1, column=2, padx=(4, 0), pady=2)
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
-        open_output = ttk.Button(box, text="Open Folder", command=self._open_output_folder)
-        open_output.grid(row=1, column=3, padx=(6, 0), pady=5)
+        open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
+        open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
         self._tip(open_output, "Open the effective output folder in your file manager. If the subfolder does not exist yet, open its parent.")
         self.output_subfolder_check = ttk.Checkbutton(
             box, text="Use subfolder", variable=self.output_subfolder_enabled,
             command=self._update_output_subfolder_state,
         )
-        self.output_subfolder_check.grid(row=1, column=4, sticky="w", padx=(10, 4), pady=5)
-        self._tip(self.output_subfolder_check, "On: append the named subfolder to the selected output parent. Off: write directly into the selected output folder; Split remains available.")
-        self.output_subfolder_entry = ttk.Entry(box, textvariable=self.output_subfolder, width=24)
-        self.output_subfolder_entry.grid(row=1, column=5, columnspan=2, sticky="ew", padx=(4, 0), pady=5)
+        self.output_subfolder_check.grid(row=1, column=4, sticky="w", padx=(8, 3), pady=2)
+        self._tip(self.output_subfolder_check, "On: append the named container under Output before the per-source *_part folders. Off: place per-source *_part folders directly under Output; Split remains available for file and folder input.")
+        self.output_subfolder_entry = ttk.Entry(box, textvariable=self.output_subfolder, width=16)
+        self.output_subfolder_entry.grid(row=1, column=5, columnspan=2, sticky="ew", padx=(3, 0), pady=2)
         self._tip(self.output_subfolder_entry, "Name of the optional output subfolder (default: part). Disabled when Use subfolder is unchecked; path traversal is rejected.")
 
         indicator = ttk.Frame(box)
-        indicator.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(7, 0))
-        self.source_lamp = tk.Canvas(indicator, width=18, height=18, highlightthickness=0, bd=0)
-        self.source_lamp.pack(side="left", padx=(0, 6))
-        self.source_lamp_dot = self.source_lamp.create_oval(3, 3, 15, 15, fill="#8A8F98", outline="")
+        indicator.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(3, 0))
+        self.source_lamp = tk.Canvas(indicator, width=16, height=16, highlightthickness=0, bd=0)
+        self.source_lamp.pack(side="left", padx=(0, 5))
+        self.source_lamp_dot = self.source_lamp.create_oval(3, 3, 13, 13, fill="#8A8F98", outline="")
         self.source_mode = tk.StringVar(value="NO SOURCE SELECTED")
-        ttk.Label(indicator, textvariable=self.source_mode, font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(indicator, textvariable=self.source_mode, font=("Segoe UI", 8, "bold")).pack(side="left")
         ttk.Label(
             indicator,
-            text="Blank extensions = supported defaults · Drop one file or folder anywhere.",
+            text="Blank extensions = defaults · Drop one file or folder.",
             foreground="#666666",
         ).pack(side="right")
         self._update_output_subfolder_state()
@@ -287,24 +291,28 @@ class RiriDashboard:
 
 
     def _build_settings(self, parent: ttk.Frame) -> None:
-        columns = ttk.Frame(parent)
-        columns.grid(row=3, column=0, sticky="ew", pady=(0, 8))
-        columns.columnconfigure(0, weight=3)
-        columns.columnconfigure(1, weight=2)
+        settings = ttk.Notebook(parent)
+        settings.grid(row=3, column=0, sticky="ew", pady=(0, 5))
+        self.settings_notebook = settings
 
-        split = ttk.LabelFrame(columns, text="Split Settings", padding=10)
-        split.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        split = ttk.Frame(settings, padding=4)
+        options = ttk.Frame(settings, padding=4)
+        self.split_panel = split
+        self.options_panel = options
+        settings.add(split, text="Split")
+        settings.add(options, text="Options")
+
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
 
-        ttk.Label(split, text="Strategy").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(split, text="Strategy").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
         strategy_row = ttk.Frame(split)
         strategy_row.grid(row=0, column=1, columnspan=3, sticky="w")
         max_budget_radio = ttk.Radiobutton(
             strategy_row, text="Maximum budgets", variable=self.strategy,
             value="max_budget", command=self._update_strategy,
         )
-        max_budget_radio.pack(side="left", padx=(0, 14))
+        max_budget_radio.pack(side="left", padx=(0, 10))
         self._tip(max_budget_radio, "Choose the smallest part count needed to satisfy all three per-part limits: physical lines, encoded bytes, and estimated tokens.")
         exact_radio = ttk.Radiobutton(
             strategy_row, text="Exact parts per file", variable=self.strategy,
@@ -312,76 +320,147 @@ class RiriDashboard:
         )
         exact_radio.pack(side="left")
         self._tip(exact_radio, "Request the same number of parts for every eligible source file. The request can be impossible when any per-part budget requires more parts.")
-        ttk.Label(split, text="Exact part count").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(split, text="Exact part count").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
         self.parts_entry = ttk.Entry(split, textvariable=self.target_parts, width=10)
-        self.parts_entry.grid(row=1, column=1, sticky="w", pady=4)
+        self.parts_entry.grid(row=1, column=1, sticky="w", pady=2)
         self._tip(self.parts_entry, "Number of parts per eligible source file in Exact parts mode. Quick Estimate warns when this is below the minimum imposed by the budgets.")
-        ttk.Label(split, text="Used only with Exact parts").grid(row=1, column=2, columnspan=2, sticky="w", padx=8)
+        ttk.Label(split, text="Used only with Exact parts").grid(row=1, column=2, columnspan=2, sticky="w", padx=6)
 
         split_fields = [
-            ("Maximum lines / part", self.max_lines, 2, 0, "Maximum physical source lines allowed in one part. The estimator shows when this is the limiting budget."),
+            ("Maximum lines / part", self.max_lines, 2, 0, "Normal line target per part. In Maximum budgets mode only, a complete structural unit may remain intact up to +10% (for example 600 → 660 lines) when byte and token limits still fit. Exact parts mode keeps the configured line limit strict. Quick Estimate shows both scenarios."),
             ("Maximum size / part (KB)", self.max_bytes_kb, 2, 2, "Maximum encoded source bytes per part. Long or minified lines may hit this limit even when the line count is low."),
             ("Maximum estimated tokens", self.max_tokens, 3, 0, "Approximate token ceiling per part. This is a heuristic, not an exact tokenizer count for a particular AI model."),
             ("Split threshold (lines)", self.threshold_lines, 3, 2, "Minimum file line count that triggers a split attempt. A threshold alone does not force parts when all maximum budgets still fit."),
             ("Split threshold (KB)", self.threshold_bytes_kb, 4, 0, "Minimum source file size that triggers a split attempt. A threshold alone does not force a split when all budgets fit."),
             ("Context lines", self.context_lines, 4, 2, "Number of neighboring source lines included in each optional V4 context sidecar. It does not change the source-part bytes."),
-            ("Maximum file size (MB; 0 = off)", self.max_file_mb, 5, 0, "Files larger than this limit are skipped before reading. Set 0 to disable this safety limit."),
         ]
         for label, variable, row, col, tip in split_fields:
             label_widget = ttk.Label(split, text=label)
-            label_widget.grid(row=row, column=col, sticky="w", padx=(0, 8), pady=4)
+            label_widget.grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
             entry = ttk.Entry(split, textvariable=variable, width=12)
-            entry.grid(row=row, column=col + 1, sticky="ew", padx=(0, 12), pady=4)
+            entry.grid(row=row, column=col + 1, sticky="ew", padx=(0, 8), pady=2)
             self._tip(label_widget, tip)
             self._tip(entry, tip)
 
-        scan = ttk.LabelFrame(columns, text="Scan & Safety", padding=10)
-        scan.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        options.columnconfigure(0, weight=1)
+        options.columnconfigure(1, weight=1)
+
+        scan = ttk.LabelFrame(options, text="Scanning", padding=4)
+        scan.grid(row=0, column=0, sticky="new", padx=(0, 6), pady=(0, 6))
         scan.columnconfigure(1, weight=1)
+
         encoding_label = ttk.Label(scan, text="Encoding")
-        encoding_label.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        encoding_label.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
         self.encoding_entry = ttk.Entry(scan, textvariable=self.encoding)
-        self.encoding_entry.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
+        self.encoding_entry.grid(row=0, column=1, sticky="ew", pady=2)
         encoding_help = ttk.Label(scan, text="auto, utf-8, cp932, etc.")
-        encoding_help.grid(row=1, column=1, columnspan=2, sticky="w")
+        encoding_help.grid(row=1, column=1, sticky="w")
         encoding_tip = "Encoding used to decode source text for parsing. Auto mode detects supported BOMs and safe UTF-8 cases; set a codec such as cp932 when your project requires it."
         self._tip(encoding_label, encoding_tip)
         self._tip(self.encoding_entry, encoding_tip)
+
         ignore_label = ttk.Label(scan, text="Ignore patterns")
-        ignore_label.grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
+        ignore_label.grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
         self.ignore_entry = ttk.Entry(scan, textvariable=self.ignore_patterns)
-        self.ignore_entry.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+        self.ignore_entry.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(scan, text="Comma-separated file or folder patterns.").grid(row=3, column=1, sticky="w")
         ignore_tip = "Comma-separated file or folder glob patterns to exclude from scans, such as tests/*,*.log, or generated."
         self._tip(ignore_label, ignore_tip)
         self._tip(self.ignore_entry, ignore_tip)
-        ttk.Label(scan, text="Comma-separated file or folder patterns.").grid(row=5, column=1, columnspan=2, sticky="w")
+
+        safety = ttk.LabelFrame(options, text="Safety", padding=4)
+        safety.grid(row=0, column=1, sticky="new", padx=(6, 0), pady=(0, 6))
+        safety.columnconfigure(1, weight=1)
+        max_file_label = ttk.Label(safety, text="Maximum file size (MB; 0 = off)")
+        max_file_label.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=12)
+        max_file_entry.grid(row=0, column=1, sticky="w", pady=2)
+        max_file_tip = "Files larger than this limit are skipped before reading. Set 0 to disable this safety limit."
+        self._tip(max_file_label, max_file_tip)
+        self._tip(max_file_entry, max_file_tip)
         self.include_sensitive_check = ttk.Checkbutton(
-            scan, text="Include sensitive filenames (may copy secrets)",
+            safety, text="Include sensitive filenames (may copy secrets)",
             variable=self.include_sensitive,
         )
-        self.include_sensitive_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 3))
+        self.include_sensitive_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 2))
         self._tip(self.include_sensitive_check, "Allow source files with sensitive filenames such as .env or credential files. This can copy API keys, tokens, passwords, and other secrets into the generated output. Keep off unless you have reviewed the files.")
         self.force_check = ttk.Checkbutton(
-            scan, text="Force refresh existing Riri output",
+            safety, text="Force refresh existing Riri output",
             variable=self.force,
         )
-        self.force_check.grid(row=7, column=0, columnspan=3, sticky="w", pady=3)
+        self.force_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
         self._tip(self.force_check, "Refresh an existing Riri-owned part directory. Existing results with manual edits or extra files are backed up and preserved rather than silently deleted.")
+
+        output_options = ttk.LabelFrame(options, text="Output", padding=4)
+        output_options.grid(row=1, column=0, columnspan=2, sticky="ew")
+        for column in range(3):
+            output_options.columnconfigure(column, weight=1)
+
         self.extended_context_check = ttk.Checkbutton(
-            scan, text="Generate extended AI context (V4)",
+            output_options, text="Generate extended AI context (V4)",
             variable=self.extended_context,
         )
-        self.extended_context_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 2))
-        self._tip(self.extended_context_check, "On: generate per-part .context.md files, manifest.json, and README_AI.md. Off: generate source part files and one compact INDEX.md with full SHA-256 checksums. Both modes retain byte-exact source parts, Verify/Join support, and the root ownership marker used by safe Clean Output.")
+        self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self._tip(self.extended_context_check, "On: generate concise per-part context notes, manifest.json, and one README_AI.md with shared imports/constructor hints. Off: keep the compact symbol index and source parts only. Both modes retain byte-exact source parts and Verify/Join support.")
 
+        self.group_parts_check = ttk.Checkbutton(
+            output_options, text="Group multi-file results in subpart",
+            variable=self.group_multi_file_parts,
+        )
+        self.group_parts_check.grid(row=0, column=1, sticky="w", padx=(0, 6), pady=2)
+        self._tip(self.group_parts_check, "On: collect per-source _part folders under one subpart/ container for multi-file folder scans. Off: put them directly under the effective Output folder. This setting does not affect the separate Use subfolder option.")
+
+        self.gitignore_check = ttk.Checkbutton(
+            output_options, text="Create optional .gitignore",
+            variable=self.create_gitignore,
+        )
+        self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
+        self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
+
+    def _build_details(self, parent: ttk.Frame) -> None:
+        self.details_header = ttk.Frame(parent)
+        self.details_header.grid(row=5, column=0, sticky="ew", pady=(0, 1))
+        self.details_button = ttk.Button(
+            self.details_header, text="Details  ▸", command=self._toggle_details, width=12
+        )
+        self.details_button.pack(side="left")
+        ttk.Label(
+            self.details_header, text="Optional · Estimate / Activity",
+            foreground="#666666",
+        ).pack(side="left", padx=6)
+        self.details_host = ttk.Frame(parent)
+        self.details_host.grid(row=6, column=0, sticky="nsew")
+        self.details_notebook = ttk.Notebook(self.details_host)
+        self.details_notebook.pack(fill="both", expand=True)
+        self._build_estimate(self.details_notebook)
+        self._build_log(self.details_notebook)
+        self.details_host.grid_remove()
+        self.details_open = False
+
+    def _toggle_details(self) -> None:
+        if self.details_open:
+            self.details_host.grid_remove()
+            self.details_button.configure(text="Details  ▸")
+            self.details_open = False
+        else:
+            self.details_host.grid()
+            self.details_button.configure(text="Details  ▾")
+            self.details_open = True
+
+    def _show_details_tab(self, tab: str) -> None:
+        if not self.details_open:
+            self._toggle_details()
+        self.details_notebook.select(self.estimate_tab if tab == "estimate" else self.activity_tab)
 
     def _build_estimate(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Quick Estimate", padding=10)
-        box.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        self.estimate_tab = ttk.Frame(parent)
+        parent.add(self.estimate_tab, text="Estimate")
+        box = ttk.LabelFrame(self.estimate_tab, text="Quick Estimate", padding=4)
+        box.pack(fill="both", expand=True, padx=3, pady=3)
         items = [
             ("files", "Supported files", "Files accepted after extension, binary, sensitive-name, and size filters."),
             ("split", "Files to split", "Files expected to receive part output. Exact-part conflicts are called out in the note and detail table."),
-            ("parts", "Estimated parts", "Predicted total part count. Per-file and per-part projections appear in the table below."),
+            ("parts", "Estimated parts range", "Shows a forecast range: lower end allows up to 10% line overshoot only at complete structural boundaries; upper end enforces the strict line target. Byte and token budgets remain hard limits."),
             ("tokens", "Estimated tokens", "Approximate heuristic token count; not an exact count for any AI model tokenizer."),
             ("output", "Approx. output size", "Approximate generated size, including optional context and metadata files for the selected output mode."),
             ("time", "Approx. run time", "Planning range based on sampled bytes, file count, and estimated parts; actual parser and disk time varies."),
@@ -389,24 +468,24 @@ class RiriDashboard:
         for col, (key, label, tip) in enumerate(items):
             box.columnconfigure(col, weight=1)
             cell = ttk.Frame(box)
-            cell.grid(row=0, column=col, sticky="ew", padx=5)
+            cell.grid(row=0, column=col, sticky="ew", padx=3)
             title = ttk.Label(cell, text=label)
             title.pack(anchor="w")
             value = ttk.Label(cell, textvariable=self.metrics[key], style="Metric.TLabel")
-            value.pack(anchor="w", pady=(3, 0))
+            value.pack(anchor="w", pady=(1, 0))
             self._tip(title, tip)
             self._tip(value, tip)
 
         self.estimate_note_label = ttk.Label(
-            box, textvariable=self.estimate_note, foreground="#666666", wraplength=1120, justify="left"
+            box, textvariable=self.estimate_note, foreground="#666666", wraplength=940, justify="left"
         )
-        self.estimate_note_label.grid(row=1, column=0, columnspan=6, sticky="w", padx=5, pady=(8, 6))
+        self.estimate_note_label.grid(row=1, column=0, columnspan=6, sticky="w", padx=4, pady=(4, 3))
         table_frame = ttk.Frame(box)
         table_frame.grid(row=2, column=0, columnspan=6, sticky="nsew", padx=4, pady=(0, 2))
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
         columns = ("status", "lines", "bytes", "tokens", "limit", "confidence")
-        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=6)
+        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=3)
         self.estimate_tree.heading("#0", text="Source / predicted part")
         self.estimate_tree.column("#0", width=290, minwidth=180, stretch=True)
         headings = {
@@ -414,7 +493,7 @@ class RiriDashboard:
             "lines": ("Lines", 75),
             "bytes": ("Size", 90),
             "tokens": ("Est. tokens", 95),
-            "limit": ("Limiting budget / use", 180),
+            "limit": ("Strict / tolerant minimums", 205),
             "confidence": ("Estimate basis", 190),
         }
         for key, (heading, width) in headings.items():
@@ -432,12 +511,12 @@ class RiriDashboard:
         self.estimate_tree.tag_configure("part", foreground="#555555")
         self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
         self.estimate_tree.tag_configure("kept", foreground="#666666")
-        self._tip(self.estimate_tree, "Each file row shows the line/size/token minimums and which budget drives the part count. Expand a file row to see balanced per-part estimates; semantic boundaries may differ during splitting.")
+        self._tip(self.estimate_tree, "Each file row shows strict/tolerant Lines minimums, then hard Size and Token minimums. For example L 41/38 means 41 parts at the strict line target or 38 under the 10% structural allowance. Expand it for conservative per-part projections using the upper range. Exact-parts mode remains strict.")
 
 
     def _build_actions(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
-        bar.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+        bar.grid(row=4, column=0, sticky="ew", pady=(0, 2))
         actions = [
             ("Estimate", self._estimate, "Scan eligible files and calculate approximate file-level and per-part line, byte, and token budgets. Does not write output."),
             ("Dry Run", self._dry_run, "Preview eligible source files and the selected output destination without generating part files."),
@@ -446,20 +525,27 @@ class RiriDashboard:
             ("Join Parts", self._join, "Reconstruct a source file by concatenating its numbered parts. Modified parts are rejected unless you explicitly allow them in the join dialog."),
             ("Clean Output", self._clean, "Delete only unchanged Riri-owned part directories under the selected output root. Modified parts, added files, and unowned folders are preserved."),
         ]
-        for label, callback, tip in actions:
+        for index in range(len(actions)):
+            bar.columnconfigure(index, weight=1, uniform="actions")
+        for index, (label, callback, tip) in enumerate(actions):
             button = ttk.Button(
                 bar, text=label, command=callback,
                 style="Primary.TButton" if label == "Split Now" else "TButton",
+                width=11,
             )
-            button.pack(side="left", padx=(0, 8))
+            button.grid(row=0, column=index, sticky="ew", padx=(0, 3))
             self.action_buttons.append(button)
             self._tip(button, tip)
 
 
+
+
     def _build_log(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Activity", padding=6)
-        box.grid(row=6, column=0, sticky="nsew")
-        self.log = scrolledtext.ScrolledText(box, wrap="word", height=6, font=("Consolas", 9), state="disabled")
+        self.activity_tab = ttk.Frame(parent)
+        parent.add(self.activity_tab, text="Activity")
+        box = ttk.LabelFrame(self.activity_tab, text="Activity", padding=3)
+        box.pack(fill="both", expand=True, padx=3, pady=3)
+        self.log = scrolledtext.ScrolledText(box, wrap="word", height=3, font=("Consolas", 9), state="disabled")
         self.log.pack(fill="both", expand=True)
         self._tip(self.log, "Read-only activity log for scan, estimate, split, verify, join, and cleanup messages.")
         self._log("Ready. Choose a project, review its settings, then select Estimate, Dry Run, or Split Now.")
@@ -486,6 +572,8 @@ class RiriDashboard:
         self.include_subfolders.set(profile["include_subfolders"])
         self.filter_extensions.set(profile["filter_extensions"])
         self.extended_context.set(profile["extended_context"])
+        self.group_multi_file_parts.set(profile["group_multi_file_parts"])
+        self.create_gitignore.set(profile["create_gitignore"])
         self.strategy.set(profile["strategy"])
         self.target_parts.set(str(profile["target_parts"]))
         self.max_lines.set(str(profile["max_lines"]))
@@ -523,6 +611,8 @@ class RiriDashboard:
             "include_subfolders": bool(self.include_subfolders.get()),
             "filter_extensions": bool(self.filter_extensions.get()),
             "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
             "strategy": self.strategy.get() or "max_budget",
             "target_parts": self.target_parts.get(),
             "max_lines": self.max_lines.get(),
@@ -543,7 +633,7 @@ class RiriDashboard:
         for index, button in enumerate(self.profile_buttons):
             name = str(self.profiles[index].get("name", f"Project {index + 1}"))
             active = "  *" if index == self.active_profile else ""
-            button.configure(text=f"{index + 1}\n{name}{active}")
+            button.configure(text=f"{index + 1} · {name[:10]}{active}")
 
     def _save_profile(self) -> None:
         self.profiles[self.active_profile] = self._capture_profile()
@@ -705,7 +795,7 @@ class RiriDashboard:
         if not raw:
             return
         path = Path(normalize_path_text(raw)).expanduser()
-        base = path.parent if path.is_file() else path
+        base = path.parent
         self.updating_output = True
         self.output.set(normalize_path_text(base))
         self.updating_output = False
@@ -743,8 +833,6 @@ class RiriDashboard:
         ).resolve()
         if output.exists() and not output.is_dir():
             raise ValueError("The effective output path exists but is not a folder.")
-        if source.is_dir() and (output == source or output in source.parents):
-            raise ValueError("The output folder cannot be the source folder or one of its parents.")
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
                 value = int(raw)
@@ -787,6 +875,8 @@ class RiriDashboard:
             "include_subfolders": bool(self.include_subfolders.get()),
             "filter_extensions": bool(self.filter_extensions.get()),
             "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
         }
 
     def _engine_args(self, config: dict[str, Any], dry_run: bool = False) -> list[str]:
@@ -805,6 +895,10 @@ class RiriDashboard:
             args.extend(["--parts", str(config["target_parts"])])
         if not config["extended_context"]:
             args.append("--compact-output")
+        if Path(config["source"]).is_dir() and not config["group_multi_file_parts"]:
+            args.append("--no-subpart")
+        if config["create_gitignore"]:
+            args.append("--create-gitignore")
         if Path(config["source"]).is_dir():
             if not config["include_subfolders"]:
                 args.append("--no-recursive")
@@ -842,6 +936,7 @@ class RiriDashboard:
         }
         self._set_busy(True)
         self.status.set("Estimating file and per-part budgets in the background...")
+        self._show_details_tab("estimate")
         self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
 
         def worker() -> None:
@@ -863,18 +958,36 @@ class RiriDashboard:
     def _show_estimate(self, result: dict[str, Any]) -> None:
         self.metrics["files"].set(f"{result['files']:,}")
         self.metrics["split"].set(f"{result['split_candidates']:,}")
-        self.metrics["parts"].set(f"~{result['parts']:,}")
+        parts_low = int(result.get("parts_min", result["parts"]))
+        parts_high = int(result.get("parts_max", result["parts"]))
+        if parts_low == parts_high:
+            parts_label = f"~{parts_high:,}"
+        else:
+            parts_delta = int(result.get("parts_delta", (parts_high - parts_low + 1) // 2))
+            parts_label = f"~{parts_low:,}–{parts_high:,} (±{parts_delta:,})"
+        self.metrics["parts"].set(parts_label)
         self.metrics["tokens"].set(f"~{result['tokens']:,}")
         self.metrics["output"].set(f"~{result['output_mb']:.2f} MB")
         self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
 
-        skipped = result["skipped_sensitive"] + result["skipped_binary"] + result["skipped_large"]
         infeasible = result.get("infeasible_files", 0)
+        skipped = result["skipped_sensitive"] + result["skipped_binary"] + result["skipped_large"]
+        if result.get("exact_parts_mode"):
+            line_policy_note = "Exact parts mode is strict; no line overshoot allowance is applied."
+        else:
+            line_policy_note = (
+                f"Line target {int(result.get('max_lines', 0)):,}; structural ceiling "
+                f"{int(result.get('soft_max_lines', 0)):,} (+{int(result.get('line_overshoot_lines', 0)):,}). "
+                f"Lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit; "
+                "upper end enforces the strict line target."
+            )
         self.estimate_note.set(
             result.get("sampling_note", "")
             + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
-            + " The budget column shows independent minimum part counts for Lines, Size, and Tokens. "
-            + "Part rows are balanced projections; the actual AST/semantic partition can move boundaries."
+            + f" Estimated parts: {parts_low:,}–{parts_high:,} (±{int(result.get('parts_delta', 0)):,}); "
+            + line_policy_note + " Byte and token budgets remain hard limits. "
+            + "The range is a structural scenario, not a statistical confidence interval. "
+            + "Part rows use the conservative upper count; actual AST boundaries can move them."
         )
         if self.estimate_tree is not None:
             for item in self.estimate_tree.get_children(""):
@@ -886,17 +999,27 @@ class RiriDashboard:
                     break
                 required = file_item.get("parts_by_budget", {})
                 driver = ", ".join(file_item.get("part_count_drivers", [])) or "—"
+                tolerant = file_item.get("parts_by_tolerance", {})
                 estimate_basis = "64 KiB sample" if file_item.get("sampled") else "Whole file"
+                file_parts_min = int(file_item.get("estimated_parts_min", 0))
+                file_parts_max = int(file_item.get("estimated_parts_max", 0))
+                if file_parts_max:
+                    part_range = f" · {file_parts_min}–{file_parts_max} parts"
+                    if file_parts_min != file_parts_max:
+                        part_range += f" (±{int(file_item.get('estimated_parts_delta', 0))})"
+                else:
+                    part_range = ""
                 parent = self.estimate_tree.insert(
                     "",
                     "end",
                     text=file_item.get("source", ""),
                     values=(
-                        file_item.get("status", "").upper(),
+                        file_item.get("status", "").upper() + part_range,
                         f"{file_item.get('lines', 0):,}",
                         f"{file_item.get('bytes', 0):,}",
                         f"~{file_item.get('tokens', 0):,}",
-                        f"Lines {required.get('lines', 1)} / Size {required.get('size', 1)} / Tokens {required.get('tokens', 1)} · {driver}",
+                        f"L {required.get('lines', 1)}/{tolerant.get('lines', 1)} · "
+                        f"S {required.get('size', 1)} · T {required.get('tokens', 1)} · {driver}",
                         estimate_basis,
                     ),
                     tags=("infeasible",) if file_item.get("status") == "infeasible" else (("kept",) if file_item.get("status") == "kept" else ("file",)),
@@ -915,7 +1038,7 @@ class RiriDashboard:
                             f"{part['bytes']:,}",
                             f"~{part['tokens']:,}",
                             f"{part['utilization']:.0%} · {part['limiting_budget']}",
-                            "Balanced projection",
+                            "Conservative upper projection",
                         ),
                         tags=("part",),
                     )
@@ -948,6 +1071,7 @@ class RiriDashboard:
         if self.busy:
             return
         self._set_busy(True)
+        self._show_details_tab("activity")
         self.status.set(f"{label.title()} running...")
         self._log(f"\n[{label.upper()}] Starting.")
         command = [str(self._python_executable()), str(ENGINE_FILE), *args]
@@ -998,7 +1122,7 @@ class RiriDashboard:
 
     def _verify(self) -> None:
         folder = filedialog.askdirectory(
-            title="Choose a generated .parts folder to verify",
+            title="Choose a generated _part folder to verify",
             initialdir=self._output_initial_dir(),
         )
         if folder:
@@ -1006,12 +1130,12 @@ class RiriDashboard:
 
     def _join(self) -> None:
         folder = filedialog.askdirectory(
-            title="Choose a generated .parts folder to join",
+            title="Choose a generated _part folder to join",
             initialdir=self._output_initial_dir(),
         )
         if not folder:
             return
-        initial = Path(folder).name.removesuffix(".parts")
+        initial = Path(folder).name.removesuffix("_part").removesuffix(".parts")
         destination = filedialog.asksaveasfilename(title="Save reconstructed source as", initialfile=initial)
         if destination:
             self._run_engine(["join", folder, "--output", destination], "join")

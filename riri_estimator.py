@@ -99,6 +99,9 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         raise FileNotFoundError(f"Source path does not exist: {source_path}")
 
     max_lines = max(1, int(settings["max_lines"]))
+    soft_max_lines = max_lines + (
+        max_lines * engine.SEMANTIC_LINE_OVERSHOOT_PERCENT // 100
+    )
     max_bytes = max(1, int(settings["max_bytes_kb"]) * 1024)
     max_tokens = max(1, int(settings["max_tokens"]))
     threshold_lines = max(0, int(settings["threshold_lines"]))
@@ -117,6 +120,8 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     total_lines = 0
     total_tokens = 0
     total_parts = 0
+    total_parts_min = 0
+    total_parts_max = 0
     infeasible_files = 0
     file_details: list[dict[str, Any]] = []
 
@@ -165,6 +170,15 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         }
         minimum_parts = max(required.values())
         drivers = [name for name, count in required.items() if count == minimum_parts]
+        relaxed_required = (
+            dict(required)
+            if exact_parts else {
+                "lines": ceil_parts(lines, soft_max_lines),
+                "size": required["size"],
+                "tokens": required["tokens"],
+            }
+        )
+        tolerant_minimum_parts = max(relaxed_required.values())
         threshold_triggered = (
             lines >= threshold_lines
             or size >= threshold_bytes
@@ -182,13 +196,21 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             "sample_bytes": len(sample),
             "confidence": "64 KiB prefix sample; line/token totals are scaled estimates" if sampled else "whole file sampled",
             "parts_by_budget": required,
+            "parts_by_tolerance": relaxed_required,
             "part_count_drivers": drivers,
             "minimum_budget_parts": minimum_parts,
+            "soft_line_limit": soft_max_lines,
+            "estimated_parts_min": tolerant_minimum_parts,
+            "estimated_parts_max": minimum_parts,
+            "estimated_parts_delta": minimum_parts - tolerant_minimum_parts,
             "requested_parts": target_parts if exact_parts else None,
             "parts": [],
         }
 
         if not threshold_triggered:
+            file_item["estimated_parts_min"] = 0
+            file_item["estimated_parts_max"] = 0
+            file_item["estimated_parts_delta"] = 0
             file_item["reason"] = "Below split thresholds; the source remains whole."
             file_details.append(file_item)
             continue
@@ -198,6 +220,9 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 split_candidates += 1
                 infeasible_files += 1
                 parts = minimum_parts
+                file_item["estimated_parts_min"] = minimum_parts
+                file_item["estimated_parts_max"] = minimum_parts
+                file_item["estimated_parts_delta"] = 0
                 file_item["status"] = "infeasible"
                 driver_text = ", ".join(drivers)
                 file_item["reason"] = (
@@ -206,25 +231,45 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 )
             else:
                 parts = target_parts
+                file_item["estimated_parts_min"] = target_parts
+                file_item["estimated_parts_max"] = target_parts
+                file_item["estimated_parts_delta"] = 0
                 file_item["status"] = "split"
                 file_item["reason"] = (
                     f"Exact count of {target_parts} parts requested. Budget-based minimum is "
                     f"{minimum_parts} part(s); tightest dimension: {', '.join(drivers)}."
                 )
         else:
-            if minimum_parts <= 1:
-                file_item["reason"] = "Threshold was reached, but all three per-part budgets still fit; the source remains whole."
+            if tolerant_minimum_parts <= 1:
+                file_item["estimated_parts_min"] = 0
+                file_item["estimated_parts_max"] = 0
+                file_item["estimated_parts_delta"] = 0
+                if minimum_parts > 1 and required["lines"] > 1:
+                    file_item["reason"] = (
+                        f"Threshold reached, but the complete source may remain whole within the "
+                        f"{engine.SEMANTIC_LINE_OVERSHOOT_PERCENT}% structural line allowance; "
+                        "byte and token budgets still fit."
+                    )
+                else:
+                    file_item["reason"] = "Threshold was reached, but all three per-part budgets still fit; the source remains whole."
                 file_details.append(file_item)
                 continue
             parts = minimum_parts
+            file_item["estimated_parts_min"] = tolerant_minimum_parts
+            file_item["estimated_parts_max"] = minimum_parts
+            file_item["estimated_parts_delta"] = minimum_parts - tolerant_minimum_parts
             file_item["status"] = "split"
             file_item["reason"] = (
-                f"Estimated minimum is {parts} parts. Part-count driver: {', '.join(drivers)}."
+                f"Estimated range: {tolerant_minimum_parts}–{minimum_parts} parts. "
+                f"The lower end assumes up to {engine.SEMANTIC_LINE_OVERSHOOT_PERCENT}% structural line allowance; "
+                f"the upper end enforces the strict line target. Part-count driver: {', '.join(drivers)}."
             )
 
         split_candidates += 1 if file_item["status"] == "split" else 0
         split_source_bytes += size
         total_parts += parts
+        total_parts_min += int(file_item.get("estimated_parts_min", parts))
+        total_parts_max += int(file_item.get("estimated_parts_max", parts))
         part_lines = distribute(lines, parts)
         part_bytes = distribute(size, parts)
         part_tokens = distribute(tokens, parts)
@@ -282,6 +327,14 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "files": files,
         "split_candidates": split_candidates,
         "parts": total_parts,
+        "parts_min": total_parts_min,
+        "parts_max": total_parts_max,
+        "parts_delta": math.ceil((total_parts_max - total_parts_min) / 2),
+        "max_lines": max_lines,
+        "soft_max_lines": soft_max_lines,
+        "line_overshoot_lines": soft_max_lines - max_lines,
+        "line_overshoot_percent": engine.SEMANTIC_LINE_OVERSHOOT_PERCENT,
+        "exact_parts_mode": exact_parts,
         "lines": total_lines,
         "tokens": total_tokens,
         "source_bytes": total_bytes,
@@ -295,6 +348,9 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "files_detail": file_details,
         "sampling_note": (
             "Some files use 64 KiB prefix samples; line and token totals are scaled heuristics. "
+            "The part-count range compares strict line limits with a best-case structural allowance; "
+            "it is not a statistical confidence interval. Per-part rows use the conservative upper count. "
+            "Byte and token limits remain hard constraints. "
             "Per-part rows are balanced planning estimates, not the final semantic/AST partition."
         ),
     }

@@ -42,7 +42,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Do not generate a duplicate root-level project index for a single-file input.
 - [x] Make the estimator's output-size projection reflect the chosen output mode.
 
-**Acceptance:** a split run in either mode produces source parts with bytes identical to the original. Compact mode has only part files and one source index in the `.parts` directory; Extended mode includes the context package. Verify and Join succeed in both modes. Clean preserves manual edits/extra files in both modes. Old profiles still select Extended mode.
+**Acceptance:** a split run in either mode produces source parts with bytes identical to the original. Compact mode has only part files and one source index in the `*_part` directory (legacy `.parts` remains readable); Extended mode includes the context package. Verify and Join succeed in both modes. Clean preserves manual edits/extra files in both modes. Old profiles still select Extended mode.
 
 ## Phase 3 — Per-part Quick Estimate
 
@@ -85,24 +85,86 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
 
 
-**Latest automated verification:** push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) completed successfully on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
+**Latest automated verification:** PR run [#197](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47100482428) completed successfully on commit `42494c8aeb73d20e186673902266e9a8d6c10cba`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
-- [x] Update user documentation and PR body with behavior changes and limitations.
-- [x] Record completed phases and test results in the handoff.
-- [x] Confirm exact branch, head SHA, PR state, and latest CI result.
-- [x] Confirm that `main` remains untouched and the PR is still unmerged.
-- [x] Leave the PR draft; no authorization to mark ready or merge was given.
+- [x] PR #1 was merged into `main`; the post-merge version workflow advanced the app to `4.0.1`.
+- [x] Update the handoff for the merged baseline and open the next work on a feature branch.
+- [x] PR #2 is kept as a draft pending user review; it has not been merged.
+- [x] Confirm that implementation commits in this follow-up remain off `main`.
 
 ## Phase 7 — Output folder behavior and index hierarchy
 
 - [x] Add **Open Folder** beside Browse Output; open the effective destination or its existing parent before creation.
 - [x] Change the default optional output folder from `.riri_output` to `part` and migrate existing default profiles.
-- [x] Make **Use subfolder** optional; direct single-file output beside the source is supported.
-- [x] Remove automatic `.gitignore` generation; retain the ownership marker used by safe Clean Output.
-- [x] Group multi-file folder-scan results beneath one `subpart/` directory.
-- [x] Keep exactly two index roles: per-source `.parts/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
+- [x] Make **Use subfolder** optional; direct per-source `*_part/` output beneath the chosen parent is supported for file and folder scans.
+- [x] Keep `.gitignore` generation off by default; retain the root ownership marker used by safe Clean Output.
+- [x] Keep the multi-file `subpart/` grouping default while making it independently configurable.
+- [x] Keep exactly two index roles: per-source `*_part/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
 - [x] Add tests for direct single-file output and grouped multi-file output.
-- [ ] Verify Open Folder, visual layout, and Explorer behavior in a real Windows 10/11 session.
 
-**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. The per-source index is always retained; the project index is created only for multi-file folder scans and lists paths beneath `subpart/`. No third index or automatic `.gitignore` appears.
+**Acceptance:** switching off Use subfolder writes per-source `*_part/` folders directly under the selected Output parent for both file and folder input. Multi-file output can be grouped under `subpart/` or written flat by its separate setting. The per-source index is always retained; the project index is created only for multi-file folder scans.
+
+## Phase 8 — Feedback_v4 hybrid navigation and UX compacting
+
+- [x] Review all five files in `Feedback_v4/` and compare the actual Misora V1 and V4 reference outputs.
+- [x] Add a class/function Symbol jump map to Compact and Extended per-source indexes.
+- [x] Add a Cross-part symbols table to locate functions that overlap multiple part files.
+- [x] Put source part links in real Markdown table cells and remove detached table-breaking bullet links.
+- [x] Exclude function-local assignments from the symbol index while keeping module/class-level declarations.
+- [x] Move shared imports and constructor hints to one per-source `README_AI.md`.
+- [x] Reduce repeated context payload and use a 12-line default neighboring excerpt for new profiles and CLI runs.
+- [x] Add profile settings for optional `subpart/` grouping and optional `.gitignore` generation.
+- [x] Preserve existing `.gitignore` contents rather than overwriting user rules.
+- [x] Compact the profile presets and align the action buttons.
+- [x] Add tests for index navigation, local-variable filtering, flat multi-file output, Git-ignore opt-in, and profile defaults.
+- [x] Document the Git text-normalization caveat observed in the supplied reference pack.
+- [x] Re-check current PR head and CI after all documentation updates (PR run #197 passed on the current head).
+- [ ] Physically test the Tkinter UI at normal and maximized sizes on Windows 10/11.
+
+**Acceptance:** both output layouts work; the compact index is searchable by symbol; a function crossing boundaries links to every affected part; context files do not repeat source-wide import/constructor inventories; the dashboard uses less vertical space; Git ignore rules are created only on explicit opt-in; integrity and Clean protections remain tested.
+
+## Phase 9 — User-directed output parent and extension-free result folders
+
+- [x] Treat Output as the parent directory chosen by the user for both single-file and folder input.
+- [x] Create one readable `<source-stem>_part/` folder for every split source; do not append the source extension or a dot-based suffix to that directory name.
+- [x] Keep source part files byte-exact and retain their original source extensions.
+- [x] Disambiguate source files whose normalized output folder names would collide.
+- [x] Permit an Output directory that is the source folder, its parent, or another existing directory; do not reject the selection based only on path ancestry.
+- [x] Prevent generated `_part/` result directories and Riri root metadata from being re-scanned as input, including when the chosen Output is inside the source tree.
+- [x] Keep Clean compatible with the new `_part/` naming and legacy `.parts/` output directories.
+- [x] Update GUI tooltips, CLI defaults/help, README, and the mandatory AI handoff.
+- [x] Run full compile/unit-test CI and inspect the final PR diff (PR run #223 passed on Python 3.10, 3.12, and 3.13).
+
+**Acceptance:** for `Source = D:\\Project\\Monolit.py` and `Output = D:\\Project\\`, with **Use subfolder** off, the result directory is `D:\\Project\\Monolit_part\\`. The same parent-selection model works for folder scans, including selecting the source folder itself. Existing files in the selected Output parent remain untouched; Clean removes only verified Riri-owned result folders. Legacy `.parts/` directories remain verifiable and cleanable.
+## Phase 10 — Structural line tolerance and estimate ranges
+
+- [x] Treat configured Lines as the normal target in Maximum budgets mode, with a documented 10% allowance only for complete structural spans bounded at AST/structural edges.
+- [x] Keep byte and estimated-token budgets hard; do not relax either limit.
+- [x] Penalize cuts inside functions that can fit whole within the soft line ceiling; permit internal cuts when hard budgets require them or the function exceeds the ceiling.
+- [x] Keep Exact parts mode strict with no line overshoot.
+- [x] Add explicit warnings for any emitted part above the normal line target.
+- [x] Calculate strict and tolerant part-count estimates per file and in aggregate; display the resulting range and ± spread in Quick Estimate.
+- [x] Label per-part preview rows as conservative upper-count projections and state that the range is a structural scenario, not statistical confidence.
+- [x] Add regression tests for 632-line structural units, strict Exact parts, count ranges, whole-file keep behavior, and hard byte and token limits.
+- [x] Update the GUI tooltip, README, and mandatory AI handoff.
+- [x] Run full CI on the final implementation head `d02ad4a12ed98c8b51f30a993ad4a47f3fa2ba47`; push run [#272](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47113026150) passed on Python 3.10, 3.12, and 3.13.
+
+**Acceptance:** with a 600-line target, a complete structural span may reach 660 lines only when byte/token budgets fit and the chosen segment starts and ends at a structure-aware boundary. A 632-line complete function should remain intact in Maximum budgets mode when the surrounding partition permits; a 1,500-line function still requires internal splitting. Quick Estimate reports the strict-to-tolerant part-count range (including ±), while Exact parts never exceeds the configured line cap.
+
+
+## Phase 11 — Compact project-first dashboard
+
+- [x] Open the GUI in a compact `980×640` window instead of maximizing; set an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
+- [x] Arrange Projects in two compact rows: five profile slots, then profile name and save.
+- [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
+- [x] Separate configuration into dedicated Split and Options tabs; keep scan, safety, and output preferences out of the Split workspace.
+- [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
+- [x] Use compact Unicode/emoji icons for secondary file, folder, output, open, and save controls; retain descriptive tooltips for icon-only buttons.
+- [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
+- [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
+- [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
+- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 after compacting the complete window; push run [#313](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119910536) and PR run [#314](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119922039) passed.
+- [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
+
+**Acceptance:** initial view prioritizes project setup and actions; six primary actions remain recognizable text buttons; Estimate and Activity never consume separate permanent dashboard regions; the user can collapse Details when neither is needed. Linux CI is not a substitute for physical Windows visual verification.

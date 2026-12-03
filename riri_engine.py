@@ -44,15 +44,15 @@ ROOT_MARKER = ".ai-code-splitter-root.json"
 SOURCE_MANIFEST = "manifest.json"
 INDEX_MD = "INDEX.md"
 README_AI = "README_AI.md"
-DEFAULT_OUTPUT_DIR = "part"
 
 DEFAULT_MAX_LINES = 600
 DEFAULT_MAX_BYTES = 64 * 1024
 DEFAULT_MAX_TOKENS = 9000  # heuristic estimate, NOT a model tokenizer guarantee
 DEFAULT_THRESHOLD_LINES = 300
 DEFAULT_THRESHOLD_BYTES = 32 * 1024
-DEFAULT_CONTEXT_LINES = 24
+DEFAULT_CONTEXT_LINES = 12
 DEFAULT_MAX_FILE_MB = 128
+SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -380,7 +380,8 @@ def analyse_python(text: str) -> Analysis:
                 imports.append(f"from {dots}{module} import {names}")
 
         def visit_body(body: list[ast.stmt], prefix: str = "", scope_stack: Optional[list[tuple[str, int, int]]] = None,
-                       boundary_tier: int = 0, boundary_kind: str = "top_level") -> None:
+                       boundary_tier: int = 0, boundary_kind: str = "top_level",
+                       in_function: bool = False) -> None:
             scope_stack = list(scope_stack or [])
             for idx, node in enumerate(body):
                 start = _node_start(node)
@@ -395,7 +396,7 @@ def analyse_python(text: str) -> Analysis:
                     q = qname or node.name
                     scopes.append({"name": q, "kind": "class", "start_line": start, "end_line": end})
                     symbols.append(Symbol(node.name, q, "class", start, end, signature=f"class {node.name}"))
-                    visit_body(node.body, q, scope_stack + [(q, start, end)], 1, "class_member")
+                    visit_body(node.body, q, scope_stack + [(q, start, end)], 1, "class_member", in_function)
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     q = qname or node.name
                     sig_end = (node.body[0].lineno - 1) if node.body else start
@@ -423,17 +424,19 @@ def analyse_python(text: str) -> Analysis:
                     symbols.append(symbol)
                     # Do not cut immediately after the def header. Only sibling
                     # statements in its body can be continuation candidates.
-                    visit_body(node.body, q, scope_stack + [(q, start, end)], 2, "function_statement")
+                    visit_body(node.body, q, scope_stack + [(q, start, end)], 2, "function_statement", True)
                 elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                    targets: list[str] = []
-                    ts = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    for target in ts:
-                        if isinstance(target, ast.Name):
-                            targets.append(target.id)
-                    if targets:
-                        symbols.append(Symbol(", ".join(targets), f"{prefix}.{','.join(targets)}" if prefix else ", ".join(targets),
-                                                "assignment", start, end, signature=", ".join(targets)))
-                    # Large data declarations are visible in the symbol index.
+                    # Keep module/class-level declarations, but omit function-local
+                    # variables that add noise to the symbol map and repeated context.
+                    if not in_function:
+                        targets: list[str] = []
+                        ts = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        for target in ts:
+                            if isinstance(target, ast.Name):
+                                targets.append(target.id)
+                        if targets:
+                            symbols.append(Symbol(", ".join(targets), f"{prefix}.{','.join(targets)}" if prefix else ", ".join(targets),
+                                                    "assignment", start, end, signature=", ".join(targets)))
                 elif isinstance(node, ast.If):
                     # Recurse into guarded suites for symbols/import context. The
                     # first statement of each suite is kept with its control-flow
@@ -444,7 +447,7 @@ def analyse_python(text: str) -> Analysis:
                             block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
                             block_name = f"{qname or 'if'}:{label}@L{start}"
                             scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
-                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement")
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
                 elif isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
                     for label, suite in (("body", node.body), ("else", getattr(node, "orelse", []))):
                         if suite:
@@ -452,7 +455,7 @@ def analyse_python(text: str) -> Analysis:
                             block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
                             block_name = f"{type(node).__name__.lower()}@L{start}:{label}"
                             scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
-                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement")
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
                 elif isinstance(node, ast.Try):
                     suites = [("try", node.body), ("else", node.orelse), ("finally", node.finalbody)]
                     suites.extend((f"except@L{getattr(h, 'lineno', start)}", h.body) for h in node.handlers)
@@ -462,7 +465,7 @@ def analyse_python(text: str) -> Analysis:
                             block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
                             block_name = f"try@L{start}:{label}"
                             scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
-                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement")
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
                 elif isinstance(node, ast.Match):
                     for case in node.cases:
                         suite = case.body
@@ -471,7 +474,7 @@ def analyse_python(text: str) -> Analysis:
                             block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
                             block_name = f"match_case@L{block_start}"
                             scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
-                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement")
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
 
         visit_body(tree.body)
         # Section comments at module/class indentation become high-value hints.
@@ -869,9 +872,37 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         token_count = ptokens[end] - ptokens[start]
         return lines_count, byte_count, token_count
 
-    def within_budgets(start: int, end: int) -> bool:
+    soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+
+    def semantic_edge(index: int) -> bool:
+        if index in {0, n}:
+            return True
+        boundary = boundary_at.get(index)
+        return boundary is not None and boundary.tier <= 1
+
+    def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
         lc, bc, tc = segment_metrics(start, end)
-        return lc <= max_lines and bc <= max_bytes and tc <= max_tokens
+        if bc > max_bytes or tc > max_tokens:
+            return False
+        if lc <= max_lines:
+            return True
+        return (
+            allow_semantic_overrun
+            and lc <= soft_max_lines
+            and semantic_edge(start)
+            and semantic_edge(end)
+        )
+
+    def cuts_inside_small_function(index: int) -> bool:
+        if index <= 0 or index >= n:
+            return False
+        line = atoms[index].line_start
+        return any(
+            scope.get("kind") == "function"
+            and int(scope.get("start_line", 0)) < line <= int(scope.get("end_line", 0))
+            and int(scope.get("end_line", 0)) - int(scope.get("start_line", 0)) + 1 <= soft_max_lines
+            for scope in analysis.scopes
+        )
 
     if target_parts is not None:
         # Exact-count DP: dp[k][j] is the least-cost way to cover atoms [0:j]
@@ -891,7 +922,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 for start in range(end - 1, part_no - 2, -1):
                     if dp[part_no - 1][start] == inf:
                         continue
-                    if not within_budgets(start, end):
+                    if not within_budgets(start, end, allow_semantic_overrun=False):
                         # Starts are visited right-to-left; earlier starts only enlarge the segment.
                         break
                     lc, bc, tc = segment_metrics(start, end)
@@ -902,6 +933,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     else:
                         b = boundary_at.get(end, Boundary(3, "line_fallback"))
                         boundary_cost = TIER_PENALTY.get(b.tier, 1.5) * 0.12
+                    if cuts_inside_small_function(end):
+                        boundary_cost += 4.0
                     cost = dp[part_no - 1][start] + size_cost + boundary_cost
                     if cost < dp[part_no][end]:
                         dp[part_no][end] = cost
@@ -931,9 +964,13 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
             for start in range(end - 1, -1, -1):
                 if dp[start] == inf:
                     continue
-                if not within_budgets(start, end):
-                    # Line, byte, and token totals are monotonic as start moves left.
-                    break
+                if not within_budgets(start, end, allow_semantic_overrun=True):
+                    lc, bc, tc = segment_metrics(start, end)
+                    # Byte/token/soft-line overflow is monotonic as start moves left.
+                    if bc > max_bytes or tc > max_tokens or lc > soft_max_lines:
+                        break
+                    # A non-semantic start edge may become valid at an earlier AST edge.
+                    continue
                 lc, bc, tc = segment_metrics(start, end)
                 max_ratio = max(lc / max_lines, bc / max_bytes, tc / max_tokens)
                 target_ratio = 0.78
@@ -943,6 +980,10 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 else:
                     b = boundary_at.get(end, Boundary(3, "line_fallback"))
                     boundary_cost = TIER_PENALTY.get(b.tier, 1.5)
+                if cuts_inside_small_function(end):
+                    boundary_cost += 4.0
+                if lc > max_lines:
+                    boundary_cost += ((lc / max_lines) - 1.0) ** 2 * 10.0
                 cost = dp[start] + size_cost + boundary_cost + 0.025
                 if cost < dp[end]:
                     dp[end] = cost
@@ -985,113 +1026,91 @@ def _symbols_for_part(symbols: list[Symbol], start_line: int, end_line: int) -> 
 def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], imports: list[str],
                     atoms: list[Atom], context_lines: int, source_lines: list[str],
                     source_rel: str, source_sha: str) -> str:
-    related = _symbols_for_part(symbols, part.start_line, part.end_line)
-    lines = [
-        f"# AI context — {source_rel}",
-        "",
-        f"- Source SHA-256: `{source_sha}`",
-        f"- Part: `{part.number}` — original lines `{part.start_line}:{part.start_col}` to `{part.end_line}:{part.end_col}`",
-        f"- Original byte range: `[ {part.start_byte}, {part.end_byte} )`",
-        f"- Exact source file: `{part.filename}` (contains original source bytes only; no generated header)",
-        f"- Parser: `{analysis.parser}`; source parse status: `{analysis.parse_status}`",
-        f"- Cut before: `{part.cut_before}`; cut after: `{part.cut_after}`",
-        f"- Standalone syntax check: `{part.standalone_syntax}`",
-        f"- Approx. tokens: `{part.est_tokens}` (heuristic only; not model-tokenizer exact)",
-        "",
-        "## Enclosing scope breadcrumb",
+    """Render a concise part note; global imports and constructor hints live in README_AI.md."""
+    declaration_kinds = {"class", "function", "async_function"}
+    related = [
+        symbol for symbol in _symbols_for_part(symbols, part.start_line, part.end_line)
+        if symbol.kind in declaration_kinds
     ]
-    lines.extend([f"- `{s}`" for s in part.enclosing_scopes] or ["- Top-level / no known enclosing scope"])
-    lines.extend(["", "## Enclosing declaration headers"])
-    active_scopes = [s for s in analysis.scopes if s["start_line"] <= part.start_line <= s["end_line"]]
-    active_scopes.sort(key=lambda s: (s["start_line"], -s["end_line"]))
-    seen_scope_names = set()
-    for scope in active_scopes:
-        if scope["name"] in seen_scope_names:
-            continue
-        seen_scope_names.add(scope["name"])
-        lines.append(f"### `{scope['name']}` ({scope['kind']}, L{scope['start_line']}–L{scope['end_line']})")
-        excerpt = source_lines[scope["start_line"] - 1:min(len(source_lines), scope["start_line"] + 7)]
-        lines.append("```text")
-        lines.extend(x.rstrip("\r\n") for x in excerpt)
-        lines.append("```")
-        if scope["kind"] == "class":
-            init_name = scope["name"] + ".__init__"
-            init_symbol = next((x for x in symbols if x.qualified_name == init_name), None)
-            if init_symbol:
-                lines.append(f"- Constructor signature: `{init_symbol.signature.replace(chr(10), ' ')[:300]}`")
-                if init_symbol.self_attributes:
-                    lines.append("- Attributes seen in constructor: " + ", ".join(f"`{x}`" for x in init_symbol.self_attributes[:80]))
-    if not active_scopes:
-        lines.append("- No enclosing declaration was identified.")
-    lines.extend(["", "## Symbols overlapping this part"])
+    lines = [
+        f"# Part context — {source_rel}", "",
+        f"- Source SHA-256: `{source_sha}`",
+        f"- Part: `{part.number}` — lines `{part.start_line}:{part.start_col}` to `{part.end_line}:{part.end_col}`",
+        f"- Parser: `{analysis.parser}`; source status: `{analysis.parse_status}`",
+        f"- Boundary: `{part.cut_before}` → `{part.cut_after}`",
+        f"- Standalone syntax: `{part.standalone_syntax}`",
+        f"- Approx. tokens: `{part.est_tokens}` (heuristic only)",
+        "", "## Enclosing scope",
+    ]
+    lines.extend([f"- `{scope}`" for scope in part.enclosing_scopes] or ["- Top-level / no known enclosing scope"])
+    lines.extend(["", "## Declarations overlapping this part"])
     if related:
-        for sym in related[:100]:
-            lines.append(f"- **{sym.qualified_name}** ({sym.kind}, L{sym.start_line}–L{sym.end_line})")
-            if sym.signature:
-                sig = sym.signature.replace("\n", " ")
-                if len(sig) > 300:
-                    sig = sig[:297] + "..."
-                lines.append(f"  - Signature: `{sig}`")
-            if sym.calls:
-                lines.append(f"  - Calls: {', '.join('`'+x+'`' for x in sym.calls[:30])}")
-            if sym.called_by:
-                lines.append(f"  - Called by: {', '.join('`'+x+'`' for x in sym.called_by[:30])}")
-            if sym.self_attributes:
-                lines.append(f"  - `self`/`cls` attributes referenced: {', '.join('`'+x+'`' for x in sym.self_attributes[:50])}")
+        for symbol in related:
+            signature = " ".join(symbol.signature.split())
+            if len(signature) > 220:
+                signature = signature[:217] + "..."
+            lines.append(f"- **{symbol.qualified_name}** ({symbol.kind}, L{symbol.start_line}–L{symbol.end_line})")
+            if signature:
+                lines.append(f"  - Signature: `{signature}`")
+            if symbol.calls:
+                values = symbol.calls[:12]
+                suffix = f" (+{len(symbol.calls) - len(values)} more)" if len(symbol.calls) > len(values) else ""
+                lines.append("  - Calls: " + ", ".join(f"`{value}`" for value in values) + suffix)
+            if symbol.called_by:
+                values = symbol.called_by[:12]
+                suffix = f" (+{len(symbol.called_by) - len(values)} more)" if len(symbol.called_by) > len(values) else ""
+                lines.append("  - Called by: " + ", ".join(f"`{value}`" for value in values) + suffix)
     else:
-        lines.append("- No declaration overlaps this part; it may be a continuation fragment.")
-    lines.extend(["", "## Imports found in source (including guarded/nested imports)"])
-    lines.extend([f"- `{imp}`" for imp in imports[:100]] or ["- No imports detected"])
-    if len(imports) > 100:
-        lines.append(f"- … {len(imports)-100} additional imports omitted; see manifest.json")
-    lines.extend(["", "## Adjacent symbol/context hints"])
-    before = [s for s in symbols if s.end_line < part.start_line]
-    after = [s for s in symbols if s.start_line > part.end_line]
-    lines.append("- Previous: " + (f"`{before[-1].qualified_name}` (L{before[-1].start_line}–L{before[-1].end_line})" if before else "none"))
-    lines.append("- Next: " + (f"`{after[0].qualified_name}` (L{after[0].start_line}–L{after[0].end_line})" if after else "none"))
+        lines.append("- No declaration starts in this fragment; use the enclosing scope and INDEX.md symbol map.")
+    declarations = [symbol for symbol in symbols if symbol.kind in declaration_kinds]
+    before = [symbol for symbol in declarations if symbol.end_line < part.start_line]
+    after = [symbol for symbol in declarations if symbol.start_line > part.end_line]
+    lines.extend([
+        "", "## Nearby declarations",
+        "- Previous: " + (f"`{before[-1].qualified_name}` (L{before[-1].start_line}–L{before[-1].end_line})" if before else "none"),
+        "- Next: " + (f"`{after[0].qualified_name}` (L{after[0].start_line}–L{after[0].end_line})" if after else "none"),
+        "",
+        "Imports and constructor attributes are listed once in README_AI.md. "
+        "Do not load every context note or the machine-oriented manifest for routine navigation.",
+    ])
     if context_lines > 0:
-        lines.extend(["", f"## Read-only neighboring source excerpt (up to {context_lines} lines)"])
-        # This is deliberately a sidecar, not duplicated into the editable part.
         prev_start = max(1, part.start_line - context_lines)
         prev_end = max(0, part.start_line - 1)
         next_start = min(len(source_lines) + 1, part.end_line + 1)
         next_end = min(len(source_lines), part.end_line + context_lines)
         if prev_end >= prev_start:
-            lines.append(f"### Before — source lines {prev_start}–{prev_end}")
-            lines.append("```text")
-            lines.extend(x.rstrip("\r\n") for x in source_lines[prev_start - 1:prev_end])
+            lines.extend(["", f"### Before — source lines {prev_start}–{prev_end}", "```text"])
+            lines.extend(line.rstrip("\r\n") for line in source_lines[prev_start - 1:prev_end])
             lines.append("```")
         if next_end >= next_start:
-            lines.append(f"### After — source lines {next_start}–{next_end}")
-            lines.append("```text")
-            lines.extend(x.rstrip("\r\n") for x in source_lines[next_start - 1:next_end])
+            lines.extend(["", f"### After — source lines {next_start}–{next_end}", "```text"])
+            lines.extend(line.rstrip("\r\n") for line in source_lines[next_start - 1:next_end])
             lines.append("```")
-        # When a minified/very long physical line is split into byte-sized
-        # fragments, line-based context has no adjacent line to show. Include
-        # bounded character excerpts around the exact source columns instead.
+        # A single physical line can be split by byte limits. Include bounded
+        # character context for that case, where line overlap cannot help.
         char_window = max(160, context_lines * 16)
         if 1 <= part.start_line <= len(source_lines) and part.start_col > 1:
-            original_line = source_lines[part.start_line - 1].rstrip("\r\n")
-            before_text = original_line[max(0, part.start_col - 1 - char_window):part.start_col - 1]
-            if before_text:
-                lines.append(f"### Same-line prefix context — L{part.start_line}")
-                lines.append("```text")
-                lines.append(before_text)
-                lines.append("```")
+            original = source_lines[part.start_line - 1].rstrip("\r\n")
+            prefix = original[max(0, part.start_col - 1 - char_window):part.start_col - 1]
+            if prefix:
+                lines.extend(["", f"### Same-line prefix — L{part.start_line}", "```text", prefix, "```"])
         if 1 <= part.end_line <= len(source_lines):
-            original_line = source_lines[part.end_line - 1].rstrip("\r\n")
-            after_start = max(0, part.end_col - 1)
-            after_text = original_line[after_start:after_start + char_window]
-            if after_text:
-                lines.append(f"### Same-line suffix context — L{part.end_line}")
-                lines.append("```text")
-                lines.append(after_text)
-                lines.append("```")
+            original = source_lines[part.end_line - 1].rstrip("\r\n")
+            offset = max(0, part.end_col - 1)
+            suffix = original[offset:offset + char_window]
+            if suffix:
+                lines.extend(["", f"### Same-line suffix — L{part.end_line}", "```text", suffix, "```"])
     if analysis.warnings:
         lines.extend(["", "## Parser and safety warnings"])
-        lines.extend([f"- {w}" for w in analysis.warnings])
-    lines.extend(["", "## Editing rule", "Treat the source part as the only editable copy. Context excerpts are read-only hints. Use the manifest and `join` command to reconstruct; do not paste context excerpts into the source part."])
-    return "\n".join(lines) + "\n"
+        lines.extend([f"- {warning}" for warning in analysis.warnings])
+    lines.extend([
+        "", "## Editing rule",
+        "This is a source fragment, not necessarily a standalone Python module. "
+        "Edit only the numbered source part; context excerpts are read-only. Use Verify/Join to validate reconstruction.",
+        "",
+    ])
+    return "\n".join(lines)
+
 
 
 def _load_json(path: Path) -> Optional[dict[str, Any]]:
@@ -1107,24 +1126,43 @@ def _is_root_owned(root: Path) -> bool:
     return bool(marker and marker.get("tool_id") == TOOL_ID and marker.get("marker_version") == 1)
 
 
-def _ensure_output_root(root: Path, allow_existing_source_directory: bool = False) -> None:
-    """Prepare output without claiming arbitrary existing folders.
+def _write_optional_gitignore(root: Path) -> None:
+    """Create a small optional Git ignore rule without overwriting user policy."""
+    path = root / ".gitignore"
+    content = (
+        "# Generated by Riri Splitter. Optional Git ignore policy.\n"
+        "*_part/\n"
+        "# Legacy Riri output folders\n"
+        "*.parts/\n"
+    )
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        print(f"[GIT] Created optional ignore rules: {path}")
+    except FileExistsError:
+        print(f"[GIT] Existing .gitignore preserved (not overwritten): {path}")
+    except OSError as exc:
+        print(f"[WARN] Could not create optional .gitignore: {path} ({exc})")
 
-    Single-file mode may write beside its source when Use subfolder is off.
-    In that explicit case the folder already contains the source file; Clean
-    still removes only validated, tool-owned *.parts directories.
+
+def _ensure_output_root(root: Path) -> None:
+    """Prepare the exact output directory selected by the user.
+
+    Existing files are allowed and are never claimed as Riri output. Riri
+    writes only into source-specific *_part directories; those destinations
+    must be new or verifiably Riri-owned. Clean likewise removes only verified
+    Riri-owned part directories. A conflicting ownership-marker filename is
+    never overwritten.
     """
-    if root.exists():
-        if not root.is_dir():
-            raise RuntimeError(f"Output path exists and is not a directory: {root}")
-        entries = list(root.iterdir())
-        if entries and not _is_root_owned(root) and not allow_existing_source_directory:
-            raise RuntimeError(f"Refusing to use non-empty output directory without our ownership marker: {root}")
-    else:
-        root.mkdir(parents=True, exist_ok=True)
+    if root.exists() and not root.is_dir():
+        raise RuntimeError(f"Output path exists and is not a directory: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    marker_path = root / ROOT_MARKER
+    if marker_path.exists() and not _is_root_owned(root):
+        raise RuntimeError(f"Refusing to overwrite an unrecognized output ownership marker: {marker_path}")
     if not _is_root_owned(root):
         marker = {"tool_id": TOOL_ID, "marker_version": 1, "tool_version": TOOL_VERSION, "created_at": utc_now()}
-        _atomic_write(root / ROOT_MARKER, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
+        _atomic_write(marker_path, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
 
 
 def _rmtree_writable(path: Path) -> None:
@@ -1231,11 +1269,22 @@ def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
                 print(f"[WARN] New output is ready, but owned backup could not be removed: {backup} ({exc})")
 
 
+def _source_part_dir_name(source: Path, disambiguate: bool = False) -> str:
+    """Return a readable, extension-free directory name for one source file."""
+    stem = source.stem.replace(".", "_").strip("._") or "source"
+    if disambiguate:
+        extension = source.suffix.lstrip(".").replace(".", "_") or "noext"
+        identity = sha256_bytes(source.name.encode("utf-8"))[:6]
+        stem = f"{stem}_{extension}_{identity}"
+    return f"{_safe_filename(stem, 88)}_part"
+
+
 def _source_part_dir(
     output_root: Path,
     source: Path,
     input_root: Path,
     group_parts: bool = False,
+    duplicate_part_sources: set[Path] | None = None,
 ) -> Path:
     try:
         rel = source.resolve().relative_to(input_root.resolve())
@@ -1243,7 +1292,8 @@ def _source_part_dir(
         rel = Path(source.name)
     container = output_root / "subpart" if group_parts else output_root
     parent = container / rel.parent
-    return parent / f"{_safe_filename(source.name, 100)}.parts"
+    duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
+    return parent / _source_part_dir_name(source, disambiguate=duplicate)
 
 
 def _looks_sensitive(path: Path) -> bool:
@@ -1374,7 +1424,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_lines = len(lines)
     total_bytes = len(raw)
     total_tokens = rough_tokens(text)
-    part_dir = _source_part_dir(output_root, source, input_root, group_parts=bool(getattr(args, "group_parts", False)))
+    part_dir = _source_part_dir(
+        output_root, source, input_root,
+        group_parts=bool(getattr(args, "group_parts", False)),
+        duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+    )
     if not text:
         stale_note = _remove_stale_owned_parts(part_dir)
         return {"status": "kept", "source": str(source), "reason": "empty file" + (f"; {stale_note}" if stale_note else "")}
@@ -1399,9 +1453,18 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
                             target_parts=getattr(args, "target_parts", None))
     if len(ranges) <= 1:
-        # A file can trigger threshold but still fit in the configured budgets.
+        # A file can remain whole when one complete semantic unit fits within
+        # the explicitly documented line tolerance and hard byte/token budgets.
         stale_note = _remove_stale_owned_parts(part_dir)
-        return {"status": "kept", "source": str(source), "reason": "fits configured part budgets" + (f"; {stale_note}" if stale_note else "")}
+        if total_lines > args.max_lines:
+            reason = (
+                f"Kept whole as one structural unit at {total_lines} lines "
+                f"({total_lines - args.max_lines} above the {args.max_lines}-line target; "
+                f"maximum semantic allowance is {SEMANTIC_LINE_OVERSHOOT_PERCENT}%)."
+            )
+        else:
+            reason = "Fits configured part budgets; source remains whole."
+        return {"status": "kept", "source": str(source), "reason": reason + (f"; {stale_note}" if stale_note else "")}
 
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
@@ -1461,6 +1524,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         for p in parts:
             if p.cut_before in {"line_fallback", "inside_line_fallback"} or p.cut_after in {"line_fallback", "inside_line_fallback"}:
                 warnings.append(f"Part {p.number} uses a forced fallback cut; treat it as a source fragment, not a standalone compilation unit.")
+            if p.line_count > args.max_lines:
+                over = p.line_count - args.max_lines
+                warnings.append(
+                    f"Part {p.number} keeps a complete structural span at {p.line_count} lines "
+                    f"({over} above the {args.max_lines}-line target; within the "
+                    f"{SEMANTIC_LINE_OVERSHOOT_PERCENT}% semantic allowance). Byte and token limits remain enforced."
+                )
         manifest = {
             "tool_id": TOOL_ID,
             "manifest_version": 1,
@@ -1509,32 +1579,83 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "warnings": sorted(set(warnings))}
 
 
+def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
+    """Create a full declaration map and a concise index of symbols crossing part boundaries."""
+    parts = manifest.get("parts", [])
+    symbols = [
+        item for item in manifest.get("symbols", [])
+        if item.get("kind") in {"class", "function", "async_function"}
+    ]
+    rows: list[tuple[int, str, int, str, list[dict[str, Any]]]] = []
+    for symbol in symbols:
+        start_line = int(symbol.get("start_line", 0))
+        end_line = int(symbol.get("end_line", start_line))
+        kind = str(symbol.get("kind", ""))
+        if kind == "class":
+            matching = [
+                part for part in parts
+                if int(part.get("start_line", 0)) <= start_line <= int(part.get("end_line", 0))
+            ]
+        else:
+            matching = [
+                part for part in parts
+                if not (int(part.get("end_line", 0)) < start_line or int(part.get("start_line", 0)) > end_line)
+            ]
+        if matching:
+            rows.append((start_line, str(symbol.get("qualified_name") or symbol.get("name") or "?"),
+                         end_line, kind, matching))
+    rows.sort(key=lambda item: (item[0], item[1]))
+    lines = [
+        "", "## Symbol jump map", "",
+        "Search for a class or function name, then open its linked source part. "
+        "Functions spanning boundaries link to every affected part.", "",
+        "| Symbol | Original lines | Part(s) |",
+        "|---|---:|---|",
+    ]
+    for start_line, name, end_line, _kind, matching in rows:
+        links = ", ".join(f"[P{int(part['number']):03d}]({part['filename']})" for part in matching)
+        lines.append(f"| `{name}` | L{start_line}–L{end_line} | {links} |")
+    if not rows:
+        lines.append("| No class/function declarations | — | — |")
+    cross = [row for row in rows if row[3] != "class" and len(row[4]) > 1]
+    lines.extend(["", "## Cross-part symbols", ""])
+    if cross:
+        lines.extend(["| Symbol | Original lines | Parts |", "|---|---:|---|"])
+        for start_line, name, end_line, _kind, matching in cross:
+            links = ", ".join(f"[P{int(part['number']):03d}]({part['filename']})" for part in matching)
+            lines.append(f"| `{name}` | L{start_line}–L{end_line} | {links} |")
+    else:
+        lines.append("- No function spans more than one part.")
+    return lines
+
+
 def render_source_index(manifest: dict[str, Any]) -> str:
     lines = [
         f"# Split index — {manifest['source_name']}", "",
-        f"- Source: \`{manifest['source_relative_path']}\`",
-        f"- SHA-256: \`{manifest['source_sha256']}\`",
+        f"- Source: `{manifest['source_relative_path']}`",
+        f"- SHA-256: `{manifest['source_sha256']}`",
         f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
-        f"- Parser: \`{manifest['parser']}\`; status: \`{manifest['parse_status']}\`",
-        f"- Encoding: \`{manifest['encoding']}\`; BOM: \`{manifest['bom_hex'] or 'none'}\`",
+        f"- Parser: `{manifest['parser']}`; status: `{manifest['parse_status']}`",
+        f"- Encoding: `{manifest['encoding']}`; BOM: `{manifest['bom_hex'] or 'none'}`",
         "", "## Parts", "",
-        "| Part | Original lines / columns | Bytes | Est. tokens | SHA-256 | Cut before | Cut after | Syntax | Context |",
-        "|---:|---|---:|---:|---|---|---|---|---|",
+        "| Part | Source file | Original lines / columns | Bytes | Est. tokens | SHA-256 | Cut before | Cut after | Syntax | Context |",
+        "|---:|---|---|---:|---:|---|---|---|---|---|",
     ]
-    for p in manifest["parts"]:
-        context = f"[{p['context_filename']}]({p['context_filename']})" if manifest.get("extended_output", True) else "—"
+    for part in manifest["parts"]:
+        context = f"[context]({part['context_filename']})" if manifest.get("extended_output", True) else "—"
         lines.append(
-            f"| {p['number']:03d} | L{p['start_line']}:{p['start_col']}–L{p['end_line']}:{p['end_col']} "
-            f"| {p['raw_bytes']} | {p['est_tokens']} | \`{p['sha256']}\` "
-            f"| \`{p['cut_before']}\` | \`{p['cut_after']}\` | \`{p.get('standalone_syntax', 'not_checked')}\` | {context} |"
+            f"| {part['number']:03d} | [{part['filename']}]({part['filename']}) "
+            f"| L{part['start_line']}:{part['start_col']}–L{part['end_line']}:{part['end_col']} "
+            f"| {part['raw_bytes']} | {part['est_tokens']} | `{part['sha256']}` "
+            f"| `{part['cut_before']}` | `{part['cut_after']}` | `{part.get('standalone_syntax', 'not_checked')}` | {context} |"
         )
-        lines.append(f"  - Source: [{p['filename']}]({p['filename']})")
+    lines.extend(_render_symbol_jump_map(manifest))
     lines.extend(["", "## Warnings", ""])
-    lines.extend([f"- {w}" for w in manifest.get("warnings", [])] or ["- None"])
+    lines.extend([f"- {warning}" for warning in manifest.get("warnings", [])] or ["- None"])
     lines.extend([
         "", "## Integrity", "",
-        f"- Reconstruction verified before publication: \`{manifest['reconstruction_verified']}\`",
-        f"- Reconstructed SHA-256: \`{manifest['reconstruction_sha256']}\`",
+        f"- Reconstruction verified before publication: `{manifest['reconstruction_verified']}`",
+        f"- Reconstructed SHA-256: `{manifest['reconstruction_sha256']}`",
         "", "Source part files contain exact source bytes only. Context sidecars are advisory and must not be merged into source.", "",
     ])
     return "\n".join(lines)
@@ -1545,23 +1666,25 @@ COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    """Render a V1-inspired index with full digests and bounded maintenance metadata."""
+    """Render a compact V1-inspired symbol index with embedded integrity metadata."""
+    tick = chr(96)
     lines = [
         f"# Split index — {manifest['source_name']}", "",
-        f"- Source: \`{manifest['source_relative_path']}\`",
-        f"- Source SHA-256: \`{manifest['source_sha256']}\`",
+        f"- Source: {tick}{manifest['source_relative_path']}{tick}",
+        f"- Source SHA-256: {tick}{manifest['source_sha256']}{tick}",
         f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
-        f"- Parser: \`{manifest['parser']}\`; status: \`{manifest['parse_status']}\`",
+        f"- Parser: {tick}{manifest['parser']}{tick}; status: {tick}{manifest['parse_status']}{tick}",
         "", "## Parts", "",
         "| Part | File | Original lines | Lines | Bytes | Est. tokens | SHA-256 |",
         "|---:|---|---:|---:|---:|---:|---|",
     ]
-    for p in manifest["parts"]:
+    for part in manifest["parts"]:
         lines.append(
-            f"| {p['number']:03d} | [{p['filename']}]({p['filename']}) "
-            f"| L{p['start_line']}–L{p['end_line']} | {p['line_count']} "
-            f"| {p['raw_bytes']} | {p['est_tokens']} | \`{p['sha256']}\` |"
+            f"| {part['number']:03d} | [{part['filename']}]({part['filename']}) "
+            f"| L{part['start_line']}–L{part['end_line']} | {part['line_count']} "
+            f"| {part['raw_bytes']} | {part['est_tokens']} | {tick}{part['sha256']}{tick} |"
         )
+    lines.extend(_render_symbol_jump_map(manifest))
     minimal = {
         key: manifest[key]
         for key in (
@@ -1571,53 +1694,104 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
             "bom_hex", "newline_types", "parser", "parse_status", "parse_message",
             "config", "config_signature", "warnings", "reconstruction_sha256",
             "reconstruction_verified",
-        )
-        if key in manifest
+        ) if key in manifest
     }
+    minimal["symbols"] = [
+        {key: symbol.get(key) for key in ("name", "qualified_name", "kind", "start_line", "end_line")}
+        for symbol in manifest.get("symbols", [])
+        if symbol.get("kind") in {"class", "function", "async_function"}
+    ]
     minimal["parts"] = [
-        {
-            key: part.get(key)
-            for key in (
-                "number", "filename", "start_line", "end_line", "start_col",
-                "end_col", "start_byte", "end_byte", "line_count", "raw_bytes",
-                "est_tokens", "cut_before", "cut_after", "sha256",
-                "context_filename", "context_sha256",
-            )
-        }
-        for part in manifest["parts"]
+        {key: part.get(key) for key in (
+            "number", "filename", "start_line", "end_line", "start_col", "end_col",
+            "start_byte", "end_byte", "line_count", "raw_bytes", "est_tokens",
+            "cut_before", "cut_after", "sha256", "context_filename", "context_sha256",
+        )} for part in manifest["parts"]
     ]
     payload = (json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
                .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
     lines.extend([
-        "", "The compact index embeds small integrity metadata for Verify, Join, cache, and safe cleanup.",
-        "<!-- RIRI_COMPACT_MANIFEST",
+        "",
+        "Embedded metadata supports Verify, Join, cache and safe Clean.",
+        COMPACT_MANIFEST_START,
         payload,
-        "RIRI_COMPACT_MANIFEST_END -->",
+        COMPACT_MANIFEST_END,
         "",
     ])
     return "\n".join(lines)
 
 
+
 def render_ai_readme(manifest: dict[str, Any]) -> str:
-    return "\n".join([
+    lines = [
         f"# AI reading guide — {manifest['source_name']}", "",
-        "This directory is an AI-oriented view of one source file.", "",
-        "1. Read `INDEX.md` first for the part map and source line ranges.",
-        "2. Read the matching `*.context.md` before analysing a source part.",
-        "3. Treat the numbered source part as the only authoritative editable content.",
-        "4. Context excerpts and call-graph hints are informational; verify against source.",
-        "5. Do not assume a fragment cut inside a function/class is independently executable.",
-        "6. After edits, use the `join` command. By default it rejects modified parts; use `--allow-modified` only when you intentionally edited the source parts.",
+        "This directory is a reference view of one source file; numbered parts are not guaranteed to be importable modules.", "",
+        "1. Read `INDEX.md` and search its **Symbol jump map** for the class/function you need.",
+        "2. Open only the linked source part(s), matching context note(s), and adjacent parts when a symbol crosses a boundary.",
+        "3. Use **Cross-part symbols** to find functions continued in another part.",
+        "4. Context notes are advisory; numbered source parts are authoritative.",
+        "5. Do not load every context note or the machine-oriented `manifest.json` for routine analysis.",
+        "6. After intentional edits, use `join`; modified parts are rejected by default.",
+        "", "## Shared source context (read once)", "",
+        "Imports and constructor hints are listed once here instead of being repeated in every part context note.",
+        "", "### Imports",
+    ]
+    imports = manifest.get("imports", [])
+    lines.extend([f"- `{item}`" for item in imports] or ["- No imports detected"])
+    constructors = [
+        item for item in manifest.get("symbols", [])
+        if item.get("qualified_name", "").endswith(".__init__")
+    ]
+    constructor = max(
+        constructors,
+        key=lambda item: len(item.get("self_attributes", [])),
+        default=None,
+    )
+    if constructor and constructor.get("self_attributes"):
+        attrs = constructor["self_attributes"]
+        preview = attrs[:100]
+        lines.extend(["", "### Constructor attributes", "", ", ".join(f"`{item}`" for item in preview)])
+        if len(attrs) > len(preview):
+            lines.append(f"{len(attrs) - len(preview)} additional attributes omitted.")
+    lines.extend([
         "", "## Parsing and confidence", "",
         f"- Parser: `{manifest['parser']}`",
         f"- Parse status: `{manifest['parse_status']}`",
         f"- Message: {manifest.get('parse_message') or 'none'}",
         "- Token counts are rough estimates, not exact tokens for any particular AI model.",
         "", "## Safety", "",
-        "- The generated output duplicates source code. Review for credentials/secrets before sharing.",
-        "- Output directories are marked with a tool manifest. The tool refuses to overwrite unowned directories.",
-        "- Original files are never modified by `split`.", ""
+        "- Review for credentials/secrets before sharing generated source copies.",
+        "- Clean only removes verified Riri-owned part folders.",
+        "- Original files are never modified by `split`.", "",
     ])
+    return "\n".join(lines)
+
+
+
+def _is_generated_root_artifact(path: Path) -> bool:
+    """Exclude Riri's own root metadata when Output is also the scan folder."""
+    if path.name == ROOT_MARKER:
+        return _is_root_owned(path.parent)
+    if path.name == ".gitignore":
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").startswith(
+                "# Generated by Riri Splitter. Optional Git ignore policy."
+            )
+        except OSError:
+            return False
+    if path.name == INDEX_MD or path.name.startswith("AI_SPLIT_INDEX.generated"):
+        try:
+            return "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in path.read_text(
+                encoding="utf-8", errors="replace"
+            )[:1024]
+        except OSError:
+            return False
+    return False
+
+
+def _is_interrupted_part_stage(name: str) -> bool:
+    """Recognize an interrupted staging directory without matching user folders."""
+    return bool(re.search(r"(?:_part|\.parts)\.tmp-[0-9a-f]{8}$", name, flags=re.IGNORECASE))
 
 
 def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -> tuple[list[Path], Path]:
@@ -1629,6 +1803,13 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
     files: list[Path] = []
     ignored_patterns = args.ignore or []
     output_resolved = output_root.resolve()
+    output_scan_exclusion: Path | None = None
+    try:
+        output_relative = output_resolved.relative_to(target)
+        if output_relative.parts:
+            output_scan_exclusion = target / output_relative.parts[0]
+    except ValueError:
+        pass
     for current, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
         cur = Path(current)
         if getattr(args, "no_recursive", False) and cur == target:
@@ -1636,9 +1817,13 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
         kept = []
         for dirname in dirnames:
             dpath = cur / dirname
-            if dirname in DEFAULT_IGNORED_DIRS or dpath.resolve() == output_resolved:
+            if (
+                dirname in DEFAULT_IGNORED_DIRS
+                or dpath.resolve() == output_resolved
+                or (output_scan_exclusion is not None and dpath.resolve() == output_scan_exclusion.resolve())
+            ):
                 continue
-            if dpath.is_symlink():
+            if dpath.is_symlink() or _owned_part_dir(dpath) or _is_interrupted_part_stage(dirname):
                 continue
             if any(fnmatch.fnmatch(str(dpath.relative_to(target)), pat) or fnmatch.fnmatch(dirname, pat) for pat in ignored_patterns):
                 continue
@@ -1646,7 +1831,7 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
         dirnames[:] = kept
         for filename in filenames:
             path = cur / filename
-            if path.is_symlink() or path.resolve() == output_resolved:
+            if path.is_symlink() or path.resolve() == output_resolved or _is_generated_root_artifact(path):
                 continue
             rel = str(path.relative_to(target))
             if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(filename, pat) for pat in ignored_patterns):
@@ -1699,20 +1884,35 @@ def cmd_split(args: argparse.Namespace) -> int:
     if not target.exists():
         print(f"[ERROR] Target does not exist: {target}")
         return 2
-    output_root = Path(args.output).expanduser().resolve() if args.output else (target.parent if target.is_file() else target) / DEFAULT_OUTPUT_DIR
+    # Output is a user-selected parent directory. Per-source *_part folders
+    # are created beneath it; do not force an extra generic directory.
+    output_root = Path(args.output).expanduser().resolve() if args.output else target.parent
     try:
         files, input_root = collect_targets(target, output_root, args)
         if not files:
             print("[INFO] No supported text/source files found.")
             return 0
-        # Multi-file folder scans share one container; single-file runs stay flat.
-        args.group_parts = target.is_dir() and len(files) > 1
+        # Multi-file grouping is configurable; keep the historical grouped default.
+        args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
+        # Disambiguate same-stem files in one source directory without adding a
+        # period/extension to their generated output directory names.
+        stem_groups: dict[tuple[Path, str], list[Path]] = {}
+        for source_path in files:
+            normalized_output_name = _source_part_dir_name(source_path).casefold()
+            stem_groups.setdefault((source_path.parent.resolve(), normalized_output_name), []).append(source_path.resolve())
+        args.duplicate_part_sources = {
+            source_path
+            for group in stem_groups.values() if len(group) > 1
+            for source_path in group
+        }
         print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}")
         if args.dry_run:
             for path in files:
                 print(f"[DRY] {path}")
             return 0
-        _ensure_output_root(output_root, allow_existing_source_directory=target.is_file() and output_root == target.parent)
+        _ensure_output_root(output_root)
+        if args.create_gitignore:
+            _write_optional_gitignore(output_root)
         results = []
         for path in files:
             try:
@@ -1735,6 +1935,7 @@ def cmd_split(args: argparse.Namespace) -> int:
             part_index = _source_part_dir(
                 output_root, files[0], input_root,
                 group_parts=bool(getattr(args, "group_parts", False)),
+                duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
             ) / INDEX_MD
             if part_index.is_file():
                 print(f"[INDEX] Source map: {part_index}")
@@ -1917,7 +2118,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
         cur = Path(current)
         for d in list(dirs):
             candidate = cur / d
-            if candidate.name.endswith(".parts") and not candidate.is_symlink() and _owned_part_dir(candidate):
+            is_part_folder = candidate.name.casefold().endswith(("_part", ".parts"))
+            if is_part_folder and not candidate.is_symlink() and _owned_part_dir(candidate):
                 changed, details = _owned_directory_has_manual_changes(candidate)
                 if changed and not args.delete_modified:
                     print(f"[PRESERVED] {candidate} has manual edits/extra files: {', '.join(details[:5])}")
@@ -1994,7 +2196,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("split", help="Split one source file or scan a directory; recursive scanning is enabled by default")
     sp.add_argument("target", help="File or directory to process")
     sp.add_argument("-o", "--output", help="Output folder (default: part beside the source)")
-    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
+    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Normal line target per part (default {DEFAULT_MAX_LINES}); Maximum budgets may keep complete structural spans up to +{SEMANTIC_LINE_OVERSHOOT_PERCENT}% lines when byte/token limits fit; Exact parts stays strict")
     sp.add_argument("--parts", dest="target_parts", type=_at_least_two, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
     sp.add_argument("--max-bytes", type=_positive_int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
     sp.add_argument("--max-tokens", type=_positive_int, default=DEFAULT_MAX_TOKENS, help=f"Approximate token budget per part (default {DEFAULT_MAX_TOKENS}; heuristic only)")
@@ -2002,6 +2204,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--threshold-bytes", type=_non_negative_int, default=DEFAULT_THRESHOLD_BYTES)
     sp.add_argument("--context-lines", type=_non_negative_int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
     sp.add_argument("--compact-output", action="store_true", help="Write source parts and an INDEX.md only; omit V4 context sidecars and JSON manifest")
+    sp.add_argument("--no-subpart", action="store_true", help="Place per-source *_part folders directly under the output root instead of grouping multi-file scans under subpart/")
+    sp.add_argument("--create-gitignore", action="store_true", help="Create a .gitignore for generated *_part/ folders (and legacy *.parts/); never overwrite an existing file")
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
@@ -2101,17 +2305,16 @@ def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
 
 
 def _choose_output(source: Path) -> Optional[Path]:
-    base = source.parent if source.is_file() else source
-    default = base / DEFAULT_OUTPUT_DIR
+    default = source.parent
     while True:
-        print("\nChoose output folder:")
-        print("  The output folder is separate from your source; original files are never changed.")
+        print("\nChoose output parent folder:")
+        print("  Riri creates a separate *_part folder for each split source; original files are never changed.")
         print(f"  Default: {default}")
         raw = input("Output path [Enter = default, B = browse, Q = cancel]: ").strip().strip('"')
         if raw.lower() in {"q", "quit", "cancel"}:
             return None
         if raw.lower() in {"b", "browse"}:
-            selected = _browse_path("folder", default.parent)
+            selected = _browse_path("folder", default)
             if selected is None:
                 print("[INFO] Browse cancelled/unavailable.")
                 continue
@@ -2122,12 +2325,6 @@ def _choose_output(source: Path) -> Optional[Path]:
             output = default.resolve()
         if output.exists() and not output.is_dir():
             print("[ERROR] Output path exists but is not a directory.")
-            continue
-        # Do not allow the output root to be the source file or a parent of a
-        # source directory. It may be inside the selected source tree; scanning
-        # already excludes the output root itself.
-        if source.is_dir() and (output == source or output in source.parents):
-            print("[ERROR] Output folder cannot be the source folder or one of its parents.")
             continue
         return output
 

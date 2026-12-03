@@ -130,6 +130,84 @@ class EstimateTests(unittest.TestCase):
             self.assertEqual(result["files"], 1)
 
 
+    def test_max_budget_estimate_shows_strict_and_tolerant_part_count_range(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "large.py").write_text("x = 1\n" * 1200, encoding="utf-8")
+
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    max_lines=100, max_bytes_kb=64, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"]["lines"], 12)
+            self.assertEqual(detail["parts_by_tolerance"]["lines"], 11)
+            self.assertEqual((detail["estimated_parts_min"], detail["estimated_parts_max"]), (11, 12))
+            self.assertEqual(result["parts_min"], 11)
+            self.assertEqual(result["parts_max"], 12)
+            self.assertEqual(result["parts_delta"], 1)
+            self.assertIn("structural line allowance", detail["reason"])
+
+    def test_exact_parts_estimate_keeps_strict_and_tolerant_columns_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "exact.py").write_text("x = 1\n" * 105, encoding="utf-8")
+
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    strategy="exact_parts", target_parts=2,
+                    max_lines=100, max_bytes_kb=64, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_tolerance"], detail["parts_by_budget"])
+            self.assertEqual((detail["estimated_parts_min"], detail["estimated_parts_max"]), (2, 2))
+            self.assertTrue(result["exact_parts_mode"])
+
+    def test_whole_source_can_be_kept_when_only_lines_exceed_within_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "single_function.py").write_text("x = 1\n" * 105, encoding="utf-8")
+
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    max_lines=100, max_bytes_kb=64, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["status"], "kept")
+            self.assertEqual(detail["estimated_parts_min"], 0)
+            self.assertEqual(detail["estimated_parts_max"], 0)
+            self.assertIn("may remain whole", detail["reason"])
+
+    def test_byte_budget_does_not_relax_with_line_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "large.js").write_text(("x" * 100 + "\n") * 1200, encoding="utf-8")
+
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    max_lines=100, max_bytes_kb=1, max_tokens=100000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertGreater(detail["parts_by_budget"]["size"], detail["parts_by_tolerance"]["lines"])
+            self.assertEqual(detail["estimated_parts_min"], detail["estimated_parts_max"])
+            self.assertEqual(detail["estimated_parts_delta"], 0)
+
     def test_line_budget_is_reported_as_the_part_count_driver(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "source"

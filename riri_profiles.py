@@ -27,8 +27,10 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "max_tokens": 9000,
     "threshold_lines": 300,
     "threshold_bytes_kb": 32,
-    "context_lines": 24,
+    "context_lines": 12,
     "extended_context": True,
+    "group_multi_file_parts": True,
+    "create_gitignore": False,
     "max_file_mb": 128.0,
     "encoding": "auto",
     "extensions": "",
@@ -123,7 +125,7 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
 
     # Preserve safe defaults when reading older profiles. Only JSON booleans
     # enable controls; strings such as "false" must never be truthy.
-    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context"):
+    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context", "group_multi_file_parts", "create_gitignore"):
         profile[key] = profile[key] is True
     return profile
 
