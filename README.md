@@ -86,12 +86,14 @@ Existing profiles that predate the output-mode checkbox default to Extended V4 m
 
 Quick Estimate runs in the background and shows:
 
-- Supported files, files expected to split, total estimated parts, estimated tokens, approximate output size, and a runtime range.
-- Per file, the independent minimum part count imposed by **Lines**, **Size**, and **Tokens**, plus the dimension(s) that drive the overall count.
-- A projected row for each part: estimated original line span, line count, bytes, tokens, highest budget utilization, and limiting dimension.
+- Supported files, files expected to split, estimated part-count range (including an explicit `±` spread), estimated tokens, approximate output size, and a runtime range.
+- Per file, strict and tolerant minimum part counts for **Lines**, plus hard minimums for **Size** and **Tokens**, and the dimension(s) that drive the overall count.
+- A projected row for each conservative upper-range part: estimated original line span, line count, bytes, tokens, highest budget utilization, and limiting dimension.
 - Whether the file remains whole, is expected to split, or has an exact-part request that is below the minimum implied by the configured budgets.
 
-Estimates use a sample of up to 64 KiB per file. Larger files scale sampled line and token counts by file-size ratio. These values are heuristics, not exact model-tokenizer results. Per-part rows are balanced planning projections; the actual AST/semantic partitioner can move boundaries. The estimate table is capped at 500 rows and reports how many additional rows are omitted.
+**Maximum budgets** uses the configured line count as the normal target. It may keep a complete structural unit intact up to **+10% lines** (for example, 600 → 660) when the split can begin/end at structural boundaries. Byte and token limits remain hard caps. The calculator reports a range from the strict line-budget count to the best-case structural-tolerance count, for example `37–41 parts (±2)`. This is a structural scenario range, not a statistical confidence interval; the actual AST boundaries determine which end is closer. **Exact parts** keeps all configured budgets strict and does not use the tolerance.
+
+Estimates use a sample of up to 64 KiB per file. Larger files scale sampled line and token counts by file-size ratio. These values are heuristics, not exact model-tokenizer results. Per-part rows use the conservative upper count and are balanced planning projections; the actual AST/semantic partitioner can move boundaries. The estimate table is capped at 500 rows and reports how many additional rows are omitted.
 
 ## Project profiles
 
