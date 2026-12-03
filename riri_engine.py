@@ -2196,7 +2196,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("split", help="Split one source file or scan a directory; recursive scanning is enabled by default")
     sp.add_argument("target", help="File or directory to process")
     sp.add_argument("-o", "--output", help="Output folder (default: part beside the source)")
-    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
+    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Normal line target per part (default {DEFAULT_MAX_LINES}); Maximum budgets may keep complete structural spans up to +{SEMANTIC_LINE_OVERSHOOT_PERCENT}% lines when byte/token limits fit; Exact parts stays strict")
     sp.add_argument("--parts", dest="target_parts", type=_at_least_two, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
     sp.add_argument("--max-bytes", type=_positive_int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
     sp.add_argument("--max-tokens", type=_positive_int, default=DEFAULT_MAX_TOKENS, help=f"Approximate token budget per part (default {DEFAULT_MAX_TOKENS}; heuristic only)")
