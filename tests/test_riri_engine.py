@@ -82,11 +82,11 @@ class EngineWorkflowTests(unittest.TestCase):
             nested = source / "nested"
             nested.mkdir(parents=True)
             (source / "alpha.py").write_text(
-                "".join(f"def alpha_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                "".join(f"def alpha_{i}():\n    return {i}\n\n" for i in range(30)),
                 encoding="utf-8",
             )
             (nested / "beta.py").write_text(
-                "".join(f"def beta_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                "".join(f"def beta_{i}():\n    return {i}\n\n" for i in range(30)),
                 encoding="utf-8",
             )
             output = base / "output"
@@ -116,7 +116,7 @@ class EngineWorkflowTests(unittest.TestCase):
             output = Path(folder)
             source = output / "module.py"
             source.write_text(
-                "".join(f"def item_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(30)),
                 encoding="utf-8",
             )
 
