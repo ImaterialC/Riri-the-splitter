@@ -296,7 +296,7 @@ def make_atoms(text: str, codec: str, bom: bytes, max_bytes: int, max_tokens: in
                     best = 1
                 pieces.append((pos, pos + best, line[pos:pos + best]))
                 pos += best
-        for p_index, (c0, c1, piece) in enumerate(pieces):
+        for c0, c1, piece in pieces:
             data = piece.encode(codec)
             source_start = byte_cursor
             source_end = source_start + len(data)
@@ -1868,23 +1868,6 @@ def _browse_path(kind: str, initial_dir: Optional[Path] = None) -> Optional[Path
         return Path(chosen).expanduser().resolve() if chosen else None
     except Exception:
         return None
-
-
-def _prompt_existing_path(prompt: str, default: Optional[Path] = None) -> Optional[Path]:
-    suffix = f" [{default}]" if default else ""
-    raw = input(f"{prompt}{suffix}\nPath or [B]rowse (Enter keeps default): ").strip().strip('"')
-    if not raw and default:
-        return default.resolve()
-    if raw.lower() in {"b", "browse"}:
-        for kind in ("folder", "file"):
-            selected = _browse_path(kind, default.parent if default and default.is_file() else default)
-            if selected:
-                return selected
-        print("[INFO] Native picker unavailable/cancelled. Please enter the path manually.")
-        raw = input("Path: ").strip().strip('"')
-    if not raw:
-        return None
-    return Path(raw).expanduser().resolve()
 
 
 def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
