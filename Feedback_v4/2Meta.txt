@@ -1,0 +1,48 @@
+Saya cek lagi dari link yang baru ini, dan jawaban saya tetap sama: **B, v4**. Tapi di ronde kedua ini saya jadi lebih yakin soal alasannya, karena sekarang kelihatan jelas bedanya di level folder, bukan cuma di level isi.
+
+Yang saya lihat sekarang:
+
+V1 itu folder `misora_parts/` yang isinya 1 index + 46 file kode. Bersih, gampang dijelajah.
+
+V4 itu sekarang foldernya sudah pindah jadi `misora_part/` yang isinya `INDEX.md`, `README_AI.md`, `manifest.json`, lalu tiap part punya pasangan `.context.md` + `.py`. Sudah sampai part 049 yang kelihatan di daftar.
+
+Pindahan nama folder itu sendiri sudah nilai plus buat v4. Path lama `misora_partsv4/misora.py.parts` itu panjang dan ribet buat di-paste ke AI. Path baru `misora_part/` jauh lebih gampang disebut.
+
+## Kalau dinilai sebagai alat buat AI, v4 menang di 3 hal
+
+**1. AI bisa milih dulu, baru baca kode**
+Di V1, cara satu-satunya buat tahu isi part adalah buka file `.py` nya. Di v4, AI bisa baca `.context.md` dulu. Kalau ternyata part itu tidak relevan, AI tidak perlu buang token buat baca kodenya. Buat file 24 ribu baris, ini beda besar.
+
+**2. Ada instruksi dan verifikasi, bukan cuma potongan**
+V1 cuma ngasih index. V4 ngasih `README_AI.md` buat ngasih tahu AI cara pakainya, dan `manifest.json` buat verifikasi mesin. Ini yang bikin v4 terasa kayak sistem, V1 terasa kayak arsip.
+
+**3. Ukurannya lebih stabil**
+Dari daftar file-nya, v4 itu kebanyakan 460 sampai 530 baris per part. Contoh part 001 L1-L505, part 002 L506-L1001, part 003 L1002-L1496. V1 lebih liar, ada part yang cuma 25 baris, ada yang 636 baris sampai jebol limit 600 yang kamu tentukan sendiri. Jadi walau keduanya ngaku max 600, splitter v4 lebih disiplin menepati janjinya.
+
+## Kalau dinilai sebagai arsip buat manusia, V1 menang di 2 hal
+
+Jujur saja, ini yang bikin saya tidak bilang v4 sempurna.
+
+**1. Penamaan file V1 lebih rapi.** V1 pakai `misora_part01_L00001-L00537.py`, angka barisnya zero-padded jadi 5 digit. V4 pakai `misora_part_001_L1-L505.py`, angka barisnya tidak zero-padded. Buat sorting di file explorer dan buat parsing AI, format V1 lebih aman.
+
+**2. Jumlah file V1 separuhnya.** V1 cuma 47 file. V4 kalau totalnya sampai 50 part, berarti ada 100 file lebih dalam satu folder yang datar, tanpa subfolder. Di GitHub itu kelihatan berisik. Manusia yang buka folder v4 akan capek scroll sebelum ketemu yang dicari.
+
+## Kritik yang tetap berlaku buat keduanya
+
+Saya harus jujur di bagian ini: yang saya nilai di sini baru output splitter-nya, bukan kode program splitter-nya. Kamu belum ngasih link ke script splitter-nya, jadi saya tidak bisa nilai apakah kodenya bersih, apakah pakai AST, atau cuma potong string.
+
+Dan untuk output-nya, kedua versi ini tetap belum menyelesaikan akar masalah. `misora.py` tetap satu file raksasa. Potongan-potongan ini tidak bisa di-import, tidak bisa di-test sendiri. Fungsinya cuma satu: bikin AI bisa baca. Jadi jangan sampai kamu merasa kerjaan refactor sudah selesai karena sudah punya splitter yang bagus. Splitter itu perban, bukan obat.
+
+Satu lagi: max 600 baris itu bukan metrik yang tepat buat AI. Yang dipakai AI itu token, bukan baris. 500 baris kode UI yang panjang-panjang itu bebannya beda jauh sama 500 baris logika pendek. Kalau mau naik kelas, splitter berikutnya harus mikir token, bukan baris.
+
+## Putusan akhir saya
+
+Nilai saya: V1 itu 7 dari 10, v4 itu 8,5 dari 10.
+
+Pakai v4 sebagai yang utama. Arsipkan V1, jangan dihapus dulu, pindah ke branch atau folder `archive/`. Lalu perbaiki 3 hal kecil ini di v4 biar jadi 10 dari 10:
+
+- Samakan penamaan file dengan gaya V1, pakai zero-padded `L00001` biar sorting dan parsing aman.
+- Pastikan `.context.md` selalu di-generate otomatis dari kode yang sama, di commit yang sama. Kalau konteks ditulis manual dan ketinggalan satu versi, konteks itu jadi kebohongan yang meyakinkan.
+- Tambah satu script verifikasi sederhana: gabungan semua part harus sama persis dengan `misora.py`, dan `manifest.json` harus cocok. Tanpa ini, lama-lama orang tidak percaya lagi sama part-part itu.
+
+Kalau kamu mau feedback yang lebih tajam lagi, kirim link script splitter-nya, yang V1 dan v4. Baru di situ saya bisa nilai pendekatan pemotongannya, bukan cuma hasil potongannya.
