@@ -198,7 +198,7 @@ class EngineWorkflowTests(unittest.TestCase):
     def test_single_file_can_write_directly_beside_source_when_subfolder_is_off(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
-            source = output / "module.py"
+            source = output / "Monolit.py"
             source.write_text(
                 "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(30)),
                 encoding="utf-8",
@@ -212,7 +212,7 @@ class EngineWorkflowTests(unittest.TestCase):
             ])
             self.assertEqual(code, 0)
             part_dirs = list(output.glob("*_part"))
-            self.assertEqual(len(part_dirs), 1)
+            self.assertEqual({path.name for path in part_dirs}, {"Monolit_part"})
             self.assertTrue((part_dirs[0] / "INDEX.md").is_file())
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
             self.assertFalse((output / ".gitignore").exists())
@@ -224,7 +224,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = base / "Monolit"
             source.mkdir()
             source_file = source / "module.py"
-            source_file.write_text("".join(f"def item_{i}():\\n    return {i}\\n\\n" for i in range(30)), encoding="utf-8")
+            source_file.write_text("".join(f"def item_{i}():\n    return {i}\n\n" for i in range(30)), encoding="utf-8")
 
             code = riri_engine.main([
                 "split", str(source), "--output", str(base),
@@ -245,7 +245,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = Path(folder) / "source"
             source.mkdir()
             source_file = source / "alpha.py"
-            source_file.write_text("".join(f"x_{i} = {i}\\n" for i in range(40)), encoding="utf-8")
+            source_file.write_text("".join(f"x_{i} = {i}\n" for i in range(40)), encoding="utf-8")
 
             args = [
                 "split", str(source), "--output", str(source),
@@ -267,7 +267,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = base / "source"
             source.mkdir()
             for filename, name in (("shared.py", "py"), ("shared.js", "js")):
-                (source / filename).write_text("".join(f"{name}_{i} = {i}\\n" for i in range(40)), encoding="utf-8")
+                (source / filename).write_text("".join(f"{name}_{i} = {i}\n" for i in range(40)), encoding="utf-8")
 
             code = riri_engine.main([
                 "split", str(source), "--output", str(base / "output"),
