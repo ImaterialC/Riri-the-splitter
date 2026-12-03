@@ -436,6 +436,25 @@ class RiriDashboard:
         self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
         self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
 
+    def _fit_settings_tab(self, _event: Any = None) -> None:
+        """Fit Split / Options to the selected settings page, not the tallest page."""
+        try:
+            self.root.update_idletasks()
+            selected_path = self.settings_notebook.select()
+            if not selected_path:
+                return
+            selected = self.root.nametowidget(selected_path)
+            pages = [self.root.nametowidget(path) for path in self.settings_notebook.tabs()]
+            if not hasattr(self, "_settings_tab_chrome"):
+                natural_height = self.settings_notebook.winfo_reqheight()
+                tallest_page = max((page.winfo_reqheight() for page in pages), default=0)
+                self._settings_tab_chrome = max(0, natural_height - tallest_page)
+            target_height = selected.winfo_reqheight() + self._settings_tab_chrome
+            self.settings_notebook.configure(height=max(1, target_height))
+        except tk.TclError:
+            # The root may be closing while a queued tab-change callback is running.
+            return
+
     def _build_estimate(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="Quick Estimate", padding=4)
         box.pack(fill="both", expand=True, padx=3, pady=3)
