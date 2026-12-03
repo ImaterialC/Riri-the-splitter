@@ -846,9 +846,84 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
     if n == 0:
         return []
     if target_parts is not None:
-        # Keep only two floating-point cost rows. Backpointers use a compact
-        # signed-int array, with explicit memory and work ceilings for large
-        # or accidental Exact Parts requests.
+        if target_parts < 2:
+            raise ValueError("target_parts must be at least 2")
+        if target_parts > n:
+            raise RuntimeError(f"Cannot create {target_parts} non-empty parts from only {n} split atoms.")
+
+    # Prefix sums make byte/token checks O(1).
+    pbytes = [0]
+    ptokens = [0]
+    for atom in atoms:
+        pbytes.append(pbytes[-1] + len(atom.data))
+        ptokens.append(ptokens[-1] + atom.token_estimate)
+    total_lines = max(1, atoms[-1].line_end - atoms[0].line_start + 1)
+    total_bytes = max(1, pbytes[-1])
+    total_tokens = max(1, ptokens[-1])
+
+    atom_at_line: dict[int, int] = {}
+    for i, atom in enumerate(atoms):
+        if atom.col_start == 1:
+            atom_at_line.setdefault(atom.line_start, i)
+
+    boundary_at: dict[int, Boundary] = {}
+    for i in range(1, n):
+        prev, cur = atoms[i - 1], atoms[i]
+        tier = 4 if prev.line_start == cur.line_start else 3
+        kind = "inside_line_fallback" if tier == 4 else "line_fallback"
+        boundary_at[i] = Boundary(tier, kind, [])
+    for line_no, boundary in analysis.boundaries.items():
+        atom_index = atom_at_line.get(line_no)
+        if atom_index is not None and atom_index > 0:
+            current = boundary_at.get(atom_index)
+            if current is None or boundary.tier < current.tier:
+                boundary_at[atom_index] = boundary
+            elif current and boundary.tier == current.tier:
+                current.symbols = sorted(set(current.symbols + boundary.symbols))
+                current.kind += "+" + boundary.kind
+
+    def segment_metrics(start: int, end: int) -> tuple[int, int, int]:
+        end_atom = atoms[end - 1]
+        lines_count = end_atom.line_end - atoms[start].line_start + 1
+        byte_count = pbytes[end] - pbytes[start]
+        token_count = ptokens[end] - ptokens[start]
+        return lines_count, byte_count, token_count
+
+    soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+
+    def semantic_edge(index: int) -> bool:
+        if index in {0, n}:
+            return True
+        boundary = boundary_at.get(index)
+        return boundary is not None and boundary.tier <= 1
+
+    def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
+        lc, bc, tc = segment_metrics(start, end)
+        if bc > max_bytes or tc > max_tokens:
+            return False
+        if lc <= max_lines:
+            return True
+        return (
+            allow_semantic_overrun
+            and lc <= soft_max_lines
+            and semantic_edge(start)
+            and semantic_edge(end)
+        )
+
+    def cuts_inside_small_function(index: int) -> bool:
+        if index <= 0 or index >= n:
+            return False
+        line = atoms[index].line_start
+        return any(
+            scope.get("kind") == "function"
+            and int(scope.get("start_line", 0)) < line <= int(scope.get("end_line", 0))
+            and int(scope.get("end_line", 0)) - int(scope.get("start_line", 0)) + 1 <= soft_max_lines
+            for scope in analysis.scopes
+        )
+
+    if target_parts is not None:
+        # Rolling cost rows avoid a second large Python matrix. A compact
+        # signed-int backpointer array stores only the reconstruction path.
         width = n + 1
         cell_count = (target_parts + 1) * width
         if cell_count > MAX_EXACT_DP_CELLS:
@@ -879,6 +954,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     if previous_costs[start] == inf:
                         continue
                     if not within_budgets(start, end, allow_semantic_overrun=False):
+                        # Starts are visited right-to-left; earlier starts only enlarge the segment.
                         break
                     lc, bc, tc = segment_metrics(start, end)
                     ratios = (lc / target_lines, bc / target_bytes, tc / target_tokens)
@@ -1069,13 +1145,20 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
 
 
 
+def _read_text_limited(path: Path, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
+    """Read bounded UTF-8 metadata without trusting a prior stat() result."""
+    with path.open("rb") as handle:
+        payload = handle.read(max_bytes + 1)
+    if len(payload) > max_bytes:
+        raise RuntimeError(f"{path.name} exceeds the {max_bytes // (1024 * 1024)} MiB safety limit.")
+    return payload.decode("utf-8")
+
+
 def _load_json(path: Path) -> Optional[dict[str, Any]]:
     try:
-        if path.stat().st_size > MAX_MANIFEST_BYTES:
-            return None
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj = json.loads(_read_text_limited(path))
         return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RuntimeError):
         return None
 
 
@@ -1208,11 +1291,11 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
             return True, ["unsafe manifest path or unreadable generated file"]
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if (dest / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
+        if _read_text_limited(dest / INDEX_MD) != index_renderer(manifest):
             changed.append(INDEX_MD)
-        if extended and (dest / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and _read_text_limited(dest / README_AI) != render_ai_readme(manifest):
             changed.append(README_AI)
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, RuntimeError):
         changed.append("generated-index-or-readme-missing")
     extras = sorted({p.name for p in dest.iterdir()} - expected)
     changed.extend(f"extra:{x}" for x in extras)
@@ -1329,13 +1412,13 @@ def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> b
             return False
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
+        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
             return False
-        if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
             return False
         if not extended and any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
             return False
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, RuntimeError):
         return False
     return True
 
@@ -1373,11 +1456,11 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
             return "Manifest contains unsafe names or unreadable files; output left untouched."
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
+        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
             return "Generated index was manually changed; stale output left untouched."
-        if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
+        if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, RuntimeError):
         return "Generated index/readme is missing or unreadable; stale output left untouched."
     actual = {p.name for p in part_dir.iterdir()}
     if actual != expected:
@@ -1757,16 +1840,16 @@ def _is_generated_root_artifact(path: Path) -> bool:
         return _is_root_owned(path.parent)
     if path.name == ".gitignore":
         try:
-            return path.read_text(encoding="utf-8", errors="replace").startswith(
-                "# Generated by Riri Splitter. Optional Git ignore policy."
-            )
+            with path.open("rb") as handle:
+                prefix = handle.read(128).decode("utf-8", errors="replace")
+            return prefix.startswith("# Generated by Riri Splitter. Optional Git ignore policy.")
         except OSError:
             return False
     if path.name == INDEX_MD or path.name.startswith("AI_SPLIT_INDEX.generated"):
         try:
-            return "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in path.read_text(
-                encoding="utf-8", errors="replace"
-            )[:1024]
+            with path.open("rb") as handle:
+                prefix = handle.read(1024).decode("utf-8", errors="replace")
+            return "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in prefix
         except OSError:
             return False
     return False
@@ -1899,8 +1982,9 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
             pass
     else:
         try:
-            existing = index_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+            with index_path.open("rb") as handle:
+                existing = handle.read(1024).decode("utf-8", errors="replace")
+        except OSError:
             existing = ""
         if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
             _atomic_write(index_path, payload)
@@ -1909,8 +1993,9 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
     fallback = root / "AI_SPLIT_INDEX.generated.md"
     if fallback.exists():
         try:
-            existing = fallback.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
+            with fallback.open("rb") as handle:
+                existing = handle.read(1024).decode("utf-8", errors="replace")
+        except OSError:
             existing = ""
         if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
             _atomic_write(fallback, payload)
@@ -2075,7 +2160,7 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
             index_size = index_path.stat().st_size
             if index_size > MAX_MANIFEST_BYTES:
                 raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
-            index = index_path.read_text(encoding="utf-8")
+            index = _read_text_limited(index_path)
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
         pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
@@ -2142,7 +2227,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             index_path = part_dir / INDEX_MD
             if index_path.is_symlink() or _is_junction(index_path):
                 problems.append("INDEX.md is a symbolic link or junction")
-            elif index_path.read_text(encoding="utf-8") != (
+            elif _read_text_limited(index_path) != (
                 render_source_index(manifest) if extended else render_compact_source_index(manifest)
             ):
                 problems.append("INDEX.md differs from generated content")
@@ -2150,9 +2235,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 readme_path = part_dir / README_AI
                 if readme_path.is_symlink() or _is_junction(readme_path):
                     problems.append("README_AI.md is a symbolic link or junction")
-                elif readme_path.read_text(encoding="utf-8") != render_ai_readme(manifest):
+                elif _read_text_limited(readme_path) != render_ai_readme(manifest):
                     problems.append("README_AI.md differs from generated content")
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, RuntimeError):
             problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
         actual_files = {p.name for p in part_dir.iterdir()}
         problems.extend(f"Unexpected file or directory in part directory: {name}" for name in sorted(actual_files - expected_files))
@@ -2224,13 +2309,13 @@ def cmd_join(args: argparse.Namespace) -> int:
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError("Join integrity check failed: INDEX.md is a symbolic link or junction.")
                 index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
-                if index_path.read_text(encoding="utf-8") != index_renderer(manifest):
+                if _read_text_limited(index_path) != index_renderer(manifest):
                     raise RuntimeError("Join integrity check failed: INDEX.md differs from the manifest.")
                 if manifest.get("extended_output", True):
                     readme_path = part_dir / README_AI
                     if readme_path.is_symlink() or _is_junction(readme_path):
                         raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
-                    if readme_path.read_text(encoding="utf-8") != render_ai_readme(manifest):
+                    if _read_text_limited(readme_path) != render_ai_readme(manifest):
                         raise RuntimeError("Join integrity check failed: README_AI.md differs from the manifest.")
             os.replace(temp_path, output)
             temp_path = None
