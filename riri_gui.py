@@ -12,7 +12,6 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
-import riri_engine
 from riri_estimator import estimate_source
 from riri_profiles import PROFILE_COUNT, load_store, save_store
 
