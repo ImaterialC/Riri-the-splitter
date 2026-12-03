@@ -41,6 +41,7 @@ def _decode_sample(raw: bytes, encoding: str, path: Path) -> str:
         return payload.decode("utf-8", errors="replace")
 
 def estimate_source(source: str | Path, output: str | Path, settings: dict[str, Any]) -> dict[str, Any]:
+    """Estimate file and part loads; all sampled values are explicitly approximate."""
     source_path = Path(source).expanduser().resolve()
     output_path = Path(output).expanduser().resolve()
     raw_extensions = str(settings.get("extensions", "")).strip()
@@ -50,6 +51,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     )
     filter_extensions = settings.get("filter_extensions", True) is True
     include_subfolders = settings.get("include_subfolders", True) is True
+    extended_context = settings.get("extended_context", True) is True
     patterns = [item.strip() for item in str(settings.get("ignore_patterns", "")).split(",") if item.strip()]
     max_file_mb = float(settings.get("max_file_mb", 128) or 0)
     if not math.isfinite(max_file_mb) or max_file_mb < 0:
@@ -115,6 +117,15 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     total_lines = 0
     total_tokens = 0
     total_parts = 0
+    infeasible_files = 0
+    file_details: list[dict[str, Any]] = []
+
+    def ceil_parts(value: int, budget: int) -> int:
+        return max(1, math.ceil(value / budget))
+
+    def distribute(total: int, count: int) -> list[int]:
+        base, remainder = divmod(max(0, total), count)
+        return [base + (1 if index < remainder else 0) for index in range(count)]
 
     for path in paths:
         try:
@@ -136,47 +147,123 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         sample_text = _decode_sample(sample, str(settings.get("encoding", "auto")), path)
         files += 1
         total_bytes += size
-        lines = max(1, len(engine.physical_lines(sample_text)))
+        whole_file_sample = size <= len(sample)
+        sampled = not whole_file_sample and bool(sample)
+        lines = max(1, len(engine.physical_lines(sample_text))) if sample_text else (1 if size else 0)
         tokens = engine.rough_tokens(sample_text) if sample_text else 0
-        if size > len(sample) and sample:
+        if sampled:
             multiplier = size / len(sample)
             lines = max(1, round(lines * multiplier))
             tokens = max(1, round(tokens * multiplier))
         total_lines += lines
         total_tokens += tokens
 
-        should_attempt_split = (
+        required = {
+            "lines": ceil_parts(lines, max_lines),
+            "size": ceil_parts(size, max_bytes),
+            "tokens": ceil_parts(tokens, max_tokens),
+        }
+        minimum_parts = max(required.values())
+        drivers = [name for name, count in required.items() if count == minimum_parts]
+        threshold_triggered = (
             lines >= threshold_lines
             or size >= threshold_bytes
             or tokens > max_tokens
         )
-        if not should_attempt_split:
+        file_item: dict[str, Any] = {
+            "source": str(path.relative_to(source_path)) if source_path.is_dir() else path.name,
+            "absolute_source": str(path),
+            "status": "kept",
+            "reason": "",
+            "lines": lines,
+            "bytes": size,
+            "tokens": tokens,
+            "sampled": sampled,
+            "sample_bytes": len(sample),
+            "confidence": "64 KiB prefix sample; line/token totals are scaled estimates" if sampled else "whole file sampled",
+            "parts_by_budget": required,
+            "part_count_drivers": drivers,
+            "minimum_budget_parts": minimum_parts,
+            "requested_parts": target_parts if exact_parts else None,
+            "parts": [],
+        }
+
+        if not threshold_triggered:
+            file_item["reason"] = "Below split thresholds; the source remains whole."
+            file_details.append(file_item)
             continue
 
-        budget_parts = max(
-            math.ceil(lines / max_lines),
-            math.ceil(size / max_bytes),
-            math.ceil(tokens / max_tokens),
-        )
-        # The engine keeps a max-budget file intact when it triggers only the
-        # threshold but still fits all three per-part budgets.
         if exact_parts:
-            parts = target_parts
-        elif budget_parts <= 1:
-            continue
+            if target_parts < minimum_parts:
+                split_candidates += 1
+                infeasible_files += 1
+                parts = minimum_parts
+                file_item["status"] = "infeasible"
+                driver_text = ", ".join(drivers)
+                file_item["reason"] = (
+                    f"Requested {target_parts} parts cannot satisfy all configured budgets. "
+                    f"At least {minimum_parts} parts are required; limiting driver: {driver_text}."
+                )
+            else:
+                parts = target_parts
+                file_item["status"] = "split"
+                file_item["reason"] = (
+                    f"Exact count of {target_parts} parts requested. Budget-based minimum is "
+                    f"{minimum_parts} part(s); tightest dimension: {', '.join(drivers)}."
+                )
         else:
-            parts = budget_parts
+            if minimum_parts <= 1:
+                file_item["reason"] = "Threshold was reached, but all three per-part budgets still fit; the source remains whole."
+                file_details.append(file_item)
+                continue
+            parts = minimum_parts
+            file_item["status"] = "split"
+            file_item["reason"] = (
+                f"Estimated minimum is {parts} parts. Part-count driver: {', '.join(drivers)}."
+            )
 
-        split_candidates += 1
+        split_candidates += 1 if file_item["status"] == "split" else 0
         split_source_bytes += size
         total_parts += parts
+        part_lines = distribute(lines, parts)
+        part_bytes = distribute(size, parts)
+        part_tokens = distribute(tokens, parts)
+        cursor = 1
+        for index in range(parts):
+            part_line_count = part_lines[index]
+            # A byte/token split can divide one long physical line into several parts.
+            start_line = cursor
+            end_line = max(start_line, cursor + max(0, part_line_count - 1))
+            cursor += part_line_count
+            loads = {
+                "lines": part_line_count / max_lines,
+                "size": part_bytes[index] / max_bytes,
+                "tokens": part_tokens[index] / max_tokens,
+            }
+            highest = max(loads.values())
+            limiting = [name for name, ratio in loads.items() if abs(ratio - highest) < 0.02]
+            file_item["parts"].append({
+                "number": index + 1,
+                "start_line": start_line,
+                "end_line": end_line,
+                "lines": part_line_count,
+                "bytes": part_bytes[index],
+                "tokens": part_tokens[index],
+                "utilization": highest,
+                "limiting_budget": " + ".join(limiting),
+                "budget_utilization": loads,
+            })
+        file_details.append(file_item)
 
     source_mb = total_bytes / (1024 * 1024)
-    metadata_bytes = (
-        total_parts * max(1024, int(settings["context_lines"]) * 160)
-        + split_candidates * 12 * 1024
-        + 4 * 1024
-    )
+    if extended_context:
+        metadata_bytes = (
+            total_parts * max(1024, int(settings["context_lines"]) * 160)
+            + split_candidates * 12 * 1024
+            + 4 * 1024
+        )
+    else:
+        metadata_bytes = total_parts * 600 + split_candidates * 1024 + 1024
     output_mb = (split_source_bytes + metadata_bytes) / (1024 * 1024)
     time_min = 0.25 + source_mb * 0.12 + files * 0.002 + total_parts * 0.008
     time_max = max(time_min + 0.4, 0.60 + source_mb * 0.42 + files * 0.008 + total_parts * 0.025)
@@ -193,4 +280,10 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "skipped_sensitive": skipped_sensitive,
         "skipped_binary": skipped_binary,
         "skipped_large": skipped_large,
+        "infeasible_files": infeasible_files,
+        "files_detail": file_details,
+        "sampling_note": (
+            "Some files use 64 KiB prefix samples; line and token totals are scaled heuristics. "
+            "Per-part rows are balanced planning estimates, not the final semantic/AST partition."
+        ),
     }
