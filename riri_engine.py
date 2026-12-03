@@ -1530,6 +1530,8 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
     output_resolved = output_root.resolve()
     for current, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
         cur = Path(current)
+        if getattr(args, "no_recursive", False) and cur == target:
+            dirnames[:] = []
         kept = []
         for dirname in dirnames:
             dpath = cur / dirname
@@ -1548,7 +1550,7 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
             rel = str(path.relative_to(target))
             if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(filename, pat) for pat in ignored_patterns):
                 continue
-            if path.suffix.lower() not in args.extensions:
+            if not getattr(args, "all_extensions", False) and path.suffix.lower() not in args.extensions:
                 continue
             if _looks_sensitive(path) and not args.include_sensitive:
                 # Still include in report as a skipped target; split_one handles it.
@@ -1820,6 +1822,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
+    sp.add_argument("--all-extensions", action="store_true", help="Include every non-binary file regardless of its extension")
+    sp.add_argument("--no-recursive", action="store_true", help="Scan only the selected folder's top level; do not enter subfolders")
     sp.add_argument("--ignore", action="append", help="Glob to ignore; may be repeated")
     sp.add_argument("--include-sensitive", action="store_true", help="Allow files with sensitive filenames (output may duplicate secrets)")
     sp.add_argument("--force", action="store_true", help="Refresh an existing tool-owned output directory; a backup is kept until new output is published")
