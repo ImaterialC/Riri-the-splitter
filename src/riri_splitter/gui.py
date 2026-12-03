@@ -88,6 +88,14 @@ class RiriDashboard:
         startup_started: float | None = None,
     ) -> None:
         self.root = root
+        self._icon_photo = getattr(root, "_riri_icon_photo", None)
+        if self._icon_photo is None:
+            try:
+                self._icon_photo = tk.PhotoImage(file=str(APP_DIR.parents[1] / "Riri.png"))
+                root.iconphoto(True, self._icon_photo)
+                root._riri_icon_photo = self._icon_photo  # type: ignore[attr-defined]
+            except (OSError, tk.TclError):
+                self._icon_photo = None
         self.root.title(f"Riri Splitter {VERSION}")
         self.root.geometry("760x460")
         self.root.minsize(700, 430)

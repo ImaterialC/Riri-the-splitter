@@ -16,14 +16,14 @@ Riri Splitter is a Windows desktop and command-line utility for turning one sour
 - `src/riri_splitter/log.py`: timestamp formatting shared by GUI and engine.
 - `src/riri_splitter/extensions.py`: lightweight supported-extension list.
 - `src/riri_splitter/version.py`: canonical application version.
-- Root-level `run_gui.vbs`, `run_gui.bat`, and `run_cli.bat`: Windows launchers. `tests/`: automated tests. `.github/workflows/`: CI and post-merge version automation.
+- Root-level `run_gui.vbs`, `run_gui.bat`, and `run_cli.bat`: Windows launchers. `Create Riri Shortcut.vbs` creates a desktop `.lnk` that uses `Riri.ico`; `Riri.png` is the original GUI image asset. `tests/`: automated tests. `.github/workflows/`: CI and post-merge version automation.
 
 The package initializer must stay lightweight. Runtime modules import each other using package-relative imports. GUI engine operations run as `python -m riri_splitter.engine`; launcher scripts set `PYTHONPATH` to the repository's `src` directory.
 
 ## Startup sequence
 
 1. The GUI launcher starts `pythonw -m riri_splitter.bootstrap`.
-2. Bootstrap creates the Tk root and a minimal loading surface. It enters `mainloop()` before importing the full dashboard module.
+2. Bootstrap loads the root-level `Riri.png` into a retained Tk `PhotoImage`, applies it with `iconphoto`, then creates a minimal loading surface. It enters `mainloop()` before importing the full dashboard module.
 3. After the initial event/paint opportunity, bootstrap mounts the dashboard on the same root window.
 4. The dashboard creates its workspace shell, then constructs project controls, settings/profile state, and Estimate/Log views across separate Tk callbacks.
 5. Windows drag-and-drop setup and any launcher-provided source selection are deferred until after the dashboard is available.
@@ -89,7 +89,7 @@ Activity records use local timezone-aware timestamps. Split reporting identifies
 
 ## CLI
 
-The CLI module is `riri_splitter.cli`; engine subcommands are `split`, `verify`, `join`, and `clean`. The Windows launcher is `launchers/run_cli.bat`. Use `--help` for authoritative command options and `--version` for the application version.
+The CLI module is `riri_splitter.cli`; engine subcommands are `split`, `verify`, `join`, and `clean`. The Windows launcher is the root-level `run_cli.bat`. Use `--help` for authoritative command options and `--version` for the application version.
 
 ## Verification
 
