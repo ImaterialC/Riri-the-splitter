@@ -5,13 +5,12 @@
 ## 1. Repository state
 
 - Repository: `ImaterialC/Riri-the-splitter`
-- Active work branch: `v4/compact-layout-followup`
-- Baseline PR #1 ([Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)) is merged.
-- PR #2 — feedback-driven UX and output/navigation polish — merged into `main`. Active follow-up PR: [#3 — adaptive compact workspace](https://github.com/ImaterialC/Riri-the-splitter/pull/3), open as a draft.
-- Current work branch: `v4/compact-layout-followup`; target branch: `main` at `3541b19d3c339ba2be0661a6493e61dc40230a19` (release baseline `4.0.2`).
-- Do not push implementation changes directly to `main`. Keep follow-up work in its own pull request.
-- Current application baseline: `4.0.2` after PR #2 merged.
-- Latest verified follow-up CI: [run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
+- Default branch: `main`.
+- **Resolve live GitHub state before every task.** Fetch the current `main` head, inspect open pull requests, and read `riri_version.VERSION`. The branch, PR number, commit, and version recorded in an earlier handoff are historical context, not live instructions.
+- Do not push implementation changes directly to `main`. Keep each change set on a dedicated branch and deliver it through a pull request.
+- Last independently reviewed baseline before the audit-consistency follow-up: `2d9c390bee57a5bdebe72ee6c68cf9c1f3d1789b`, application version `4.0.7` (December 4, 2026). Later merges and the automatic post-merge version workflow supersede this historical baseline.
+- Latest verified baseline CI: [run #396](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47186766531), 8/8 Ubuntu/Windows jobs passed on Python 3.10, 3.12, 3.13, and 3.15. Re-check the current head before relying on this result.
+- Windows 10/11 interactive UI verification (Tkinter layout, tooltip focus/click/keyboard behavior, launchers, and Explorer drag-and-drop) still requires a real interactive check; CI compile/tests are not substitutes.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
 

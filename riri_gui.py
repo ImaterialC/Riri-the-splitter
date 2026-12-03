@@ -993,7 +993,11 @@ class RiriDashboard:
         self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
 
         infeasible = result.get("infeasible_files", 0)
-        skipped = result["skipped_sensitive"] + result["skipped_binary"] + result["skipped_large"]
+        skipped = (
+            result["skipped_sensitive"] + result["skipped_binary"]
+            + result["skipped_large"] + result.get("skipped_unreadable", 0)
+        )
+        scan_errors = result.get("scan_errors", [])
         if result.get("exact_parts_mode"):
             line_policy_note = "Exact parts mode is strict; no line overshoot allowance is applied."
         else:
@@ -1005,7 +1009,9 @@ class RiriDashboard:
             )
         self.estimate_note.set(
             result.get("sampling_note", "")
-            + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
+            + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size/read filters: {skipped}."
+            + f" Directory scan errors: {len(scan_errors)}. "
+            + ("Scan is INCOMPLETE; estimates may omit inaccessible folders. " if scan_errors else "")
             + f" Estimated parts: {parts_low:,}–{parts_high:,} (±{int(result.get('parts_delta', 0)):,}); "
             + line_policy_note + " Byte and token budgets remain hard limits. "
             + "The range is a structural scenario, not a statistical confidence interval. "
