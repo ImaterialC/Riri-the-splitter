@@ -186,7 +186,17 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Avoid an unbounded estimate table; cap rendered rows and state how many rows are omitted.
 - Tests running on Linux do not prove Tkinter layout, Windows path, `pyw/pythonw`, Explorer drag-and-drop, or Windows filesystem behavior. Do not claim those were physically tested unless they were.
 
-## 7. Last verified handoff snapshot
+## 7.1 — Compact project-first dashboard
+
+The GUI now opens at a normal `1120x740` window size with a `900x620` minimum; it no longer requests the Windows `zoomed` state. The layout is intentionally project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
+
+The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary navigation labels have been shortened where unambiguous (`File…`, `Folder…`, `Output…`, `Open`, `Save`).
+
+Quick Estimate and Activity now share one optional, collapsible **Details** area with tabs. It starts collapsed to preserve project workspace height. Estimate automatically expands/selects its tab when invoked; engine operations expand/select Activity. This keeps both information views available without displaying both simultaneously. The tab content is constructed once and reused; do not rebuild widgets when switching tabs.
+
+The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially at the minimum width and with long project paths/profile names.
+
+## 8. Last verified handoff snapshot
 
 - Snapshot date: December 3, 2026.
 - PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`. The canonical application version on `main` is `4.0.1`.
@@ -200,7 +210,7 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Windows 10/11 GUI layout, tooltip focus/click/keyboard behavior, launchers, native paths, and Explorer drag-and-drop have not been physically tested. Do not claim those tests passed.
 - Whether Actions workflow-write settings and main branch protection permit the post-merge bot push remains an administrator verification item.
 
-## 8. Required final report
+## 9. Required final report
 
 The next AI agent's handoff must identify:
 1. Which phases are complete and which remain.
