@@ -324,7 +324,7 @@ class RiriDashboard:
         ttk.Label(split, text="Used only with Exact parts").grid(row=1, column=2, columnspan=2, sticky="w", padx=8)
 
         split_fields = [
-            ("Maximum lines / part", self.max_lines, 2, 0, "Maximum physical source lines allowed in one part. The estimator shows when this is the limiting budget."),
+            ("Maximum lines / part", self.max_lines, 2, 0, "Normal line target per part. In Maximum budgets mode only, a complete structural unit may remain intact up to +10% (for example 600 → 660 lines) when byte and token limits still fit. Exact parts mode keeps the configured line limit strict. Quick Estimate shows both scenarios."),
             ("Maximum size / part (KB)", self.max_bytes_kb, 2, 2, "Maximum encoded source bytes per part. Long or minified lines may hit this limit even when the line count is low."),
             ("Maximum estimated tokens", self.max_tokens, 3, 0, "Approximate token ceiling per part. This is a heuristic, not an exact tokenizer count for a particular AI model."),
             ("Split threshold (lines)", self.threshold_lines, 3, 2, "Minimum file line count that triggers a split attempt. A threshold alone does not force parts when all maximum budgets still fit."),
