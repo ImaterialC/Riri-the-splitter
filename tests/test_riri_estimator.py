@@ -190,7 +190,7 @@ class EstimateTests(unittest.TestCase):
             detail = result["files_detail"][0]
             self.assertEqual(detail["status"], "infeasible")
             self.assertEqual(detail["minimum_budget_parts"], 6)
-            self.assertIn("at least 6 parts", detail["reason"])
+            self.assertIn("At least 6 parts", detail["reason"])
 
     def test_exact_parts_at_or_above_budget_minimum_are_projected(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
