@@ -167,7 +167,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
 - [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
 - [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
-- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 after the adaptive layout follow-up; [run #327](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144237600) passed.
+- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 on the post-merge follow-up branch; [run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129) passed.
 - [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
 
 **Acceptance:** initial view prioritizes project setup and actions; six primary actions remain recognizable text buttons; Estimate and Activity never consume separate permanent dashboard regions; the user can collapse Details when neither is needed. Linux CI is not a substitute for physical Windows visual verification.
