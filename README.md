@@ -131,9 +131,9 @@ Run `run_cli.bat --help` for the complete command list and options. The CLI repo
 - Tkinter for the GUI (normally included with the Windows Python installer).
 - No third-party runtime packages.
 
-Source files are read-only. Generated files are written to the separate output root. Source part files contain original source bytes; context files and metadata are separate. Both output modes retain SHA-256 checks and byte-exact reconstruction.
+Source files are read-only. Generated files are written to the separate output root. Source part files contain original source bytes; context files and metadata are separate. Both output modes retain SHA-256 checks and byte-exact reconstruction. Verify and Join hash source parts incrementally; manifests are size-bounded and reconstructed source packs are capped at 4 GiB.
 
-Sensitive filenames are excluded by default. Enabling **Include sensitive filenames** may copy API keys, tokens, passwords, or other secrets into generated output. Review source candidates and results before sharing or committing them.
+Sensitive filenames and common credential-store directories (including `.docker`, `.aws`, `.azure`, `.kube`, `.ssh`, and `.gnupg`) are excluded by default. This is a path-based safety heuristic, not a complete secret scanner. Enabling **Include sensitive filenames** may copy API keys, tokens, passwords, or other secrets into generated output. Review source candidates and results before sharing or committing them.
 
 ### Git line-ending note
 

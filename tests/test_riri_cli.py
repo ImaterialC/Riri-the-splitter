@@ -42,8 +42,8 @@ class ProfileStoreTests(unittest.TestCase):
             "output_subfolder": "Parts",
         }
         normalized = normalize_profile(source, 1)
-        self.assertEqual(normalized["source"], source["source"])
-        self.assertEqual(normalized["output"], source["output"])
+        self.assertEqual(Path(normalized["source"]), Path(source["source"]))
+        self.assertEqual(Path(normalized["output"]), Path(source["output"]))
         self.assertEqual(normalized["target_parts"], 8)
         self.assertEqual(normalized["encoding"], "cp932")
         self.assertTrue(normalized["include_sensitive"])
@@ -114,13 +114,13 @@ class ProfileStoreTests(unittest.TestCase):
             save_store({"active_profile": 1, "profiles": profiles}, path)
             loaded = load_store(path)
             self.assertEqual(loaded["active_profile"], 1)
-            self.assertEqual(loaded["profiles"][0]["source"], "D:/ProjectA")
+            self.assertEqual(Path(loaded["profiles"][0]["source"]), Path("D:/ProjectA"))
             self.assertEqual(loaded["profiles"][0]["output_is_auto"], True)
             self.assertEqual(loaded["profiles"][0]["max_lines"], 450)
             self.assertFalse(loaded["profiles"][0]["include_subfolders"])
             self.assertFalse(loaded["profiles"][0]["filter_extensions"])
             self.assertEqual(loaded["profiles"][0]["output_subfolder"], "SplitResults")
-            self.assertEqual(loaded["profiles"][1]["source"], "D:/ProjectB")
+            self.assertEqual(Path(loaded["profiles"][1]["source"]), Path("D:/ProjectB"))
             self.assertEqual(len(loaded["profiles"]), 5)
 
 
