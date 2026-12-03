@@ -108,6 +108,8 @@ class RiriDashboard:
         self.include_subfolders = tk.BooleanVar(value=True)
         self.filter_extensions = tk.BooleanVar(value=True)
         self.extended_context = tk.BooleanVar(value=True)
+        self.group_multi_file_parts = tk.BooleanVar(value=True)
+        self.create_gitignore = tk.BooleanVar(value=False)
         self.strategy = tk.StringVar()
         self.target_parts = tk.StringVar()
         self.max_lines = tk.StringVar()
@@ -163,17 +165,19 @@ class RiriDashboard:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Header.TLabel", font=("Segoe UI", 21, "bold"))
-        style.configure("Metric.TLabel", font=("Segoe UI", 14, "bold"))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 8))
+        style.configure("Header.TLabel", font=("Segoe UI", 17, "bold"))
+        style.configure("Metric.TLabel", font=("Segoe UI", 12, "bold"))
+        style.configure("TButton", padding=(6, 2))
+        style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"), padding=(8, 2))
+        style.configure("Profile.TButton", font=("Segoe UI", 8, "bold"), padding=(4, 1))
 
-        outer = ttk.Frame(self.root, padding=14)
+        outer = ttk.Frame(self.root, padding=8)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(6, weight=1)
 
         header = ttk.Frame(outer)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         ttk.Label(header, text="Riri Splitter", style="Header.TLabel").pack(side="left")
         ttk.Label(
             header,
@@ -194,14 +198,15 @@ class RiriDashboard:
         ttk.Label(footer, text="Python 3.10+ | Standard library only").pack(side="right")
 
     def _build_profiles(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Project Profiles", padding=8)
-        box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        box = ttk.LabelFrame(parent, text="Project Profiles", padding=4)
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         for index in range(PROFILE_COUNT):
             button = ttk.Button(
-                box, text=f"{index + 1}\nProject {index + 1}",
+                box, text=f"{index + 1} · Project {index + 1}",
                 command=lambda slot=index: self._switch_profile(slot),
+                style="Profile.TButton", width=15,
             )
-            button.pack(side="left", padx=(0, 6), ipadx=5)
+            button.pack(side="left", padx=(0, 4), ipadx=1)
             self.profile_buttons.append(button)
             self._tip(button, f"Switch to Project Profile {index + 1}. Each profile keeps its own source, output, scan options, budgets, and output format.")
         ttk.Separator(box, orient="vertical").pack(side="left", fill="y", padx=8)
@@ -217,12 +222,12 @@ class RiriDashboard:
 
 
     def _build_paths(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Project Paths", padding=10)
-        box.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        box = ttk.LabelFrame(parent, text="Project Paths", padding=6)
+        box.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         box.columnconfigure(1, weight=3)
         box.columnconfigure(6, weight=1)
 
-        ttk.Label(box, text="Source").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=5)
+        ttk.Label(box, text="Source").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
         self.source_entry = ttk.Entry(box, textvariable=self.source, width=38)
         self.source_entry.grid(row=0, column=1, sticky="ew", pady=5)
         self.source_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.source))
@@ -292,12 +297,12 @@ class RiriDashboard:
         columns.columnconfigure(0, weight=3)
         columns.columnconfigure(1, weight=2)
 
-        split = ttk.LabelFrame(columns, text="Split Settings", padding=10)
+        split = ttk.LabelFrame(columns, text="Split Settings", padding=6)
         split.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
 
-        ttk.Label(split, text="Strategy").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(split, text="Strategy").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
         strategy_row = ttk.Frame(split)
         strategy_row.grid(row=0, column=1, columnspan=3, sticky="w")
         max_budget_radio = ttk.Radiobutton(
@@ -335,7 +340,7 @@ class RiriDashboard:
             self._tip(label_widget, tip)
             self._tip(entry, tip)
 
-        scan = ttk.LabelFrame(columns, text="Scan & Safety", padding=10)
+        scan = ttk.LabelFrame(columns, text="Scan & Safety", padding=6)
         scan.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         scan.columnconfigure(1, weight=1)
         encoding_label = ttk.Label(scan, text="Encoding")
@@ -371,13 +376,27 @@ class RiriDashboard:
             scan, text="Generate extended AI context (V4)",
             variable=self.extended_context,
         )
-        self.extended_context_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 2))
-        self._tip(self.extended_context_check, "On: generate per-part .context.md files, manifest.json, and README_AI.md. Off: generate source part files and one compact INDEX.md with full SHA-256 checksums. Both modes retain byte-exact source parts, Verify/Join support, and the root ownership marker used by safe Clean Output.")
+        self.extended_context_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 1))
+        self._tip(self.extended_context_check, "On: generate concise per-part context notes, manifest.json, and one README_AI.md with shared imports/constructor hints. Off: keep the compact symbol index and source parts only. Both modes retain byte-exact source parts and Verify/Join support.")
+        output_options = ttk.Frame(scan)
+        output_options.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        self.group_parts_check = ttk.Checkbutton(
+            output_options, text="Group multi-file results in subpart",
+            variable=self.group_multi_file_parts,
+        )
+        self.group_parts_check.pack(side="left", padx=(0, 12))
+        self._tip(self.group_parts_check, "On: collect source .parts folders under one subpart/ container for multi-file folder scans. Off: put source .parts folders directly under Output. This setting does not affect the separate Use subfolder option.")
+        self.gitignore_check = ttk.Checkbutton(
+            output_options, text="Create optional .gitignore",
+            variable=self.create_gitignore,
+        )
+        self.gitignore_check.pack(side="left")
+        self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *.parts/ folders from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
 
 
     def _build_estimate(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Quick Estimate", padding=10)
-        box.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        box = ttk.LabelFrame(parent, text="Quick Estimate", padding=6)
+        box.grid(row=4, column=0, sticky="ew", pady=(0, 4))
         items = [
             ("files", "Supported files", "Files accepted after extension, binary, sensitive-name, and size filters."),
             ("split", "Files to split", "Files expected to receive part output. Exact-part conflicts are called out in the note and detail table."),
@@ -406,7 +425,7 @@ class RiriDashboard:
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
         columns = ("status", "lines", "bytes", "tokens", "limit", "confidence")
-        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=6)
+        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=5)
         self.estimate_tree.heading("#0", text="Source / predicted part")
         self.estimate_tree.column("#0", width=290, minwidth=180, stretch=True)
         headings = {
@@ -437,7 +456,7 @@ class RiriDashboard:
 
     def _build_actions(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
-        bar.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+        bar.grid(row=5, column=0, sticky="ew", pady=(0, 4))
         actions = [
             ("Estimate", self._estimate, "Scan eligible files and calculate approximate file-level and per-part line, byte, and token budgets. Does not write output."),
             ("Dry Run", self._dry_run, "Preview eligible source files and the selected output destination without generating part files."),
@@ -446,20 +465,25 @@ class RiriDashboard:
             ("Join Parts", self._join, "Reconstruct a source file by concatenating its numbered parts. Modified parts are rejected unless you explicitly allow them in the join dialog."),
             ("Clean Output", self._clean, "Delete only unchanged Riri-owned part directories under the selected output root. Modified parts, added files, and unowned folders are preserved."),
         ]
-        for label, callback, tip in actions:
+        for index in range(len(actions)):
+            bar.columnconfigure(index, weight=1, uniform="actions")
+        for index, (label, callback, tip) in enumerate(actions):
             button = ttk.Button(
                 bar, text=label, command=callback,
                 style="Primary.TButton" if label == "Split Now" else "TButton",
+                width=12,
             )
-            button.pack(side="left", padx=(0, 8))
+            button.grid(row=0, column=index, sticky="ew", padx=(0, 5))
             self.action_buttons.append(button)
             self._tip(button, tip)
 
 
+
+
     def _build_log(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Activity", padding=6)
+        box = ttk.LabelFrame(parent, text="Activity", padding=4)
         box.grid(row=6, column=0, sticky="nsew")
-        self.log = scrolledtext.ScrolledText(box, wrap="word", height=6, font=("Consolas", 9), state="disabled")
+        self.log = scrolledtext.ScrolledText(box, wrap="word", height=5, font=("Consolas", 9), state="disabled")
         self.log.pack(fill="both", expand=True)
         self._tip(self.log, "Read-only activity log for scan, estimate, split, verify, join, and cleanup messages.")
         self._log("Ready. Choose a project, review its settings, then select Estimate, Dry Run, or Split Now.")
@@ -486,6 +510,8 @@ class RiriDashboard:
         self.include_subfolders.set(profile["include_subfolders"])
         self.filter_extensions.set(profile["filter_extensions"])
         self.extended_context.set(profile["extended_context"])
+        self.group_multi_file_parts.set(profile["group_multi_file_parts"])
+        self.create_gitignore.set(profile["create_gitignore"])
         self.strategy.set(profile["strategy"])
         self.target_parts.set(str(profile["target_parts"]))
         self.max_lines.set(str(profile["max_lines"]))
@@ -523,6 +549,8 @@ class RiriDashboard:
             "include_subfolders": bool(self.include_subfolders.get()),
             "filter_extensions": bool(self.filter_extensions.get()),
             "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
             "strategy": self.strategy.get() or "max_budget",
             "target_parts": self.target_parts.get(),
             "max_lines": self.max_lines.get(),
@@ -543,7 +571,7 @@ class RiriDashboard:
         for index, button in enumerate(self.profile_buttons):
             name = str(self.profiles[index].get("name", f"Project {index + 1}"))
             active = "  *" if index == self.active_profile else ""
-            button.configure(text=f"{index + 1}\n{name}{active}")
+            button.configure(text=f"{index + 1} · {name[:10]}{active}")
 
     def _save_profile(self) -> None:
         self.profiles[self.active_profile] = self._capture_profile()
@@ -787,6 +815,8 @@ class RiriDashboard:
             "include_subfolders": bool(self.include_subfolders.get()),
             "filter_extensions": bool(self.filter_extensions.get()),
             "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
         }
 
     def _engine_args(self, config: dict[str, Any], dry_run: bool = False) -> list[str]:
@@ -805,6 +835,10 @@ class RiriDashboard:
             args.extend(["--parts", str(config["target_parts"])])
         if not config["extended_context"]:
             args.append("--compact-output")
+        if Path(config["source"]).is_dir() and not config["group_multi_file_parts"]:
+            args.append("--no-subpart")
+        if config["create_gitignore"]:
+            args.append("--create-gitignore")
         if Path(config["source"]).is_dir():
             if not config["include_subfolders"]:
                 args.append("--no-recursive")
