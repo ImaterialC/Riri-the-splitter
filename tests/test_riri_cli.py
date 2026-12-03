@@ -34,6 +34,7 @@ class ProfileStoreTests(unittest.TestCase):
             "ignore_patterns": "vendor,*.min.js",
             "include_sensitive": True,
             "force": True,
+            "output_is_auto": False,
         }
         normalized = normalize_profile(source, 1)
         self.assertEqual(normalized["source"], source["source"])
@@ -42,6 +43,15 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertEqual(normalized["encoding"], "cp932")
         self.assertTrue(normalized["include_sensitive"])
         self.assertTrue(normalized["force"])
+        self.assertFalse(normalized["output_is_auto"])
+
+    def test_string_false_values_do_not_enable_dangerous_options(self) -> None:
+        normalized = normalize_profile(
+            {"include_sensitive": "false", "force": "false"},
+            1,
+        )
+        self.assertFalse(normalized["include_sensitive"])
+        self.assertFalse(normalized["force"])
 
     def test_profiles_round_trip_without_overwriting_other_slots(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -49,12 +59,14 @@ class ProfileStoreTests(unittest.TestCase):
             profiles = default_profiles()
             profiles[0]["source"] = "D:/ProjectA"
             profiles[0]["output"] = "D:/OutputA"
+            profiles[0]["output_is_auto"] = True
             profiles[0]["max_lines"] = 450
             profiles[1]["source"] = "D:/ProjectB"
             save_store({"active_profile": 1, "profiles": profiles}, path)
             loaded = load_store(path)
             self.assertEqual(loaded["active_profile"], 1)
             self.assertEqual(loaded["profiles"][0]["source"], "D:/ProjectA")
+            self.assertEqual(loaded["profiles"][0]["output_is_auto"], True)
             self.assertEqual(loaded["profiles"][0]["max_lines"], 450)
             self.assertEqual(loaded["profiles"][1]["source"], "D:/ProjectB")
             self.assertEqual(len(loaded["profiles"]), 5)
