@@ -170,7 +170,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Automatically open Estimate when Estimate is clicked and Log when any of the other five actions starts.
 - [x] Keep Split and Options as nested configuration tabs within Project.
 - [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
-- [ ] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 for the three-main-tab UI, compact numeric fields, and automatic Extensions default.
+- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 for the three-main-tab UI, compact numeric fields, and automatic Extensions default; [push CI run #350](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47150603217) and [PR CI run #351](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47150620718) passed.
 - [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
 
 **Acceptance:** Project contains all profile, folder, configuration, and primary action controls; Estimate opens its own tab; the five process actions open Log; numeric settings remain compact at minimum width; empty profile extension lists are populated from the engine's supported set. Linux CI is not a substitute for physical Windows visual verification.
