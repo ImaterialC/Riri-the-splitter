@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,18 @@ import riri_engine
 
 
 class EngineWorkflowTests(unittest.TestCase):
+    def test_split_help_formats_literal_semantic_overshoot_percent(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as raised:
+                riri_engine.build_parser().parse_args(["split", "--help"])
+
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn(
+            f"+{riri_engine.SEMANTIC_LINE_OVERSHOOT_PERCENT}% lines",
+            output.getvalue(),
+        )
+
     def test_max_budget_keeps_complete_structural_function_within_ten_percent(self) -> None:
         large_function_lines = 632
         trailing_function_lines = 60
