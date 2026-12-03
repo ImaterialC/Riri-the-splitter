@@ -1004,7 +1004,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     else:
                         b = boundary_at.get(end, Boundary(3, "line_fallback"))
                         boundary_cost = TIER_PENALTY.get(b.tier, 1.5) * 0.12
-                    if cuts_inside_small_function(end):
+                    if cuts_inside_small_function[end]:
                         boundary_cost += 4.0
                     cost = previous_costs[start] + size_cost + boundary_cost
                     if cost < current_costs[end]:
@@ -1056,7 +1056,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 else:
                     b = boundary_at.get(end, Boundary(3, "line_fallback"))
                     boundary_cost = TIER_PENALTY.get(b.tier, 1.5)
-                if cuts_inside_small_function(end):
+                if cuts_inside_small_function[end]:
                     boundary_cost += 4.0
                 if lc > max_lines:
                     boundary_cost += ((lc / max_lines) - 1.0) ** 2 * 10.0
