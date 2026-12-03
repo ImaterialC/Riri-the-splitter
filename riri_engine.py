@@ -1866,7 +1866,34 @@ COMPACT_MANIFEST_START = "<!-- RIRI_COMPACT_MANIFEST"
 COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 def _compact_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Return the compact machine-only data required by Verify/Join/cache/Clean."""
+    """Return the machine-only data required by Verify/Join/cache/Clean."""
+    if manifest.get("_legacy_embedded_metadata"):
+        # Keep the exact pre-migration schema so old Compact INDEX.md files
+        # can still pass Verify/Join/Clean without a rewrite.
+        legacy = {
+            key: manifest[key]
+            for key in (
+                "tool_id", "manifest_version", "tool_version", "extended_output",
+                "created_at", "source_relative_path", "source_name", "source_sha256",
+                "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
+                "bom_hex", "newline_types", "parser", "parse_status", "parse_message",
+                "config", "config_signature", "warnings", "reconstruction_sha256",
+                "reconstruction_verified",
+            ) if key in manifest
+        }
+        legacy["symbols"] = [
+            {key: symbol.get(key) for key in ("name", "qualified_name", "kind", "start_line", "end_line")}
+            for symbol in manifest.get("symbols", [])
+            if symbol.get("kind") in {"class", "function", "async_function"}
+        ]
+        legacy["parts"] = [
+            {key: part.get(key) for key in (
+                "number", "filename", "start_line", "end_line", "start_col", "end_col",
+                "start_byte", "end_byte", "line_count", "raw_bytes", "est_tokens",
+                "cut_before", "cut_after", "sha256", "context_filename", "context_sha256",
+            )} for part in manifest["parts"]
+        ]
+        return legacy
     minimal = {
         key: manifest[key]
         for key in (

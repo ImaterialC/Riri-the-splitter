@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -492,6 +493,8 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue((part_dir / "INDEX.md").is_file())
             self.assertFalse((part_dir / "manifest.json").exists())
             self.assertFalse((part_dir / "README_AI.md").exists())
+            integrity_path = part_dir / riri_engine.COMPACT_METADATA
+            self.assertTrue(integrity_path.is_file())
             self.assertEqual(list(part_dir.glob("*.context.md")), [])
             part_files = sorted(part_dir.glob("*.py"))
             self.assertGreaterEqual(len(part_files), 2)
@@ -503,6 +506,9 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn(riri_engine.sha256_bytes(original), index)
             self.assertIn("## Symbol jump map", index)
             self.assertIn("item_0", index)
+            self.assertNotIn(riri_engine.COMPACT_MANIFEST_START, index)
+            self.assertIn("Machine integrity data", index)
+            self.assertNotIn('"symbols":', index)
             for item in manifest["parts"]:
                 self.assertIn(item["sha256"], index)
 
@@ -544,11 +550,36 @@ class EngineWorkflowTests(unittest.TestCase):
                 0,
             )
             part_dir = next(output.glob("*_part"))
-            index_path = part_dir / "INDEX.md"
-            index_path.write_text("<!-- RIRI_COMPACT_MANIFEST\n{broken}\nRIRI_COMPACT_MANIFEST_END -->\n", encoding="utf-8")
+            integrity_path = part_dir / riri_engine.COMPACT_METADATA
+            integrity_path.write_text("{broken}\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 riri_engine.load_part_manifest(part_dir)
 
+
+    def test_legacy_embedded_compact_index_remains_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "legacy.py"
+            output = base / "generated"
+            source.write_text("".join(f"def item_{i}():\n    return {i}\n\n" for i in range(12)), encoding="utf-8")
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "4", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            manifest = riri_engine.load_part_manifest(part_dir)
+            payload = json.dumps(
+                riri_engine._compact_manifest_payload(manifest),
+                ensure_ascii=False, separators=(",", ":"),
+            )
+            index = riri_engine.render_compact_source_index({**manifest, "_legacy_embedded_metadata": True})
+            (part_dir / riri_engine.COMPACT_METADATA).unlink()
+            (part_dir / "INDEX.md").write_text(index, encoding="utf-8")
+            loaded = riri_engine.load_part_manifest(part_dir)
+            self.assertTrue(loaded.get("_legacy_embedded_metadata"))
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
         for extended in (False, True):
