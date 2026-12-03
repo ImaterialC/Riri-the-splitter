@@ -170,11 +170,14 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         }
         minimum_parts = max(required.values())
         drivers = [name for name, count in required.items() if count == minimum_parts]
-        relaxed_required = {
-            "lines": ceil_parts(lines, soft_max_lines),
-            "size": required["size"],
-            "tokens": required["tokens"],
-        }
+        relaxed_required = (
+            dict(required)
+            if exact_parts else {
+                "lines": ceil_parts(lines, soft_max_lines),
+                "size": required["size"],
+                "tokens": required["tokens"],
+            }
+        )
         tolerant_minimum_parts = max(relaxed_required.values())
         threshold_triggered = (
             lines >= threshold_lines
@@ -331,6 +334,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         "soft_max_lines": soft_max_lines,
         "line_overshoot_lines": soft_max_lines - max_lines,
         "line_overshoot_percent": engine.SEMANTIC_LINE_OVERSHOOT_PERCENT,
+        "exact_parts_mode": exact_parts,
         "lines": total_lines,
         "tokens": total_tokens,
         "source_bytes": total_bytes,
