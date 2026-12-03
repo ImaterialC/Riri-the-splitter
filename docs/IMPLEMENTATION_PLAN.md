@@ -151,3 +151,17 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Run full CI on the final implementation head `d02ad4a12ed98c8b51f30a993ad4a47f3fa2ba47`; push run [#272](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47113026150) passed on Python 3.10, 3.12, and 3.13.
 
 **Acceptance:** with a 600-line target, a complete structural span may reach 660 lines only when byte/token budgets fit and the chosen segment starts and ends at a structure-aware boundary. A 632-line complete function should remain intact in Maximum budgets mode when the surrounding partition permits; a 1,500-line function still requires internal splitting. Quick Estimate reports the strict-to-tolerant part-count range (including ±), while Exact parts never exceeds the configured line cap.
+
+
+## Phase 11 — Compact project-first dashboard
+
+- [x] Open the GUI in a normal-size window instead of maximizing by default; set a practical minimum size.
+- [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
+- [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
+- [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
+- [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
+- [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
+- [x] Run compile and full unittest CI on Python 3.10, 3.12, and 3.13 (push run [#277](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47115344501) passed).
+- [ ] Physically inspect normal and minimum window sizes, path-field behavior, and tab expansion on Windows 10/11.
+
+**Acceptance:** initial view prioritizes project setup and actions; six primary actions remain recognizable text buttons; Estimate and Activity never consume separate permanent dashboard regions; the user can collapse Details when neither is needed. Linux CI is not a substitute for physical Windows visual verification.
