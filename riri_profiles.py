@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from riri_paths import normalize_path_text
+
 PROFILE_COUNT = 5
 STORE_VERSION = 1
 DEFAULT_PROFILE: dict[str, Any] = {
@@ -14,6 +16,10 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "source": "",
     "output": "",
     "output_is_auto": True,
+    "output_subfolder": ".riri_output",
+    "output_subfolder_enabled": True,
+    "include_subfolders": True,
+    "filter_extensions": True,
     "strategy": "max_budget",
     "target_parts": 4,
     "max_lines": 600,
@@ -77,17 +83,45 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     except (TypeError, ValueError, OverflowError):
         profile["max_file_mb"] = DEFAULT_PROFILE["max_file_mb"]
     profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
-    for key in ("source", "output", "encoding", "extensions", "ignore_patterns"):
+    for key in ("source", "output"):
+        profile[key] = normalize_path_text(profile[key])
+    for key in ("encoding", "extensions", "ignore_patterns", "output_subfolder"):
         profile[key] = str(profile[key] or "")
     profile["encoding"] = profile["encoding"] or "auto"
-    # JSON booleans are expected. Strings such as "false" must not enable
-    # sensitive-file inclusion or force-refresh behavior through truthiness.
-    profile["include_sensitive"] = profile["include_sensitive"] is True
-    profile["force"] = profile["force"] is True
+    profile["output_subfolder"] = profile["output_subfolder"] or ".riri_output"
+
+    # Migrate profiles created before output-root and output-subfolder were
+    # separate controls. Auto-generated ".riri_output" roots become parent +
+    # enabled subfolder; manually selected roots remain direct output roots.
+    has_new_output_settings = (
+        isinstance(value, dict)
+        and "output_subfolder_enabled" in value
+    )
     auto_flag = value.get("output_is_auto") if isinstance(value, dict) else None
     profile["output_is_auto"] = (
         auto_flag if isinstance(auto_flag, bool) else not bool(profile["output"])
     )
+    if not has_new_output_settings:
+        old_output = Path(profile["output"]) if profile["output"] else None
+        if (
+            profile["output_is_auto"]
+            and old_output is not None
+            and old_output.name.lower() == ".riri_output"
+        ):
+            profile["output"] = normalize_path_text(old_output.parent)
+            profile["output_subfolder"] = old_output.name
+            profile["output_subfolder_enabled"] = True
+        elif old_output is not None:
+            profile["output_subfolder_enabled"] = False
+        else:
+            profile["output_subfolder_enabled"] = True
+    else:
+        profile["output_subfolder_enabled"] = value.get("output_subfolder_enabled") is True
+
+    # Preserve safe defaults when reading older profiles. Only JSON booleans
+    # enable controls; strings such as "false" must never be truthy.
+    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions"):
+        profile[key] = profile[key] is True
     return profile
 
 
