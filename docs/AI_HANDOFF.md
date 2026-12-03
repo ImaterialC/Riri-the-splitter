@@ -59,9 +59,11 @@ Add one profile-persisted checkbox named **Generate extended AI context (V4)**.
 - The compact mode is inspired by V1's uncluttered output, **not** a rollback to V1's unsafe byte handling. In both modes source part files must remain exact original source bytes and retain current verify/join integrity guarantees.
 - The full SHA-256 digests must be visible in the index; do not truncate them to V1's 12–16-character display.
 - Keep the root ownership marker required for safe output ownership/cleanup.
-- Add a profile-persisted **Group multi-file results in subpart** option. It defaults to `true` to preserve the existing layout. When off, place each source's `.parts` directory directly under the selected output root (preserving source-relative nested directories). This is independent from **Use subfolder**, which controls the outer `part/` destination folder.
-- Add a profile-persisted **Create optional .gitignore** option. It defaults to `false`. When enabled, create a minimal `*.parts/` rule at the output root. This is a Git convenience only; it is not required by Split/Verify/Join/Clean. Never overwrite an existing `.gitignore` or modify its contents.
-- For a single-file source, avoid creating a redundant project-level root `INDEX.md`; the per-source `<filename>.parts/INDEX.md` is sufficient.
+- Add a profile-persisted **Group multi-file results in subpart** option. It defaults to `true` to preserve the grouped layout. When off, place each source's `*_part/` directory directly under the effective Output parent (preserving source-relative nested directories). This is independent from **Use subfolder**, which optionally adds a container such as `part/` before the per-source directories.
+- Add a profile-persisted **Create optional .gitignore** option. It defaults to `false`. When enabled, create `*_part/` and legacy `*.parts/` ignore rules at the output parent. This is a Git convenience only; it is not required by Split/Verify/Join/Clean. Never overwrite an existing `.gitignore` or modify its contents.
+- Every eligible source file gets a separate directory named `<source-stem>_part` with no source extension in the directory name. Keep the source extension on the byte-exact part files themselves.
+- For a single-file source, avoid creating a redundant project-level root `INDEX.md`; the per-source `<source-stem>_part/INDEX.md` is sufficient.
+- The Output field is a parent directory selected by the user. It may be the source folder, its parent, or another existing directory for both file and folder input; do not force a different output path based on input kind.
 - For folder scans, keep the project-level root index as the overview of multiple source files.
 - Existing profiles created before this setting must default to extended V4 mode so their existing behavior is preserved.
 
@@ -82,14 +84,14 @@ Tooltips explain effect and risk, not just repeat the control label. In particul
 
 ## 3. Output layout contract
 
-The **Output folder** is the destination parent. When **Use subfolder** is checked, the default child name is `part`; when unchecked, results are written directly into the selected Output folder. Turning the option off never disables Split. For single-file input, the source's own parent folder is a valid direct output destination. For folder input, choose an output folder outside the source folder.
+The **Output folder** is the destination parent for both file and folder input. When **Use subfolder** is checked, the default child name is `part`; when unchecked, Riri writes each per-source `*_part/` directory directly under the selected Output parent. Turning the option off never disables Split. The user-selected Output may be the source folder, its parent, or another existing directory. Riri must not reject a valid selection just because source and output paths overlap. When Output is also the scan folder, exclude only verified Riri-owned `*_part/` directories and Riri-generated root metadata from subsequent scans.
 
 ### Single source file
 
 ```text
 output/
 ├── .ai-code-splitter-root.json   # Clean Output ownership/safety marker
-└── misora.py.parts/
+└── misora_part/
     ├── misora_part_001_....py
     ├── misora_part_002_....py
     └── INDEX.md                  # source SHA-256 + each part SHA-256 and map
@@ -97,29 +99,29 @@ output/
 
 ### Multiple files from a folder scan
 
-When the folder scan has more than one candidate source file, place per-source `.parts` directories under `subpart/` only when **Group multi-file results in subpart** is enabled. When it is off, write them directly beneath the output root. Keep the project overview at the output root in either mode: The following tree shows the grouping-enabled layout; with grouping disabled, the per-source folders move one level up and the project index records those direct paths.
+When the folder scan has more than one candidate source file, place per-source `*_part/` directories under `subpart/` only when **Group multi-file results in subpart** is enabled. When it is off, write them directly beneath the effective output parent. Keep the project overview at the output parent in either mode. The following tree shows the grouping-enabled layout; with grouping disabled, the per-source folders move one level up and the project index records those direct paths.
 
 ```text
 output/
 ├── .ai-code-splitter-root.json
 ├── INDEX.md                      # project overview; paths point into subpart/
 └── subpart/
-    ├── alpha.py.parts/
+    ├── alpha_part/
     │   └── INDEX.md              # per-source index (required)
     └── nested/
-        └── beta.py.parts/
+        └── beta_part/
             └── INDEX.md          # per-source index (required)
 ```
 
 There are only two index roles:
-- **Per-source `.parts/INDEX.md`** is mandatory for every generated source-part directory. It contains the source and part hashes, line/range map, and embedded integrity metadata needed by Verify/Join/cache/Clean.
+- **Per-source `*_part/INDEX.md`** is mandatory for every generated source-part directory. It contains the source and part hashes, line/range map, and embedded integrity metadata needed by Verify/Join/cache/Clean. Existing legacy `*.parts/` folders remain supported.
 - **Output-root `INDEX.md`** is a project overview for multi-file folder scans. It lists each source's relative result path. It is not duplicated inside `subpart/`; that container has no separate index.
 
-A single-file run or a folder scan with only one candidate file does not receive a redundant project-level root index. `.gitignore` is created only when its separate opt-in setting is checked; an existing file is preserved. The root ownership marker remains because Clean Output refuses to operate on an unmarked root and removes only validated, tool-owned `.parts` directories.
+A single-file run or a folder scan with only one candidate file does not receive a redundant project-level root index. `.gitignore` is created only when its separate opt-in setting is checked; an existing file is preserved. The root ownership marker remains because Clean Output refuses to operate on an unmarked root and removes only validated, tool-owned `*_part/` directories (plus legacy `*.parts/` directories).
 
 ### Extended V4 per-source directory
 
-When **Generate extended AI context (V4)** is checked, each per-source `.parts` directory also contains concise `*.context.md` notes, `manifest.json`, and `README_AI.md`. Its own `INDEX.md` remains present and includes a full Symbol jump map plus a Cross-part symbols map. Imports and constructor hints are listed once in `README_AI.md`, not repeated in every sidecar. Sidecars focus on enclosing scope, overlapping declarations, limited calls/callers, and bounded neighboring excerpts. The output-root project index, when applicable, is a separate overview rather than a replacement for per-source indexes.
+When **Generate extended AI context (V4)** is checked, each per-source `*_part/` directory also contains concise `*.context.md` notes, `manifest.json`, and `README_AI.md`. Its own `INDEX.md` remains present and includes a full Symbol jump map plus a Cross-part symbols map. Imports and constructor hints are listed once in `README_AI.md`, not repeated in every sidecar. Sidecars focus on enclosing scope, overlapping declarations, limited calls/callers, and bounded neighboring excerpts. The output-root project index, when applicable, is a separate overview rather than a replacement for per-source indexes.
 ### R5 — Hybrid V1/V4 navigation and context
 
 - Include each parsed class/function/async-function in the per-source Symbol jump map in both Compact and Extended indexes.
