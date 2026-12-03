@@ -58,6 +58,14 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         raise ValueError("Maximum file size must be a finite, non-negative number.")
     max_file_bytes = max_file_mb * 1024 * 1024 if max_file_mb > 0 else 0
     paths: list[Path] = []
+    output_scan_exclusion: Path | None = None
+    if source_path.is_dir():
+        try:
+            output_relative = output_path.relative_to(source_path)
+            if output_relative.parts:
+                output_scan_exclusion = source_path / output_relative.parts[0]
+        except ValueError:
+            pass
 
     if source_path.is_file():
         paths = [source_path]
@@ -69,22 +77,28 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             kept = []
             for name in directories:
                 child = current_path / name
-                if child.is_symlink():
+                if child.is_symlink() or engine._is_junction(child):
                     continue
                 relative = str(child.relative_to(source_path))
                 child_resolved = child.resolve()
+                output_excluded = (
+                    child_resolved == output_path
+                    or (
+                        output_scan_exclusion is not None
+                        and child_resolved == output_scan_exclusion.resolve()
+                    )
+                )
                 ignored = (
                     name in engine.DEFAULT_IGNORED_DIRS
                     or any(fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns)
-                    or child_resolved == output_path
-                    or output_path in child_resolved.parents
+                    or output_excluded
                 )
                 if not ignored:
                     kept.append(name)
             directories[:] = kept
             for filename in filenames:
                 candidate = current_path / filename
-                if candidate.is_symlink():
+                if candidate.is_symlink() or engine._is_junction(candidate):
                     continue
                 if filter_extensions and candidate.suffix.lower() not in extensions:
                     continue
@@ -92,7 +106,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 if any(fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns):
                     continue
                 candidate_resolved = candidate.resolve()
-                if candidate_resolved == output_path or output_path in candidate_resolved.parents:
+                if candidate_resolved == output_path:
                     continue
                 paths.append(candidate)
     else:

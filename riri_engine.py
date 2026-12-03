@@ -15,6 +15,7 @@ full compiler-grade parsers.
 from __future__ import annotations
 
 import argparse
+from array import array
 import ast
 import fnmatch
 import hashlib
@@ -53,6 +54,9 @@ DEFAULT_THRESHOLD_BYTES = 32 * 1024
 DEFAULT_CONTEXT_LINES = 12
 DEFAULT_MAX_FILE_MB = 128
 SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
+MAX_EXACT_DP_CELLS = 8_000_000
+MAX_EXACT_DP_TRANSITIONS = 30_000_000
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -71,10 +75,13 @@ DEFAULT_IGNORED_DIRS = {
 }
 
 SENSITIVE_NAMES = {
-    ".env", ".env.local", ".env.production", ".npmrc", ".pypirc", "id_rsa",
-    "id_ed25519", "credentials", "credentials.json", "secrets.json",
-    "service-account.json", "kubeconfig", "known_hosts",
+    ".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
+    "_netrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa",
+    "credentials", "credentials.json", "secrets.json", "service-account.json",
+    "application_default_credentials.json", "kubeconfig", "known_hosts",
+    "authorized_keys", "token.json", "access_tokens.db",
 }
+SENSITIVE_DIR_NAMES = {".docker", ".aws", ".azure", ".kube", ".ssh", ".gnupg"}
 SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
 SECRET_PATTERNS = [
     re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\b\s*[:=]\s*(['\"])[^'\"\r\n]{8,}\2"),
@@ -166,6 +173,15 @@ class Analysis:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    """Hash a file incrementally so verification does not load it all into RAM."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def utc_now() -> str:
@@ -829,101 +845,39 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
     if n == 0:
         return []
     if target_parts is not None:
-        if target_parts < 2:
-            raise ValueError("target_parts must be at least 2")
-        if target_parts > n:
-            raise RuntimeError(f"Cannot create {target_parts} non-empty parts from only {n} split atoms.")
-
-    # Prefix sums make byte/token checks O(1).
-    pbytes = [0]
-    ptokens = [0]
-    for atom in atoms:
-        pbytes.append(pbytes[-1] + len(atom.data))
-        ptokens.append(ptokens[-1] + atom.token_estimate)
-    total_lines = max(1, atoms[-1].line_end - atoms[0].line_start + 1)
-    total_bytes = max(1, pbytes[-1])
-    total_tokens = max(1, ptokens[-1])
-
-    atom_at_line: dict[int, int] = {}
-    for i, atom in enumerate(atoms):
-        if atom.col_start == 1:
-            atom_at_line.setdefault(atom.line_start, i)
-
-    boundary_at: dict[int, Boundary] = {}
-    for i in range(1, n):
-        prev, cur = atoms[i - 1], atoms[i]
-        tier = 4 if prev.line_start == cur.line_start else 3
-        kind = "inside_line_fallback" if tier == 4 else "line_fallback"
-        boundary_at[i] = Boundary(tier, kind, [])
-    for line_no, boundary in analysis.boundaries.items():
-        atom_index = atom_at_line.get(line_no)
-        if atom_index is not None and atom_index > 0:
-            current = boundary_at.get(atom_index)
-            if current is None or boundary.tier < current.tier:
-                boundary_at[atom_index] = boundary
-            elif current and boundary.tier == current.tier:
-                current.symbols = sorted(set(current.symbols + boundary.symbols))
-                current.kind += "+" + boundary.kind
-
-    def segment_metrics(start: int, end: int) -> tuple[int, int, int]:
-        end_atom = atoms[end - 1]
-        lines_count = end_atom.line_end - atoms[start].line_start + 1
-        byte_count = pbytes[end] - pbytes[start]
-        token_count = ptokens[end] - ptokens[start]
-        return lines_count, byte_count, token_count
-
-    soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
-
-    def semantic_edge(index: int) -> bool:
-        if index in {0, n}:
-            return True
-        boundary = boundary_at.get(index)
-        return boundary is not None and boundary.tier <= 1
-
-    def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
-        lc, bc, tc = segment_metrics(start, end)
-        if bc > max_bytes or tc > max_tokens:
-            return False
-        if lc <= max_lines:
-            return True
-        return (
-            allow_semantic_overrun
-            and lc <= soft_max_lines
-            and semantic_edge(start)
-            and semantic_edge(end)
-        )
-
-    def cuts_inside_small_function(index: int) -> bool:
-        if index <= 0 or index >= n:
-            return False
-        line = atoms[index].line_start
-        return any(
-            scope.get("kind") == "function"
-            and int(scope.get("start_line", 0)) < line <= int(scope.get("end_line", 0))
-            and int(scope.get("end_line", 0)) - int(scope.get("start_line", 0)) + 1 <= soft_max_lines
-            for scope in analysis.scopes
-        )
-
-    if target_parts is not None:
-        # Exact-count DP: dp[k][j] is the least-cost way to cover atoms [0:j]
-        # with exactly k non-empty chunks. Chunk size is balanced across the
-        # three budgets, while semantic boundary quality remains a preference.
+        # Keep only two floating-point cost rows. Backpointers use a compact
+        # signed-int array, with explicit memory and work ceilings for large
+        # or accidental Exact Parts requests.
+        width = n + 1
+        cell_count = (target_parts + 1) * width
+        if cell_count > MAX_EXACT_DP_CELLS:
+            raise RuntimeError(
+                f"Exact-partition planning would require {cell_count:,} backpointer cells; "
+                f"the safe limit is {MAX_EXACT_DP_CELLS:,}. Reduce the requested parts or split the source first."
+            )
         inf = float("inf")
-        dp = [[inf] * (n + 1) for _ in range(target_parts + 1)]
-        prev = [[-1] * (n + 1) for _ in range(target_parts + 1)]
-        dp[0][0] = 0.0
+        backtrack = array("i", [-1]) * cell_count
+        previous_costs = [inf] * width
+        previous_costs[0] = 0.0
         target_lines = total_lines / target_parts
         target_bytes = total_bytes / target_parts
         target_tokens = total_tokens / target_parts
+        transitions = 0
         for part_no in range(1, target_parts + 1):
+            current_costs = [inf] * width
             min_end = part_no
             max_end = n - (target_parts - part_no)
             for end in range(min_end, max_end + 1):
                 for start in range(end - 1, part_no - 2, -1):
-                    if dp[part_no - 1][start] == inf:
+                    transitions += 1
+                    if transitions > MAX_EXACT_DP_TRANSITIONS:
+                        raise RuntimeError(
+                            "Exact-partition planning exceeded its safe work limit. "
+                            "Use fewer requested parts, lower the source size, or increase a budget."
+                        )
+                    if previous_costs[start] == inf:
                         continue
                     if not within_budgets(start, end, allow_semantic_overrun=False):
-                        # Starts are visited right-to-left; earlier starts only enlarge the segment.
                         break
                     lc, bc, tc = segment_metrics(start, end)
                     ratios = (lc / target_lines, bc / target_bytes, tc / target_tokens)
@@ -935,11 +889,12 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                         boundary_cost = TIER_PENALTY.get(b.tier, 1.5) * 0.12
                     if cuts_inside_small_function(end):
                         boundary_cost += 4.0
-                    cost = dp[part_no - 1][start] + size_cost + boundary_cost
-                    if cost < dp[part_no][end]:
-                        dp[part_no][end] = cost
-                        prev[part_no][end] = start
-        if prev[target_parts][n] < 0:
+                    cost = previous_costs[start] + size_cost + boundary_cost
+                    if cost < current_costs[end]:
+                        current_costs[end] = cost
+                        backtrack[part_no * width + end] = start
+            previous_costs = current_costs
+        if backtrack[target_parts * width + n] < 0:
             raise RuntimeError(
                 f"Cannot create exactly {target_parts} parts within the current line/byte/token budgets. "
                 "Increase a budget or request fewer parts."
@@ -948,7 +903,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         cursor = n
         part_no = target_parts
         while part_no > 0:
-            start = prev[part_no][cursor]
+            start = backtrack[part_no * width + cursor]
             if start < 0 or start >= cursor:
                 raise RuntimeError("Exact-partition reconstruction failed.")
             ranges.append((start, cursor))
@@ -1115,6 +1070,8 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
 
 def _load_json(path: Path) -> Optional[dict[str, Any]]:
     try:
+        if path.stat().st_size > MAX_MANIFEST_BYTES:
+            return None
         obj = json.loads(path.read_text(encoding="utf-8"))
         return obj if isinstance(obj, dict) else None
     except (OSError, ValueError, UnicodeError):
@@ -1193,8 +1150,26 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+def _atomic_write_new(path: Path, data: bytes) -> None:
+    """Create a new file without replacing an existing user file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _owned_part_dir(path: Path) -> bool:
-    if not path.is_dir() or path.is_symlink():
+    if not path.is_dir() or path.is_symlink() or _is_junction(path):
         return False
     try:
         manifest = load_part_manifest(path)
@@ -1204,6 +1179,8 @@ def _owned_part_dir(path: Path) -> bool:
 
 
 def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
+    if _contains_reparse_point(dest):
+        return True, ["contains a symbolic link or junction"]
     try:
         manifest = load_part_manifest(dest)
     except (OSError, ValueError, RuntimeError):
@@ -1218,13 +1195,13 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
             fname = _safe_manifest_filename(item.get("filename"))
             expected.add(fname)
             fp = dest / fname
-            if not fp.is_file() or sha256_bytes(fp.read_bytes()) != item.get("sha256"):
+            if not fp.is_file() or fp.is_symlink() or _is_junction(fp) or sha256_file(fp) != item.get("sha256"):
                 changed.append(fname)
             if extended:
                 cname = _safe_manifest_filename(item.get("context_filename"))
                 expected.add(cname)
                 cp = dest / cname
-                if not cp.is_file() or sha256_bytes(cp.read_bytes()) != item.get("context_sha256"):
+                if not cp.is_file() or cp.is_symlink() or _is_junction(cp) or sha256_file(cp) != item.get("context_sha256"):
                     changed.append(cname)
         except (RuntimeError, OSError):
             return True, ["unsafe manifest path or unreadable generated file"]
@@ -1297,8 +1274,15 @@ def _source_part_dir(
 
 
 def _looks_sensitive(path: Path) -> bool:
-    name = path.name.lower()
-    return name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.lower() in SENSITIVE_SUFFIXES
+    """Recognize well-known credential files and credential-store directories."""
+    name = path.name.casefold()
+    parts = {part.casefold() for part in path.parts}
+    if name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.casefold() in SENSITIVE_SUFFIXES:
+        return True
+    if parts.intersection(SENSITIVE_DIR_NAMES):
+        return True
+    normalized = "/".join(part.casefold() for part in path.parts)
+    return normalized.endswith(".config/gcloud/application_default_credentials.json")
 
 
 def _secret_warning_count(text: str) -> int:
@@ -1334,11 +1318,11 @@ def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> b
             return False
         try:
             part_path = part_dir / _safe_manifest_filename(item.get("filename"))
-            if not part_path.is_file() or sha256_bytes(part_path.read_bytes()) != item.get("sha256"):
+            if not part_path.is_file() or part_path.is_symlink() or _is_junction(part_path) or sha256_file(part_path) != item.get("sha256"):
                 return False
             if extended:
                 context_path = part_dir / _safe_manifest_filename(item.get("context_filename"))
-                if not context_path.is_file() or sha256_bytes(context_path.read_bytes()) != item.get("context_sha256"):
+                if not context_path.is_file() or context_path.is_symlink() or _is_junction(context_path) or sha256_file(context_path) != item.get("context_sha256"):
                     return False
         except (RuntimeError, OSError):
             return False
@@ -1376,13 +1360,13 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
             fname = _safe_manifest_filename(item.get("filename"))
             expected.add(fname)
             part_path = part_dir / fname
-            if not part_path.is_file() or sha256_bytes(part_path.read_bytes()) != item.get("sha256"):
+            if not part_path.is_file() or part_path.is_symlink() or _is_junction(part_path) or sha256_file(part_path) != item.get("sha256"):
                 return "Old parts contain user edits or missing files; stale output left untouched."
             if extended:
                 cname = _safe_manifest_filename(item.get("context_filename"))
                 expected.add(cname)
                 context_path = part_dir / cname
-                if not context_path.is_file() or sha256_bytes(context_path.read_bytes()) != item.get("context_sha256"):
+                if not context_path.is_file() or context_path.is_symlink() or _is_junction(context_path) or sha256_file(context_path) != item.get("context_sha256"):
                     return "Old context sidecars contain user edits or missing files; stale output left untouched."
         except (RuntimeError, OSError):
             return "Manifest contains unsafe names or unreadable files; output left untouched."
@@ -1469,10 +1453,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
     secret_count = _secret_warning_count(text)
-    stage = part_dir.with_name(part_dir.name + f".tmp-{uuid.uuid4().hex[:8]}")
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True)
+    part_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=part_dir.name + ".tmp-", dir=str(part_dir.parent)))
     parts: list[Part] = []
     manifest_parts: list[dict[str, Any]] = []
     try:
@@ -1791,7 +1773,50 @@ def _is_generated_root_artifact(path: Path) -> bool:
 
 def _is_interrupted_part_stage(name: str) -> bool:
     """Recognize an interrupted staging directory without matching user folders."""
-    return bool(re.search(r"(?:_part|\.parts)\.tmp-[0-9a-f]{8}$", name, flags=re.IGNORECASE))
+    return bool(re.search(r"(?:_part|\.parts)\.tmp-[A-Za-z0-9_-]{8,}$", name, flags=re.IGNORECASE))
+
+
+def _is_junction(path: Path) -> bool:
+    """Detect Windows junctions/reparse directories across supported Python versions."""
+    checker = getattr(path, "is_junction", None)
+    if callable(checker):
+        try:
+            return bool(checker())
+        except OSError:
+            return True
+    if os.name != "nt":
+        return False
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if not (getattr(info, "st_file_attributes", 0) & reparse_flag):
+        return False
+    symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+    return getattr(info, "st_reparse_tag", None) != symlink_tag
+
+
+def _contains_reparse_point(root: Path) -> bool:
+    """Return true when a tree contains a symlink or junction; never descend into one."""
+    if root.is_symlink() or _is_junction(root):
+        return True
+    for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+        kept = []
+        for name in directories:
+            child = current_path / name
+            if child.is_symlink() or _is_junction(child):
+                return True
+            kept.append(name)
+        directories[:] = kept
+        for name in filenames:
+            child = current_path / name
+            if child.is_symlink() or _is_junction(child):
+                return True
+    return False
 
 
 def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -> tuple[list[Path], Path]:
@@ -1817,13 +1842,15 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
         kept = []
         for dirname in dirnames:
             dpath = cur / dirname
+            if dpath.is_symlink() or _is_junction(dpath):
+                continue
             if (
                 dirname in DEFAULT_IGNORED_DIRS
                 or dpath.resolve() == output_resolved
                 or (output_scan_exclusion is not None and dpath.resolve() == output_scan_exclusion.resolve())
             ):
                 continue
-            if dpath.is_symlink() or _owned_part_dir(dpath) or _is_interrupted_part_stage(dirname):
+            if _owned_part_dir(dpath) or _is_interrupted_part_stage(dirname):
                 continue
             if any(fnmatch.fnmatch(str(dpath.relative_to(target)), pat) or fnmatch.fnmatch(dirname, pat) for pat in ignored_patterns):
                 continue
@@ -1831,7 +1858,7 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
         dirnames[:] = kept
         for filename in filenames:
             path = cur / filename
-            if path.is_symlink() or path.resolve() == output_resolved or _is_generated_root_artifact(path):
+            if path.is_symlink() or _is_junction(path) or path.resolve() == output_resolved or _is_generated_root_artifact(path):
                 continue
             rel = str(path.relative_to(target))
             if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(filename, pat) for pat in ignored_patterns):
@@ -1847,21 +1874,6 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
 
 
 def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
-    index_path = root / INDEX_MD
-    if index_path.exists():
-        try:
-            existing = index_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            existing = ""
-        if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" not in existing:
-            index_path = root / "AI_SPLIT_INDEX.generated.md"
-            if index_path.exists():
-                try:
-                    generated_existing = index_path.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
-                    generated_existing = ""
-                if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" not in generated_existing:
-                    index_path = root / f"AI_SPLIT_INDEX.generated-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
     lines = ["<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->", "# Riri Splitter — project index", "", f"Generated: {utc_now()}", "", "| Status | Source | Parts | Output / reason |", "|---|---|---:|---|"]
     for r in results:
         status = r.get("status", "unknown")
@@ -1876,7 +1888,43 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
             output = r.get("reason", "")
         lines.append(f"| {status} | `{src}` | {r.get('parts', 0)} | `{output}` |")
     lines.append("")
-    _atomic_write(index_path, "\n".join(lines).encode("utf-8"))
+    payload = "\n".join(lines).encode("utf-8")
+    index_path = root / INDEX_MD
+    if not index_path.exists():
+        try:
+            _atomic_write_new(index_path, payload)
+            return
+        except FileExistsError:
+            pass
+    else:
+        try:
+            existing = index_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            existing = ""
+        if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
+            _atomic_write(index_path, payload)
+            return
+
+    fallback = root / "AI_SPLIT_INDEX.generated.md"
+    if fallback.exists():
+        try:
+            existing = fallback.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            existing = ""
+        if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in existing:
+            _atomic_write(fallback, payload)
+            return
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for suffix in range(10000):
+        extra = f"-{suffix}" if suffix else ""
+        candidate = root / f"AI_SPLIT_INDEX.generated-{stamp}{extra}.md"
+        try:
+            _atomic_write_new(candidate, payload)
+            return
+        except FileExistsError:
+            continue
+    raise RuntimeError("Could not allocate a unique generated project-index filename.")
 
 
 def cmd_split(args: argparse.Namespace) -> int:
@@ -1952,6 +2000,14 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
     if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
         raise RuntimeError("Part metadata has an invalid source SHA-256.")
+    if not isinstance(manifest.get("reconstruction_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["reconstruction_sha256"]):
+        raise RuntimeError("Part metadata has an invalid reconstruction SHA-256.")
+    if manifest.get("reconstruction_verified") is not True:
+        raise RuntimeError("Part metadata does not declare a verified reconstruction.")
+    if not isinstance(manifest.get("reconstruction_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["reconstruction_sha256"]):
+        raise RuntimeError("Part metadata has an invalid reconstruction SHA-256.")
+    if manifest.get("reconstruction_verified") is not True:
+        raise RuntimeError("Part metadata does not declare a verified reconstruction.")
     parts = manifest.get("parts")
     if not isinstance(parts, list) or not parts or len(parts) > 100000:
         raise RuntimeError("Part metadata has an invalid or excessive part list.")
@@ -1974,19 +2030,28 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
 
 
 def load_part_manifest(part_dir: Path) -> dict[str, Any]:
-    if not part_dir.is_dir() or part_dir.is_symlink():
-        raise FileNotFoundError(f"Part directory not found: {part_dir}")
+    if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
+        raise FileNotFoundError(f"Part directory not found or is a reparse point: {part_dir}")
     manifest_path = part_dir / SOURCE_MANIFEST
     if manifest_path.is_file():
+        if manifest_path.is_symlink() or _is_junction(manifest_path):
+            raise RuntimeError(f"Refusing reparse-point manifest: {manifest_path}")
+        try:
+            if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+                raise RuntimeError(f"{SOURCE_MANIFEST} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+        except OSError as exc:
+            raise RuntimeError(f"Could not inspect {SOURCE_MANIFEST}: {exc}") from exc
         manifest = _load_json(manifest_path)
         if not manifest:
-            raise RuntimeError(f"Invalid {SOURCE_MANIFEST}: {manifest_path}")
+            raise RuntimeError(f"Invalid or oversized {SOURCE_MANIFEST}: {manifest_path}")
     else:
         index_path = part_dir / INDEX_MD
         try:
+            if index_path.is_symlink() or _is_junction(index_path):
+                raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
             index_size = index_path.stat().st_size
-            if index_size > 32 * 1024 * 1024:
-                raise RuntimeError("Compact INDEX.md exceeds the 32 MiB safety limit.")
+            if index_size > MAX_MANIFEST_BYTES:
+                raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
             index = index_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
@@ -2017,46 +2082,63 @@ def cmd_verify(args: argparse.Namespace) -> int:
     try:
         manifest = load_part_manifest(part_dir)
         extended = manifest.get("extended_output", True) is True
-        chunks: list[bytes] = []
         problems: list[str] = []
         expected_files = {INDEX_MD}
         if extended:
             expected_files.update({SOURCE_MANIFEST, README_AI})
+        reconstruction_hash = hashlib.sha256()
         for item in manifest["parts"]:
             path = part_dir / _safe_manifest_filename(item.get("filename"))
             expected_files.add(path.name)
-            if not path.is_file():
-                problems.append(f"Missing part: {path.name}")
+            if path.is_symlink() or _is_junction(path) or not path.is_file():
+                problems.append(f"Missing or unsafe part file: {path.name}")
                 continue
-            data = path.read_bytes()
-            if sha256_bytes(data) != item["sha256"]:
+            part_hash = hashlib.sha256()
+            try:
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        part_hash.update(chunk)
+                        reconstruction_hash.update(chunk)
+            except OSError as exc:
+                problems.append(f"Could not read part {path.name}: {exc}")
+                continue
+            if part_hash.hexdigest() != item["sha256"]:
                 problems.append(f"Hash mismatch: {path.name}")
-            chunks.append(data)
             if extended:
                 context = part_dir / _safe_manifest_filename(item.get("context_filename"))
                 expected_files.add(context.name)
-                if not context.is_file():
-                    problems.append(f"Missing context sidecar: {context.name}")
+                if context.is_symlink() or _is_junction(context) or not context.is_file():
+                    problems.append(f"Missing or unsafe context sidecar: {context.name}")
                 else:
                     try:
-                        if sha256_bytes(context.read_bytes()) != item.get("context_sha256"):
+                        if sha256_file(context) != item.get("context_sha256"):
                             problems.append(f"Context hash mismatch: {context.name}")
                     except OSError as exc:
                         problems.append(f"Could not read context sidecar {context.name}: {exc}")
         try:
-            index_renderer = render_source_index if extended else render_compact_source_index
-            if (part_dir / INDEX_MD).read_text(encoding="utf-8") != index_renderer(manifest):
+            index_path = part_dir / INDEX_MD
+            if index_path.is_symlink() or _is_junction(index_path):
+                problems.append("INDEX.md is a symbolic link or junction")
+            elif index_path.read_text(encoding="utf-8") != (
+                render_source_index(manifest) if extended else render_compact_source_index(manifest)
+            ):
                 problems.append("INDEX.md differs from generated content")
-            if extended and (part_dir / README_AI).read_text(encoding="utf-8") != render_ai_readme(manifest):
-                problems.append("README_AI.md differs from generated content")
+            if extended:
+                readme_path = part_dir / README_AI
+                if readme_path.is_symlink() or _is_junction(readme_path):
+                    problems.append("README_AI.md is a symbolic link or junction")
+                elif readme_path.read_text(encoding="utf-8") != render_ai_readme(manifest):
+                    problems.append("README_AI.md differs from generated content")
         except (OSError, UnicodeError):
             problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
         actual_files = {p.name for p in part_dir.iterdir()}
         problems.extend(f"Unexpected file or directory in part directory: {name}" for name in sorted(actual_files - expected_files))
         problems.extend(f"Missing generated file: {name}" for name in sorted(expected_files - actual_files))
-        digest = sha256_bytes(b"".join(chunks))
+        digest = reconstruction_hash.hexdigest()
         if digest != manifest["source_sha256"]:
             problems.append("Reconstructed SHA-256 differs from original source SHA-256")
+        if digest != manifest["reconstruction_sha256"]:
+            problems.append("Reconstructed SHA-256 differs from the recorded reconstruction SHA-256")
         if problems:
             print("[FAIL] Verification failed:")
             for problem in problems:
@@ -2071,60 +2153,113 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 
-
 def cmd_join(args: argparse.Namespace) -> int:
     part_dir = Path(args.part_dir).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
+    temp_path: Path | None = None
     try:
         if output == part_dir or part_dir in output.parents:
             raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
-        manifest = load_part_manifest(part_dir)
-        chunks = []
-        changed = []
-        for item in manifest["parts"]:
-            path = part_dir / _safe_manifest_filename(item.get("filename"))
-            if not path.is_file():
-                raise FileNotFoundError(f"Missing part: {path.name}")
-            data = path.read_bytes()
-            if sha256_bytes(data) != item["sha256"]:
-                changed.append(path.name)
-            chunks.append(data)
-        if changed and not args.allow_modified:
-            raise RuntimeError("Parts have been modified: " + ", ".join(changed) + ". Use --allow-modified only if edits are intentional.")
-        rebuilt = b"".join(chunks)
-        if not changed and sha256_bytes(rebuilt) != manifest["source_sha256"]:
-            raise RuntimeError("Join integrity check failed: source SHA mismatch.")
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"Output already exists: {output}; use --overwrite.")
-        _atomic_write(output, rebuilt)
-        print(f"[OK] Joined {len(chunks)} parts to {output}")
+        manifest = load_part_manifest(part_dir)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
+        temp_path = Path(temp_name)
+        reconstruction_hash = hashlib.sha256()
+        changed: list[str] = []
+        try:
+            with os.fdopen(fd, "wb") as destination:
+                for item in manifest["parts"]:
+                    path = part_dir / _safe_manifest_filename(item.get("filename"))
+                    if path.is_symlink() or _is_junction(path) or not path.is_file():
+                        raise FileNotFoundError(f"Missing or unsafe part: {path.name}")
+                    part_hash = hashlib.sha256()
+                    with path.open("rb") as source_handle:
+                        for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
+                            destination.write(chunk)
+                            part_hash.update(chunk)
+                            reconstruction_hash.update(chunk)
+                    if part_hash.hexdigest() != item["sha256"]:
+                        changed.append(path.name)
+                destination.flush()
+                os.fsync(destination.fileno())
+            if changed and not args.allow_modified:
+                preview = ", ".join(changed[:10])
+                suffix = f" (+{len(changed) - 10} more)" if len(changed) > 10 else ""
+                raise RuntimeError(
+                    "Parts have been modified: " + preview + suffix +
+                    ". Use --allow-modified only if edits are intentional."
+                )
+            if not changed:
+                digest = reconstruction_hash.hexdigest()
+                if digest != manifest["source_sha256"]:
+                    raise RuntimeError("Join integrity check failed: source SHA mismatch.")
+                if digest != manifest["reconstruction_sha256"]:
+                    raise RuntimeError("Join integrity check failed: recorded reconstruction SHA mismatch.")
+                index_path = part_dir / INDEX_MD
+                if index_path.is_symlink() or _is_junction(index_path):
+                    raise RuntimeError("Join integrity check failed: INDEX.md is a symbolic link or junction.")
+                index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
+                if index_path.read_text(encoding="utf-8") != index_renderer(manifest):
+                    raise RuntimeError("Join integrity check failed: INDEX.md differs from the manifest.")
+                if manifest.get("extended_output", True):
+                    readme_path = part_dir / README_AI
+                    if readme_path.is_symlink() or _is_junction(readme_path):
+                        raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
+                    if readme_path.read_text(encoding="utf-8") != render_ai_readme(manifest):
+                        raise RuntimeError("Join integrity check failed: README_AI.md differs from the manifest.")
+            os.replace(temp_path, output)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        print(f"[OK] Joined {len(manifest['parts'])} parts to {output}")
         if changed:
             print(f"[WARN] {len(changed)} part(s) differed from original; output reflects edited part contents.")
         else:
             print(f"[OK] Byte-identical to source SHA-256 {manifest['source_sha256']}")
         return 0
     except Exception as exc:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         print(f"[ERROR] {exc}")
         return 2
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
-    root = Path(args.output_root).expanduser().resolve()
+    requested_root = Path(args.output_root).expanduser()
+    if requested_root.is_symlink() or _is_junction(requested_root):
+        print(f"[ERROR] Refusing to clean a symbolic-link/junction output root: {requested_root}")
+        return 2
+    root = requested_root.resolve()
     if not _is_root_owned(root):
         print(f"[ERROR] Refusing to clean: output root is not marked as tool-owned: {root}")
         return 2
-    owned_dirs = []
-    for current, dirs, _files in os.walk(root, topdown=True):
+    owned_dirs: list[Path] = []
+    for current, dirs, _files in os.walk(root, topdown=True, followlinks=False):
         cur = Path(current)
         for d in list(dirs):
             candidate = cur / d
+            if candidate.is_symlink() or _is_junction(candidate):
+                dirs.remove(d)
+                continue
             is_part_folder = candidate.name.casefold().endswith(("_part", ".parts"))
-            if is_part_folder and not candidate.is_symlink() and _owned_part_dir(candidate):
-                changed, details = _owned_directory_has_manual_changes(candidate)
-                if changed and not args.delete_modified:
-                    print(f"[PRESERVED] {candidate} has manual edits/extra files: {', '.join(details[:5])}")
+            if is_part_folder and _owned_part_dir(candidate):
+                if _contains_reparse_point(candidate):
+                    print(f"[PRESERVED] {candidate} contains a symbolic link or junction")
                 else:
-                    owned_dirs.append(candidate)
+                    changed, details = _owned_directory_has_manual_changes(candidate)
+                    if changed and not args.delete_modified:
+                        print(f"[PRESERVED] {candidate} has manual edits/extra files: {', '.join(details[:5])}")
+                    else:
+                        owned_dirs.append(candidate)
                 dirs.remove(d)
     print(f"[CLEAN] {len(owned_dirs)} tool-owned part directory/directories found under {root}")
     if not args.yes:
@@ -2135,9 +2270,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
     errors = []
     for path in owned_dirs:
         try:
+            if path.is_symlink() or _is_junction(path) or _contains_reparse_point(path):
+                raise RuntimeError("refusing to delete a tree containing a symbolic link or junction")
+            resolved = path.resolve(strict=True)
+            try:
+                resolved.relative_to(root)
+            except ValueError as exc:
+                raise RuntimeError("resolved target is outside the selected output root") from exc
             _rmtree_writable(path)
             print(f"[REMOVED] {path}")
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             errors.append(f"{path}: {exc}")
     if errors:
         for err in errors:
