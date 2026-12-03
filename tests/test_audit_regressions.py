@@ -426,6 +426,15 @@ class AuditRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symbolic link or junction"):
                 riri_engine.scan_source_files(alias, base / "output")
 
+            cli_output = io.StringIO()
+            with contextlib.redirect_stdout(cli_output):
+                cli_code = riri_engine.main([
+                    "split", str(alias), "--output", str(base / "cli-output"),
+                ])
+            self.assertEqual(cli_code, 2)
+            self.assertIn("symbolic link or junction source root", cli_output.getvalue())
+            self.assertFalse((base / "cli-output").exists())
+
             result = riri_engine.split_one(
                 alias, base / "output", base,
                 type("Args", (), {"max_file_mb": 128})(),
@@ -450,6 +459,14 @@ class AuditRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symbolic link or junction"):
                 riri_engine.scan_source_files(alias, base / "output")
 
+            cli_output = io.StringIO()
+            with contextlib.redirect_stdout(cli_output):
+                cli_code = riri_engine.main([
+                    "split", str(alias), "--output", str(base / "cli-output"),
+                ])
+            self.assertEqual(cli_code, 2)
+            self.assertIn("symbolic link or junction source root", cli_output.getvalue())
+            self.assertFalse((base / "cli-output").exists())
             self.assertTrue(secret.is_file())
             self.assertFalse((base / "output").exists())
 

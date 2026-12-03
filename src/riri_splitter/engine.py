@@ -2769,7 +2769,13 @@ def cmd_split(args: argparse.Namespace) -> int:
     part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
     output_artifacts: list[dict[str, Any]] = []
     root_index_path: Path | None = None
-    target = Path(args.target).expanduser().resolve()
+    requested_target = Path(args.target).expanduser().absolute()
+    if requested_target.is_symlink() or _is_junction(requested_target):
+        _emit("Split started", "SPLIT")
+        _emit(f"Refusing a symbolic link or junction source root: {requested_target}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
+    target = requested_target.resolve()
     _emit("Split started", "SPLIT")
     if not target.exists():
         _emit(f"Target does not exist: {target}", "ERROR")
