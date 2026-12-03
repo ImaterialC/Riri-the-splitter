@@ -135,11 +135,37 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
 
 
 def load_store(path: Path | None = None) -> dict[str, Any]:
+    """Load profiles without ever turning a damaged store into an overwrite target.
+
+    A missing file is a normal first-run condition. An unreadable, malformed,
+    or unsupported existing file is different: return safe defaults for this
+    session, but mark the store read-only so GUI auto-save cannot destroy it.
+    """
     target = path or config_path()
+
+    def defaults(*, writable: bool, error: str = "") -> dict[str, Any]:
+        return {
+            "active_profile": 0,
+            "profiles": default_profiles(),
+            "_store_writable": writable,
+            "_store_error": error,
+        }
+
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        raw_text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return defaults(writable=True)
+    except (OSError, UnicodeError) as exc:
+        return defaults(
+            writable=False,
+            error=f"Could not read the existing profile store at {target}: {exc}. "
+                  "The original file was left untouched; profile changes will not be saved.",
+        )
+
+    try:
+        data = json.loads(raw_text)
         if not isinstance(data, dict) or data.get("store_version") != STORE_VERSION:
-            raise ValueError("Unsupported profile store.")
+            raise ValueError("Unsupported profile store schema/version.")
         raw = data.get("profiles")
         if not isinstance(raw, list):
             raise ValueError("Invalid profile list.")
@@ -150,9 +176,18 @@ def load_store(path: Path | None = None) -> dict[str, Any]:
         active = int(data.get("active_profile", 0))
         if not 0 <= active < PROFILE_COUNT:
             active = 0
-        return {"active_profile": active, "profiles": profiles}
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return {"active_profile": 0, "profiles": default_profiles()}
+        return {
+            "active_profile": active,
+            "profiles": profiles,
+            "_store_writable": True,
+            "_store_error": "",
+        }
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        return defaults(
+            writable=False,
+            error=f"The existing profile store at {target} is invalid or unsupported: {exc}. "
+                  "The original file was left untouched; profile changes will not be saved.",
+        )
 
 
 def save_store(data: dict[str, Any], path: Path | None = None) -> Path:

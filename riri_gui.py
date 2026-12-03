@@ -14,8 +14,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
-import riri_engine as engine
-from riri_estimator import estimate_source
+from riri_extensions import SUPPORTED_EXTENSIONS
 from riri_dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
 from riri_profiles import PROFILE_COUNT, load_store, save_store
 from riri_paths import normalize_path_text, resolve_output_path
@@ -25,7 +24,7 @@ from riri_log import format_log_record
 APP_DIR = Path(__file__).resolve().parent
 ENGINE_FILE = APP_DIR / "riri_engine.py"
 MAX_LOG_LINES = 10000
-DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(engine.SUPPORTED_EXTENSIONS))
+DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
 
 
 class ToolTip:
@@ -93,9 +92,14 @@ class RiriDashboard:
         self.root.minsize(700, 430)
 
         self.store = load_store()
+        self.profile_store_writable = self.store.get("_store_writable", True) is True
+        self.profile_store_error = str(self.store.get("_store_error", ""))
         self.profiles = self.store["profiles"]
         self.active_profile = self.store["active_profile"]
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._source_probe_token = 0
+        self._source_probe_after: str | None = None
+        self._source_kind = "missing"
         self.busy = False
         self.output_is_auto = True
         self.loading_profile = False
@@ -146,12 +150,28 @@ class RiriDashboard:
         self._load_profile(self.active_profile)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.update_idletasks()
-        self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
-        if sys.platform == "win32" and not self.drop_target.enabled:
-            self._log(f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}")
+        self.drop_target: WindowsFileDropTarget | None = None
+        # Win32 DLL loading and subclassing Tk child windows are not required
+        # to paint the initial window; initialize them after the first render.
+        self.root.after(250, self._initialize_drop_target)
         if startup_paths:
-            self.root.after_idle(self._handle_drop, startup_paths)
+            self.root.after(250, self._handle_drop, startup_paths)
+        if not self.profile_store_writable:
+            self.status.set("Profile store protected; changes will not be saved.")
+            self._log(f"[WARN] {self.profile_store_error}")
         self.root.after(100, self._drain_messages)
+
+    def _initialize_drop_target(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
+            if sys.platform == "win32" and not self.drop_target.enabled:
+                self._log(
+                    f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}"
+                )
+        except tk.TclError:
+            return
 
     def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
         self.tooltips.append(ToolTip(widget, message))
@@ -718,6 +738,12 @@ class RiriDashboard:
             button.configure(text=f"{index + 1} · {name[:10]}{active}")
 
     def _save_profile(self) -> None:
+        if not self.profile_store_writable:
+            messagebox.showerror(
+                "Profile Store Protected",
+                self.profile_store_error + "\n\nRestore or repair the original profile file before saving.",
+            )
+            return
         self.profiles[self.active_profile] = self._capture_profile()
         self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
         try:
@@ -733,24 +759,59 @@ class RiriDashboard:
         if index == self.active_profile:
             return
         self.profiles[self.active_profile] = self._capture_profile()
-        try:
-            save_store({"active_profile": self.active_profile, "profiles": self.profiles})
-        except OSError as exc:
-            messagebox.showerror("Profile Save Error", str(exc))
-            return
+        if self.profile_store_writable:
+            try:
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                messagebox.showerror("Profile Save Error", str(exc))
+                return
         self._load_profile(index)
         self.store = {"active_profile": index, "profiles": self.profiles}
-        try:
-            save_store(self.store)
-        except OSError as exc:
-            self._log(f"[WARN] Could not persist active profile selection: {exc}")
+        if self.profile_store_writable:
+            try:
+                save_store(self.store)
+            except OSError as exc:
+                self._log(f"[WARN] Could not persist active profile selection: {exc}")
         self.status.set(f"Loaded {self.profiles[index]['name']}.")
 
     def _source_changed(self, *_args: Any) -> None:
-        self._update_source_indicator()
-        self._update_source_controls()
+        # Do not touch the filesystem on Tk's event thread. In particular, a
+        # saved UNC/network path must not delay the first window paint.
+        self._schedule_source_probe()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
+
+    def _schedule_source_probe(self) -> None:
+        self._source_probe_token += 1
+        token = self._source_probe_token
+        raw = self.source.get().strip().strip('"')
+        if self._source_probe_after is not None:
+            try:
+                self.root.after_cancel(self._source_probe_after)
+            except tk.TclError:
+                pass
+            self._source_probe_after = None
+        if not raw:
+            self._source_kind = "missing"
+            self._update_source_indicator()
+            self._update_source_controls()
+            return
+        self._source_kind = "checking"
+        self._update_source_indicator()
+        self._update_source_controls()
+        self._source_probe_after = self.root.after(180, self._start_source_probe, raw, token)
+
+    def _start_source_probe(self, raw: str, token: int) -> None:
+        self._source_probe_after = None
+
+        def worker() -> None:
+            try:
+                kind = source_kind(raw)
+            except OSError:
+                kind = "missing"
+            self.messages.put(("source_probe_done", (token, raw, kind)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _ensure_extensions_default(self, _event: Any = None) -> None:
         if not self.extensions.get().strip():
@@ -763,8 +824,7 @@ class RiriDashboard:
             variable.set(normalized)
 
     def _update_source_controls(self) -> None:
-        kind = source_kind(self.source.get().strip())
-        enabled = kind == "folder"
+        enabled = self._source_kind == "folder"
         state = "normal" if enabled else "disabled"
         self.include_subfolders_check.configure(state=state)
         self.filter_extensions_check.configure(state=state)
@@ -787,10 +847,11 @@ class RiriDashboard:
         if not raw:
             color, label = "#8A8F98", "NO SOURCE"
         else:
-            kind = source_kind(raw)
-            if kind == "file":
+            if self._source_kind == "checking":
+                color, label = "#9A8B45", "CHECKING"
+            elif self._source_kind == "file":
                 color, label = "#28A45B", "FILE · 1"
-            elif kind == "folder":
+            elif self._source_kind == "folder":
                 color, label = "#2788D8", "FOLDER · 1"
             else:
                 color, label = "#D9534F", "NOT FOUND"
@@ -811,6 +872,9 @@ class RiriDashboard:
         self._update_source_indicator()
         self._clear_metrics()
         kind = source_kind(source)
+        self._source_kind = kind
+        self._update_source_indicator()
+        self._update_source_controls()
         if kind == "file":
             self.status.set(f"Loaded one source file: {source.name}")
             self._log(f"[DROP] FILE MODE — 1 file: {source}")
@@ -1027,6 +1091,7 @@ class RiriDashboard:
 
         def worker() -> None:
             try:
+                from riri_estimator import estimate_source
                 result = estimate_source(config["source"], config["output"], estimate_config)
                 self.messages.put(("estimate_done", result))
             except Exception as exc:
@@ -1280,6 +1345,12 @@ class RiriDashboard:
             if kind == "log":
                 if payload:
                     log_batch.append(str(payload))
+            elif kind == "source_probe_done":
+                token, raw, probed_kind = payload
+                if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
+                    self._source_kind = probed_kind
+                    self._update_source_indicator()
+                    self._update_source_controls()
             elif kind == "estimate_done":
                 self._set_busy(False)
                 self._show_estimate(payload)
@@ -1312,19 +1383,22 @@ class RiriDashboard:
                 "A Riri operation is still running. Wait for it to finish before closing the application.",
             )
             return
-        try:
-            self.profiles[self.active_profile] = self._capture_profile()
-            save_store({"active_profile": self.active_profile, "profiles": self.profiles})
-        except OSError as exc:
-            if not messagebox.askyesno(
-                "Profile Save Error",
-                f"Could not save the current profile:\n{exc}\n\nExit without saving?",
-            ):
-                return
-        try:
-            self.drop_target.close()
-        except Exception as exc:
-            self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        if self.profile_store_writable:
+            try:
+                self.profiles[self.active_profile] = self._capture_profile()
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                if not messagebox.askyesno(
+                    "Profile Save Error",
+                    f"Could not save the current profile:\n{exc}\n\nExit without saving?",
+                ):
+                    return
+        # Never replace an unreadable/unsupported existing profile store on exit.
+        if self.drop_target is not None:
+            try:
+                self.drop_target.close()
+            except Exception as exc:
+                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
         self.root.destroy()
 
 
