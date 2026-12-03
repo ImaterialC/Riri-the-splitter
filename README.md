@@ -6,7 +6,9 @@ Riri Splitter turns large source files and project folders into structure-aware 
 
 - GUI: double-click `run_gui.bat`.
 - CLI: double-click `run_cli.bat` for the interactive V3.1-style workflow, or pass standard command-line options.
-- Drag a source file or project folder onto either launcher.
+- GUI startup: drag exactly one source file or one project folder onto `run_gui.bat`; Riri opens with that path selected automatically.
+- GUI live drop: while Riri is open, drop exactly one file or folder anywhere inside the application window. The Source field and automatic output path update immediately.
+- The source lamp shows `FILE MODE · 1 FILE` or `FOLDER MODE · 1 FOLDER · RECURSIVE SCAN`. A folder is treated as one selected source folder and scanned recursively. Multiple simultaneous drops are rejected with a clear message; drop one item at a time.
 
 ## Five project profiles
 
