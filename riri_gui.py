@@ -1084,7 +1084,7 @@ class RiriDashboard:
         self._select_main_tab("log")
         self.status.set(f"{label.title()} running...")
         self._log(f"\n[{label.upper()}] Starting.")
-        command = [str(self._python_executable()), str(ENGINE_FILE), *args]
+        command = [str(self._python_executable()), "-u", str(ENGINE_FILE), *args]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
         def worker() -> None:

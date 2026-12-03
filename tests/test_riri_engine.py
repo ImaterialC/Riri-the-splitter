@@ -4,12 +4,64 @@ import contextlib
 import io
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import riri_engine
 
 
 class EngineWorkflowTests(unittest.TestCase):
+    def test_txt_analysis_materializes_physical_lines_only_once(self) -> None:
+        text = "paragraph\n\n" * 250 + "final paragraph\n"
+        with patch.object(
+            riri_engine, "physical_lines", wraps=riri_engine.physical_lines
+        ) as line_builder:
+            analysis = riri_engine.analyse_source(text, Path("notes.txt"))
+        self.assertIsNotNone(analysis)
+        self.assertEqual(line_builder.call_count, 1)
+
+    def test_giant_single_line_atomization_bounds_token_probe_slices(self) -> None:
+        text = "x" * 5000
+        original_token_counter = riri_engine.rough_tokens
+        probed_lengths: list[int] = []
+
+        def tracked_token_counter(value: str) -> int:
+            probed_lengths.append(len(value))
+            return original_token_counter(value)
+
+        with patch.object(riri_engine, "rough_tokens", side_effect=tracked_token_counter):
+            atoms = riri_engine.make_atoms(
+                text, "utf-8", b"", max_bytes=128, max_tokens=9000,
+            )
+
+        self.assertTrue(probed_lengths)
+        self.assertLessEqual(max(probed_lengths), 128)
+        self.assertEqual(b"".join(atom.data for atom in atoms), text.encode("utf-8"))
+
+    def test_collect_targets_reports_incremental_scan_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            (source / "top.py").write_text("value = 1\n", encoding="utf-8")
+            (nested / "child.py").write_text("value = 2\n", encoding="utf-8")
+            args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--extensions", ".py",
+            ])
+            args.extensions = {".py"}
+            messages: list[str] = []
+            files, input_root = riri_engine.collect_targets(
+                source, base / "output", args, progress=messages.append,
+            )
+            self.assertEqual(
+                {path.relative_to(source).as_posix() for path in files},
+                {"top.py", "nested/child.py"},
+            )
+            self.assertEqual(input_root, source)
+            self.assertTrue(any("Visited 1 directories" in item for item in messages))
+            self.assertTrue(any("Complete:" in item for item in messages))
+
     def test_split_help_formats_literal_semantic_overshoot_percent(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
