@@ -1748,6 +1748,13 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
     files: list[Path] = []
     ignored_patterns = args.ignore or []
     output_resolved = output_root.resolve()
+    output_scan_exclusion: Path | None = None
+    try:
+        output_relative = output_resolved.relative_to(target)
+        if output_relative.parts:
+            output_scan_exclusion = target / output_relative.parts[0]
+    except ValueError:
+        pass
     for current, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
         cur = Path(current)
         if getattr(args, "no_recursive", False) and cur == target:
@@ -1755,7 +1762,11 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
         kept = []
         for dirname in dirnames:
             dpath = cur / dirname
-            if dirname in DEFAULT_IGNORED_DIRS or dpath.resolve() == output_resolved:
+            if (
+                dirname in DEFAULT_IGNORED_DIRS
+                or dpath.resolve() == output_resolved
+                or (output_scan_exclusion is not None and dpath.resolve() == output_scan_exclusion.resolve())
+            ):
                 continue
             if dpath.is_symlink() or _owned_part_dir(dpath) or _is_interrupted_part_stage(dirname):
                 continue
@@ -1832,7 +1843,8 @@ def cmd_split(args: argparse.Namespace) -> int:
         # period/extension to their generated output directory names.
         stem_groups: dict[tuple[Path, str], list[Path]] = {}
         for source_path in files:
-            stem_groups.setdefault((source_path.parent.resolve(), source_path.stem.casefold()), []).append(source_path.resolve())
+            normalized_output_name = _source_part_dir_name(source_path).casefold()
+            stem_groups.setdefault((source_path.parent.resolve(), normalized_output_name), []).append(source_path.resolve())
         args.duplicate_part_sources = {
             source_path
             for group in stem_groups.values() if len(group) > 1
