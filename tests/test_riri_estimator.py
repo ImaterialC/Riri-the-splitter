@@ -152,6 +152,25 @@ class EstimateTests(unittest.TestCase):
             self.assertEqual(result["parts_delta"], 1)
             self.assertIn("structural line allowance", detail["reason"])
 
+    def test_exact_parts_estimate_keeps_strict_and_tolerant_columns_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "exact.py").write_text("x = 1\n" * 105, encoding="utf-8")
+
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(
+                    strategy="exact_parts", target_parts=2,
+                    max_lines=100, max_bytes_kb=64, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_tolerance"], detail["parts_by_budget"])
+            self.assertEqual((detail["estimated_parts_min"], detail["estimated_parts_max"]), (2, 2))
+            self.assertTrue(result["exact_parts_mode"])
+
     def test_whole_source_can_be_kept_when_only_lines_exceed_within_tolerance(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "source"
