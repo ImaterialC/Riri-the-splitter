@@ -8,14 +8,19 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 
-def resolve_single_drop(items: Iterable[str | Path]) -> Path:
-    """Validate one Explorer drop or launcher argument and return an absolute path."""
+def single_drop_path(items: Iterable[str | Path]) -> Path:
+    """Validate one dropped path syntactically without touching the filesystem."""
     values = [str(item).strip().strip('"') for item in items if str(item).strip().strip('"')]
     if not values:
         raise ValueError("Drop one source file or one source folder.")
     if len(values) != 1:
         raise ValueError("Riri accepts one source at a time. Drop exactly one file or one folder.")
-    source = Path(values[0]).expanduser()
+    return Path(values[0]).expanduser().absolute()
+
+
+def resolve_single_drop(items: Iterable[str | Path]) -> Path:
+    """Validate one Explorer drop or launcher argument and return an existing absolute path."""
+    source = single_drop_path(items)
     if not source.exists():
         raise FileNotFoundError(f"Dropped source does not exist: {source}")
     if not source.is_file() and not source.is_dir():

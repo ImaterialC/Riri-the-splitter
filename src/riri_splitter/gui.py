@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
 from .extensions import SUPPORTED_EXTENSIONS
-from .dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
+from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
 from .profiles import PROFILE_COUNT, load_store, save_store
 from .paths import normalize_path_text, resolve_output_path
 from .version import VERSION
@@ -114,6 +114,7 @@ class RiriDashboard:
         self._source_probe_token = 0
         self._source_probe_after: str | None = None
         self._source_kind = "missing"
+        self._pending_drop_raw: str | None = None
         self.busy = False
         self.output_is_auto = True
         self.loading_profile = False
@@ -823,6 +824,9 @@ class RiriDashboard:
     def _source_changed(self, *_args: Any) -> None:
         # Do not touch the filesystem on Tk's event thread. In particular, a
         # saved UNC/network path must not delay the first window paint.
+        raw = self.source.get().strip().strip('"')
+        if self._pending_drop_raw is not None and raw != self._pending_drop_raw:
+            self._pending_drop_raw = None
         self._schedule_source_probe()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
@@ -906,29 +910,18 @@ class RiriDashboard:
 
     def _handle_drop(self, items: list[str]) -> None:
         try:
-            source = resolve_single_drop(items)
-        except (ValueError, OSError) as exc:
+            source = single_drop_path(items)
+        except ValueError as exc:
             self.status.set("Drag-and-drop was not accepted.")
             messagebox.showwarning("Drag-and-Drop", str(exc))
             return
 
+        raw = normalize_path_text(source)
         self.output_is_auto = True
-        self.source.set(normalize_path_text(source))
-        self._update_default_output()
-        self._update_source_indicator()
+        self._pending_drop_raw = raw
+        self.source.set(raw)
         self._clear_metrics()
-        kind = source_kind(source)
-        self._source_kind = kind
-        self._update_source_indicator()
-        self._update_source_controls()
-        if kind == "file":
-            self.status.set(f"Loaded one source file: {source.name}")
-            self._log(f"[DROP] FILE MODE — 1 file: {source}")
-        else:
-            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
-            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
-            self.status.set(f"Loaded one source folder: {source.name} ({scan_note})")
-            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {source}")
+        self.status.set("Checking dropped source path in the background...")
         self._update_profile_buttons()
 
     def _output_changed(self, *_args: Any) -> None:
@@ -966,23 +959,33 @@ class RiriDashboard:
                 bool(self.output_subfolder_enabled.get()),
                 self.output_subfolder.get(),
             )
-            if selected.is_dir():
-                folder = selected
-            elif base.is_dir():
-                folder = base
-            else:
-                folder = base.parent
-            if not folder.is_dir():
-                raise ValueError(f"No existing folder is available to open: {folder}")
-            folder = folder.resolve()
-            if sys.platform == "win32":
-                os.startfile(str(folder))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(folder)])
-            else:
-                subprocess.Popen(["xdg-open", str(folder)])
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             messagebox.showerror("Open Output Folder", str(exc))
+            return
+
+        self.status.set("Checking output folder in the background...")
+
+        def worker() -> None:
+            try:
+                if selected.is_dir():
+                    folder = selected
+                elif base.is_dir():
+                    folder = base
+                else:
+                    folder = base.parent
+                if not folder.is_dir():
+                    raise ValueError(f"No existing folder is available to open: {folder}")
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except (OSError, ValueError) as exc:
+                self.messages.put(("open_folder_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _update_default_output(self) -> None:
         raw = self.source.get().strip().strip('"')
@@ -1012,23 +1015,19 @@ class RiriDashboard:
         output_text = normalize_path_text(self.output.get())
         if not source_text:
             raise ValueError("Choose a source file or folder.")
+        if self._source_kind == "checking":
+            raise ValueError("Riri is still checking the source path. Please try again in a moment.")
+        if self._source_kind not in {"file", "folder"}:
+            raise ValueError(f"Source path is not an existing file or folder: {source_text}")
         source = Path(source_text).expanduser()
-        if not source.is_file() and not source.is_dir():
-            raise ValueError(f"Source path does not exist: {source}")
         if not output_text:
             raise ValueError("Choose an output folder.")
         output_base = Path(output_text).expanduser()
-        if output_base.exists() and not output_base.is_dir():
-            raise ValueError("The output path exists but is not a folder.")
-        source = source.resolve()
-        output_base = output_base.resolve()
         output = resolve_output_path(
             output_base,
             bool(self.output_subfolder_enabled.get()),
             self.output_subfolder.get(),
-        ).resolve()
-        if output.exists() and not output.is_dir():
-            raise ValueError("The effective output path exists but is not a folder.")
+        )
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
                 value = int(raw)
@@ -1052,6 +1051,7 @@ class RiriDashboard:
             raise ValueError("Choose a valid split strategy.")
         return {
             "source": source,
+            "source_kind": self._source_kind,
             "output": output,
             "output_base": output_base,
             "strategy": strategy,
@@ -1091,11 +1091,11 @@ class RiriDashboard:
             args.extend(["--parts", str(config["target_parts"])])
         if not config["extended_context"]:
             args.append("--compact-output")
-        if Path(config["source"]).is_dir() and not config["group_multi_file_parts"]:
+        if config["source_kind"] == "folder" and not config["group_multi_file_parts"]:
             args.append("--no-subpart")
         if config["create_gitignore"]:
             args.append("--create-gitignore")
-        if Path(config["source"]).is_dir():
+        if config["source_kind"] == "folder":
             if not config["include_subfolders"]:
                 args.append("--no-recursive")
             if not config["filter_extensions"]:
@@ -1326,15 +1326,13 @@ class RiriDashboard:
         self._split(dry_run=True)
 
     def _output_initial_dir(self) -> str:
+        # File dialogs accept a suggested path and can fall back when it does
+        # not exist. Do not synchronously stat network/removable paths here.
         try:
-            selected = resolve_output_path(
-                self.output.get(),
-                bool(self.output_subfolder_enabled.get()),
-                self.output_subfolder.get(),
-            )
-            return str(selected if selected.is_dir() else selected.parent)
+            base_text = normalize_path_text(self.output.get())
+            return str(Path(base_text).expanduser()) if base_text else str(Path.home())
         except (OSError, ValueError):
-            return self.output.get() or str(Path.home())
+            return str(Path.home())
 
     def _verify(self) -> None:
         self._select_main_tab("log")
@@ -1369,9 +1367,8 @@ class RiriDashboard:
         except ValueError as exc:
             messagebox.showerror("Check Settings", str(exc))
             return
-        if not folder.is_dir():
-            messagebox.showerror("Output Not Found", f"The output folder does not exist:\n{folder}")
-            return
+        # The engine validates the selected root in its worker process. Avoid
+        # stat calls here: a UNC or removable output path can block Tk.
         approved = messagebox.askyesno(
             "Clean Riri Output",
             f"Remove unchanged Riri-generated part folders under:\n\n{folder}\n\n"
@@ -1397,6 +1394,22 @@ class RiriDashboard:
                     self._source_kind = probed_kind
                     self._update_source_indicator()
                     self._update_source_controls()
+                    if self._pending_drop_raw == raw:
+                        self._pending_drop_raw = None
+                        if probed_kind == "missing":
+                            self.status.set("Dropped source could not be found or accessed.")
+                            messagebox.showwarning(
+                                "Drag-and-Drop",
+                                f"The dropped source is not an accessible file or folder:\n{raw}",
+                            )
+                        elif probed_kind == "file":
+                            self.status.set(f"Loaded one source file: {Path(raw).name}")
+                            self._log(f"[DROP] FILE MODE — 1 file: {raw}")
+                        else:
+                            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
+                            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
+                            self.status.set(f"Loaded one source folder: {Path(raw).name} ({scan_note})")
+                            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {raw}")
             elif kind == "estimate_done":
                 self._set_busy(False)
                 self._show_estimate(payload)
@@ -1413,6 +1426,11 @@ class RiriDashboard:
                     else f"{label.title()} returned exit code {code}."
                 )
                 completion_events.append(f"[{label.upper()}] Exit code: {code}")
+            elif kind == "open_folder_done":
+                self.status.set(f"Opened output folder: {payload}")
+            elif kind == "open_folder_error":
+                self.status.set("Could not open output folder.")
+                messagebox.showerror("Open Output Folder", str(payload))
             elif kind == "process_error":
                 self._set_busy(False)
                 self.status.set("The operation could not be started.")
