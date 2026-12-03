@@ -236,5 +236,161 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "outside output root")
 
 
+    def test_shared_scanner_prunes_only_nested_output_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "Project"
+            src = root / "src"
+            output = src / "riri-output"
+            (root / "docs").mkdir(parents=True)
+            output.mkdir(parents=True)
+            (src / "core.py").write_text("core = 1\\n", encoding="utf-8")
+            (src / "parser.py").write_text("parser = 1\\n", encoding="utf-8")
+            (root / "docs" / "guide.py").write_text("guide = 1\\n", encoding="utf-8")
+            (output / "generated.py").write_text("generated = 1\\n", encoding="utf-8")
+
+            files, report = riri_engine.scan_source_files(
+                root, output, recursive=True, extensions={".py"},
+                filter_extensions=True,
+            )
+            relative = {path.relative_to(root).as_posix() for path in files}
+            self.assertEqual(
+                relative,
+                {"src/core.py", "src/parser.py", "docs/guide.py"},
+            )
+            self.assertEqual(report["errors"], [])
+
+            estimate = estimate_source(root, output, estimate_settings())
+            self.assertEqual(estimate["files"], 3)
+            self.assertEqual(estimate["skipped_unreadable"], 0)
+
+    def test_estimator_and_split_share_generated_part_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "Project"
+            root.mkdir()
+            source = root / "main.py"
+            source.write_text(
+                "".join(f"value_{index} = {index}\\n" for index in range(40)),
+                encoding="utf-8",
+            )
+            code = riri_engine.main([
+                "split", str(root), "--output", str(root),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--all-extensions",
+            ])
+            self.assertEqual(code, 0)
+            estimate = estimate_source(root, root, estimate_settings())
+            self.assertEqual(estimate["files"], 1)
+            self.assertEqual(estimate["files_detail"][0]["source"], "main.py")
+
+    def test_exact_parts_estimate_rejects_more_parts_than_available_atoms(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "source"
+            root.mkdir()
+            (root / "two_lines.py").write_text("alpha = 1\\nbeta = 2\\n", encoding="utf-8")
+            result = estimate_source(
+                root, base / "output",
+                estimate_settings(
+                    strategy="exact_parts", target_parts=4,
+                    max_lines=100, max_bytes_kb=64, max_tokens=9000,
+                    threshold_lines=1, threshold_bytes_kb=0,
+                ),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["available_atoms"], 2)
+            self.assertEqual(detail["status"], "infeasible")
+            self.assertIn("only 2 split atom(s)", detail["reason"])
+            self.assertEqual(detail["parts"], [])
+
+    def test_ai_route_without_symbols_is_reported_as_part_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "notes.txt"
+            output = base / "generated"
+            source.write_text(("paragraph text\\n\\n" * 30), encoding="utf-8")
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "5", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+            self.assertEqual(code, 0)
+            part_dir = next(output.glob("*_part"))
+            summary = riri_engine._summarize_part_directory(part_dir)
+            route = riri_engine._simulate_ai_symbol_route(summary, 0)
+            self.assertEqual(route["symbol_count"], 0)
+            self.assertEqual(route["route_basis"], "part")
+            self.assertEqual(route["part_fallback_count"], len(summary["manifest"]["parts"]))
+
+    def test_scan_errors_are_returned_instead_of_silently_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+
+            def failing_walk(*args, onerror=None, **kwargs):
+                if onerror:
+                    onerror(PermissionError("access denied", str(root / "private")))
+                return iter(())
+
+            with mock.patch.object(riri_engine.os, "walk", side_effect=failing_walk):
+                result = estimate_source(root, Path(folder) / "output", estimate_settings())
+            self.assertTrue(result["incomplete_scan"])
+            self.assertEqual(len(result["scan_errors"]), 1)
+
+    def test_github_cli_and_gcloud_credential_paths_are_sensitive(self) -> None:
+        self.assertTrue(riri_engine._looks_sensitive(Path(".config/gh/hosts.yml")))
+        self.assertTrue(riri_engine._looks_sensitive(Path(".config/gcloud/application_default_credentials.json")))
+        self.assertTrue(riri_engine._looks_sensitive(Path("GitHub CLI/hosts.yml")))
+
+    def test_project_index_refresh_removes_only_unchanged_generated_index(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "project"
+            output = base / "output"
+            source.mkdir()
+            for name in ("one.py", "two.py"):
+                (source / name).write_text("value = 1\\n" * 20, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "3", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            index = output / "INDEX.md"
+            self.assertTrue(index.is_file())
+            marker = json.loads((output / riri_engine.ROOT_MARKER).read_text(encoding="utf-8"))
+            self.assertEqual(marker["project_index"]["filename"], "INDEX.md")
+
+            (source / "two.py").unlink()
+            self.assertEqual(riri_engine.main(args), 0)
+            self.assertFalse(index.exists())
+
+    def test_project_index_manual_edits_are_preserved_when_project_shrinks(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "project"
+            output = base / "output"
+            source.mkdir()
+            for name in ("one.py", "two.py"):
+                (source / name).write_text("value = 1\\n" * 20, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "3", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            index = output / "INDEX.md"
+            index.write_text(index.read_text(encoding="utf-8") + "\\nUser notes.\\n", encoding="utf-8")
+            (source / "two.py").unlink()
+            self.assertEqual(riri_engine.main(args), 0)
+            self.assertTrue(index.is_file())
+            self.assertIn("User notes.", index.read_text(encoding="utf-8"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
