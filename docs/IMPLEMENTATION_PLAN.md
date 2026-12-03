@@ -137,3 +137,17 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Run full compile/unit-test CI and inspect the final PR diff (PR run #223 passed on Python 3.10, 3.12, and 3.13).
 
 **Acceptance:** for `Source = D:\\Project\\Monolit.py` and `Output = D:\\Project\\`, with **Use subfolder** off, the result directory is `D:\\Project\\Monolit_part\\`. The same parent-selection model works for folder scans, including selecting the source folder itself. Existing files in the selected Output parent remain untouched; Clean removes only verified Riri-owned result folders. Legacy `.parts/` directories remain verifiable and cleanable.
+## Phase 10 — Structural line tolerance and estimate ranges
+
+- [x] Treat configured Lines as the normal target in Maximum budgets mode, with a documented 10% allowance only for complete structural spans bounded at AST/structural edges.
+- [x] Keep byte and estimated-token budgets hard; do not relax either limit.
+- [x] Penalize cuts inside functions that can fit whole within the soft line ceiling; permit internal cuts when hard budgets require them or the function exceeds the ceiling.
+- [x] Keep Exact parts mode strict with no line overshoot.
+- [x] Add explicit warnings for any emitted part above the normal line target.
+- [x] Calculate strict and tolerant part-count estimates per file and in aggregate; display the resulting range and ± spread in Quick Estimate.
+- [x] Label per-part preview rows as conservative upper-count projections and state that the range is a structural scenario, not statistical confidence.
+- [x] Add regression tests for 632-line structural units, strict Exact parts, count ranges, whole-file keep behavior, and hard byte limits.
+- [x] Update the GUI tooltip, README, and mandatory AI handoff.
+- [ ] Run full CI on the final PR head and inspect the diff.
+
+**Acceptance:** with a 600-line target, a complete structural span may reach 660 lines only when byte/token budgets fit and the chosen segment starts and ends at a structure-aware boundary. A 632-line complete function should remain intact in Maximum budgets mode when the surrounding partition permits; a 1,500-line function still requires internal splitting. Quick Estimate reports the strict-to-tolerant part-count range (including ±), while Exact parts never exceeds the configured line cap.
