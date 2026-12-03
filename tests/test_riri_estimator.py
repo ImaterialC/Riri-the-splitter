@@ -230,5 +230,36 @@ class EstimateTests(unittest.TestCase):
 
 
 
+    def test_equal_line_and_size_budgets_are_both_reported_as_drivers(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "balanced.txt").write_text(("x" * 460 + "\n") * 24, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(max_lines=4, max_bytes_kb=2, max_tokens=100000, threshold_lines=1, threshold_bytes_kb=0),
+            )
+            detail = result["files_detail"][0]
+            self.assertEqual(detail["parts_by_budget"]["lines"], 6)
+            self.assertEqual(detail["parts_by_budget"]["size"], 6)
+            self.assertEqual(detail["parts_by_budget"]["tokens"], 1)
+            self.assertEqual(detail["part_count_drivers"], ["lines", "size"])
+
+    def test_small_file_reports_full_file_sampling_basis(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "small.py").write_text("x = 1\n" * 12, encoding="utf-8")
+            result = estimate_source(
+                root, Path(folder) / "output",
+                settings(max_lines=500, max_bytes_kb=64, max_tokens=9000, threshold_lines=1, threshold_bytes_kb=0),
+            )
+            detail = result["files_detail"][0]
+            self.assertFalse(detail["sampled"])
+            self.assertEqual(detail["confidence"], "whole file sampled")
+            self.assertEqual(detail["sample_bytes"], detail["bytes"])
+
+
+
 if __name__ == "__main__":
     unittest.main()
