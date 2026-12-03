@@ -52,6 +52,7 @@ DEFAULT_THRESHOLD_LINES = 300
 DEFAULT_THRESHOLD_BYTES = 32 * 1024
 DEFAULT_CONTEXT_LINES = 12
 DEFAULT_MAX_FILE_MB = 128
+SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -871,9 +872,37 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         token_count = ptokens[end] - ptokens[start]
         return lines_count, byte_count, token_count
 
-    def within_budgets(start: int, end: int) -> bool:
+    soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+
+    def semantic_edge(index: int) -> bool:
+        if index in {0, n}:
+            return True
+        boundary = boundary_at.get(index)
+        return boundary is not None and boundary.tier <= 1
+
+    def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
         lc, bc, tc = segment_metrics(start, end)
-        return lc <= max_lines and bc <= max_bytes and tc <= max_tokens
+        if bc > max_bytes or tc > max_tokens:
+            return False
+        if lc <= max_lines:
+            return True
+        return (
+            allow_semantic_overrun
+            and lc <= soft_max_lines
+            and semantic_edge(start)
+            and semantic_edge(end)
+        )
+
+    def cuts_inside_small_function(index: int) -> bool:
+        if index <= 0 or index >= n:
+            return False
+        line = atoms[index].line_start
+        return any(
+            scope.get("kind") == "function"
+            and int(scope.get("start_line", 0)) < line <= int(scope.get("end_line", 0))
+            and int(scope.get("end_line", 0)) - int(scope.get("start_line", 0)) + 1 <= soft_max_lines
+            for scope in analysis.scopes
+        )
 
     if target_parts is not None:
         # Exact-count DP: dp[k][j] is the least-cost way to cover atoms [0:j]
@@ -893,7 +922,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 for start in range(end - 1, part_no - 2, -1):
                     if dp[part_no - 1][start] == inf:
                         continue
-                    if not within_budgets(start, end):
+                    if not within_budgets(start, end, allow_semantic_overrun=False):
                         # Starts are visited right-to-left; earlier starts only enlarge the segment.
                         break
                     lc, bc, tc = segment_metrics(start, end)
@@ -904,6 +933,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     else:
                         b = boundary_at.get(end, Boundary(3, "line_fallback"))
                         boundary_cost = TIER_PENALTY.get(b.tier, 1.5) * 0.12
+                    if cuts_inside_small_function(end):
+                        boundary_cost += 4.0
                     cost = dp[part_no - 1][start] + size_cost + boundary_cost
                     if cost < dp[part_no][end]:
                         dp[part_no][end] = cost
@@ -933,7 +964,7 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
             for start in range(end - 1, -1, -1):
                 if dp[start] == inf:
                     continue
-                if not within_budgets(start, end):
+                if not within_budgets(start, end, allow_semantic_overrun=True):
                     # Line, byte, and token totals are monotonic as start moves left.
                     break
                 lc, bc, tc = segment_metrics(start, end)
@@ -945,6 +976,10 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 else:
                     b = boundary_at.get(end, Boundary(3, "line_fallback"))
                     boundary_cost = TIER_PENALTY.get(b.tier, 1.5)
+                if cuts_inside_small_function(end):
+                    boundary_cost += 4.0
+                if lc > max_lines:
+                    boundary_cost += ((lc / max_lines) - 1.0) ** 2 * 10.0
                 cost = dp[start] + size_cost + boundary_cost + 0.025
                 if cost < dp[end]:
                     dp[end] = cost
@@ -1414,9 +1449,18 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
                             target_parts=getattr(args, "target_parts", None))
     if len(ranges) <= 1:
-        # A file can trigger threshold but still fit in the configured budgets.
+        # A file can remain whole when one complete semantic unit fits within
+        # the explicitly documented line tolerance and hard byte/token budgets.
         stale_note = _remove_stale_owned_parts(part_dir)
-        return {"status": "kept", "source": str(source), "reason": "fits configured part budgets" + (f"; {stale_note}" if stale_note else "")}
+        if total_lines > args.max_lines:
+            reason = (
+                f"Kept whole as one structural unit at {total_lines} lines "
+                f"({total_lines - args.max_lines} above the {args.max_lines}-line target; "
+                f"maximum semantic allowance is {SEMANTIC_LINE_OVERSHOOT_PERCENT}%)."
+            )
+        else:
+            reason = "Fits configured part budgets; source remains whole."
+        return {"status": "kept", "source": str(source), "reason": reason + (f"; {stale_note}" if stale_note else "")}
 
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
@@ -1476,6 +1520,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         for p in parts:
             if p.cut_before in {"line_fallback", "inside_line_fallback"} or p.cut_after in {"line_fallback", "inside_line_fallback"}:
                 warnings.append(f"Part {p.number} uses a forced fallback cut; treat it as a source fragment, not a standalone compilation unit.")
+            if p.line_count > args.max_lines:
+                over = p.line_count - args.max_lines
+                warnings.append(
+                    f"Part {p.number} keeps a complete structural span at {p.line_count} lines "
+                    f"({over} above the {args.max_lines}-line target; within the "
+                    f"{SEMANTIC_LINE_OVERSHOOT_PERCENT}% semantic allowance). Byte and token limits remain enforced."
+                )
         manifest = {
             "tool_id": TOOL_ID,
             "manifest_version": 1,
