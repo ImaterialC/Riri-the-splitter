@@ -7,10 +7,10 @@
 - Repository: `ImaterialC/Riri-the-splitter`
 - Active work branch: `v4/ux-first-rebuild`
 - Pull request: [#1 — Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)
-- PR state at this handoff: open, draft, not merged.
-- Base branch: `main`; do not push implementation changes directly to `main`.
-- User has not pulled or merged this PR. Preserve the draft and do not merge it.
-- Current application baseline before this work: `4.0.0`.
+- PR #1 is merged; PR #2 is the current open draft for feedback-driven follow-up work.
+- Current branch: `v4/feedback-v4-polish`; target branch: `main`.
+- Do not push implementation changes directly to `main`. Keep PR #2 as draft unless the user explicitly asks otherwise.
+- Current application baseline: `4.0.1`. The next merged PR advances patch to `4.0.2`.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
 
@@ -58,7 +58,9 @@ Add one profile-persisted checkbox named **Generate extended AI context (V4)**.
 - Unchecked: create a compact V1-inspired part directory containing source part files and a single human-readable `INDEX.md` with full source and per-part SHA-256 checksums. Do not emit per-part context files, `manifest.json`, or `README_AI.md`.
 - The compact mode is inspired by V1's uncluttered output, **not** a rollback to V1's unsafe byte handling. In both modes source part files must remain exact original source bytes and retain current verify/join integrity guarantees.
 - The full SHA-256 digests must be visible in the index; do not truncate them to V1's 12–16-character display.
-- Keep the root ownership marker required for safe output ownership/cleanup. Do not create `.gitignore`; Git ignore rules are optional user policy and are not needed by the application.
+- Keep the root ownership marker required for safe output ownership/cleanup.
+- Add a profile-persisted **Group multi-file results in subpart** option. It defaults to `true` to preserve the existing layout. When off, place each source's `.parts` directory directly under the selected output root (preserving source-relative nested directories). This is independent from **Use subfolder**, which controls the outer `part/` destination folder.
+- Add a profile-persisted **Create optional .gitignore** option. It defaults to `false`. When enabled, create a minimal `*.parts/` rule at the output root. This is a Git convenience only; it is not required by Split/Verify/Join/Clean. Never overwrite an existing `.gitignore` or modify its contents.
 - For a single-file source, avoid creating a redundant project-level root `INDEX.md`; the per-source `<filename>.parts/INDEX.md` is sufficient.
 - For folder scans, keep the project-level root index as the overview of multiple source files.
 - Existing profiles created before this setting must default to extended V4 mode so their existing behavior is preserved.
@@ -76,7 +78,7 @@ Add a reusable standard-library Tkinter tooltip helper. Attach concise, useful t
 - Estimate, Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output.
 - Any additional interactive controls introduced by this task.
 
-Tooltips explain effect and risk, not just repeat the control label. In particular, warn that Include Sensitive Files can copy secrets and that Clean Output only removes unchanged tool-owned results.
+Tooltips explain effect and risk, not just repeat the control label. In particular, warn that Include Sensitive Files can copy secrets and that Clean Output only removes unchanged tool-owned results. Keep the top dashboard vertically compact: single-line profile presets with reduced padding, and uniformly aligned compact action buttons.
 
 ## 3. Output layout contract
 
@@ -95,7 +97,7 @@ output/
 
 ### Multiple files from a folder scan
 
-When the folder scan has more than one candidate source file, keep every per-source `.parts` directory under one `subpart/` container. Keep the project overview at the output root:
+When the folder scan has more than one candidate source file, place per-source `.parts` directories under `subpart/` only when **Group multi-file results in subpart** is enabled. When it is off, write them directly beneath the output root. Keep the project overview at the output root in either mode:
 
 ```text
 output/
@@ -113,18 +115,31 @@ There are only two index roles:
 - **Per-source `.parts/INDEX.md`** is mandatory for every generated source-part directory. It contains the source and part hashes, line/range map, and embedded integrity metadata needed by Verify/Join/cache/Clean.
 - **Output-root `INDEX.md`** is a project overview for multi-file folder scans. It lists each source's relative result path. It is not duplicated inside `subpart/`; that container has no separate index.
 
-A single-file run or a folder scan with only one candidate file does not receive a redundant project-level root index. Riri does not create `.gitignore`. The root ownership marker remains because Clean Output refuses to operate on an unmarked root and removes only validated, tool-owned `.parts` directories.
+A single-file run or a folder scan with only one candidate file does not receive a redundant project-level root index. `.gitignore` is created only when its separate opt-in setting is checked; an existing file is preserved. The root ownership marker remains because Clean Output refuses to operate on an unmarked root and removes only validated, tool-owned `.parts` directories.
 
 ### Extended V4 per-source directory
 
-When **Generate extended AI context (V4)** is checked, each per-source `.parts` directory also contains its `*.context.md` sidecars, `manifest.json`, and `README_AI.md`. Its own `INDEX.md` remains present. The output-root project index, when applicable, is a separate overview rather than a replacement for per-source indexes.
+When **Generate extended AI context (V4)** is checked, each per-source `.parts` directory also contains concise `*.context.md` notes, `manifest.json`, and `README_AI.md`. Its own `INDEX.md` remains present and includes a full Symbol jump map plus a Cross-part symbols map. Imports and constructor hints are listed once in `README_AI.md`, not repeated in every sidecar. Sidecars focus on enclosing scope, overlapping declarations, limited calls/callers, and bounded neighboring excerpts. The output-root project index, when applicable, is a separate overview rather than a replacement for per-source indexes.
+### R5 — Hybrid V1/V4 navigation and context
+
+- Include each parsed class/function/async-function in the per-source Symbol jump map in both Compact and Extended indexes.
+- Map a function to every part its original source range overlaps; separately list functions crossing part boundaries.
+- Keep Extended INDEX.md tables valid Markdown. Source links belong in table cells, not detached bullet lines.
+- Exclude function-local temporary assignments from the AI symbol inventory. Module/class-level declarations may remain.
+- Put source-wide imports and constructor attributes once in per-source README_AI.md; do not repeat global lists in every context sidecar.
+- Treat manifest.json as a machine/integrity artifact, not the first document an AI should load.
+
+### R6 — Git line-ending transformations
+
+Local Split/Verify/Join guarantees apply to the exact working-file bytes read by Riri. Git attributes can normalize text files after generation. When a generated reference pack is committed, generate it from the same canonical line-ending representation that Git will store/checkout, then verify the staged/checked-out pack. Do not claim byte-exact VCS round-tripping when .gitattributes changes the bytes.
+
 ## 4. Version workflow deployment checklist
 
 The automation is committed at `.github/workflows/version-bump-after-merge.yml`. Before relying on it in production, a repository administrator must verify:
 
 1. **Settings → Actions → General → Workflow permissions** allows read and write access.
 2. `main` branch protection/rulesets do not prohibit a workflow-token push, or a specific exception is configured for `github-actions[bot]`.
-3. The first merged PR under this policy advances the source version from `4.0.0` to `4.0.1`; later merged PRs each add one to patch.
+3. PR #1 merged and advanced the canonical source version from `4.0.0` to `4.0.1`; PR #2 will advance it to `4.0.2` only after GitHub confirms its merge.
 4. The `.github/version-bumps.log` ledger contains one entry per merged PR and is checked before every increment.
 
 The workflow uses a retry loop to resolve concurrent push races. If a protected-branch rejection persists, do not edit the version manually on a feature branch; have the repository administrator update the policy settings or amend the release workflow deliberately.
@@ -157,13 +172,15 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 ## 7. Last verified handoff snapshot
 
 - Snapshot date: December 3, 2026.
-- PR #1 is open, draft, and not merged. The user's work branch is `v4/ux-first-rebuild`; at this snapshot the head is `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Re-read the live PR page after any further branch changes.
-- The feature branch's canonical version is `4.0.0`. The first merged PR under the post-merge policy should advance it to `4.0.1`, provided GitHub Actions write permissions and `main` branch rules allow the bot commit.
-- `main` was verified at `cd5832b26f47cadc862cba6a01aecdb1bda0f196`, equal to PR #1's base SHA at this snapshot. No implementation changes were pushed to or merged into `main`.
-- The latest fully successful CI run at this snapshot is push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the full unittest suite passed on Python 3.10, 3.12, and 3.13.
-- The output layout correction is included: optional output folder default `part`; direct output for a single source when Use subfolder is off; multi-file folder scans grouped under `subpart/`; per-source `*.parts/INDEX.md` plus only one project overview at the output root; no `subpart/INDEX.md` and no generated `.gitignore`.
+- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`. The canonical application version on `main` is `4.0.1`.
+- PR #2 is open and draft: [Riri Splitter v4: feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2).
+- Current branch: `v4/feedback-v4-polish`; known head at this snapshot: `887a8d71f9611d9b3433e3127996f985f22db549`.
+- PR #2 base SHA / main baseline: `b33bd30bfb973bc28fd3925e200ff9413ecea2bd`. This task has not pushed implementation commits to main.
+- CI run [#186](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47099886274) was in progress when this snapshot was written. Re-check its final result before marking automated verification complete.
+- New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
+- Per-source INDEX.md now carries a class/function jump map and explicit cross-part mapping. Extended context is slimmer: imports/constructor hints appear once in README_AI.md; function-local assignments are not indexed.
 - Windows 10/11 GUI layout, tooltip focus/click/keyboard behavior, launchers, native paths, and Explorer drag-and-drop have not been physically tested. Do not claim those tests passed.
-- Whether the repository's Actions workflow-write setting and `main` branch protection currently permit the post-merge bot push has not been verified. A repository administrator must check the deployment checklist above.
+- Whether Actions workflow-write settings and main branch protection permit the post-merge bot push remains an administrator verification item.
 
 ## 8. Required final report
 
