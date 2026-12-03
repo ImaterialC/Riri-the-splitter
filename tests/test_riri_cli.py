@@ -50,6 +50,7 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertFalse(normalized["output_is_auto"])
         self.assertFalse(normalized["include_subfolders"])
         self.assertFalse(normalized["filter_extensions"])
+        self.assertFalse(normalized["extended_context"])
         self.assertTrue(normalized["output_subfolder_enabled"])
         self.assertEqual(normalized["output_subfolder"], "Parts")
 
@@ -60,6 +61,7 @@ class ProfileStoreTests(unittest.TestCase):
                 "force": "false",
                 "include_subfolders": "false",
                 "filter_extensions": "false",
+            "extended_context": "false",
                 "output_subfolder_enabled": "false",
             },
             1,
@@ -119,6 +121,22 @@ class ProfileStoreTests(unittest.TestCase):
             self.assertEqual(loaded["profiles"][0]["output_subfolder"], "SplitResults")
             self.assertEqual(loaded["profiles"][1]["source"], "D:/ProjectB")
             self.assertEqual(len(loaded["profiles"]), 5)
+
+
+    def test_legacy_profiles_default_to_extended_context(self) -> None:
+        normalized = normalize_profile({"name": "Old profile"}, 1)
+        self.assertTrue(normalized["extended_context"])
+
+    def test_extended_context_setting_survives_profile_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profiles.json"
+            profiles = default_profiles()
+            profiles[0]["extended_context"] = False
+            save_store({"active_profile": 0, "profiles": profiles}, path)
+            loaded = load_store(path)
+            self.assertFalse(loaded["profiles"][0]["extended_context"])
+            self.assertTrue(loaded["profiles"][1]["extended_context"])
+
 
 
 if __name__ == "__main__":
