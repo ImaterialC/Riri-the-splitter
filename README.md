@@ -78,7 +78,7 @@ Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, o
 
 ### On — extended V4 context pack
 
-Each `.parts` directory contains the source part files, concise `.context.md` notes, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. The index includes a full symbol jump map and a separate cross-part symbol map. Imports and constructor attributes are listed once in `README_AI.md`, rather than repeated across every sidecar. Sidecars contain concise scope/call-graph hints and short read-only neighboring excerpts. The machine manifest supports integrity and maintenance operations; AI contributors should not load it for routine navigation. In a multi-file scan, the `subpart/` container is controlled by the separate grouping checkbox.
+Each `*_part` directory contains the source part files, concise `.context.md` notes, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. The index includes a full symbol jump map and a separate cross-part symbol map. Imports and constructor attributes are listed once in `README_AI.md`, rather than repeated across every sidecar. Sidecars contain concise scope/call-graph hints and short read-only neighboring excerpts. The machine manifest supports integrity and maintenance operations; AI contributors should not load it for routine navigation. In a multi-file scan, the `subpart/` container is controlled by the separate grouping checkbox.
 
 Existing profiles that predate the output-mode checkbox default to Extended V4 mode to preserve their previous behavior. Existing profiles also keep the historical grouped multi-file layout; optional Git ignore generation defaults off.
 
@@ -113,8 +113,8 @@ run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --max-lines 600 --max-bytes
 run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --compact-output --no-subpart
 run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --create-gitignore
 run_cli.bat split "D:\Project" --parts 4 --dry-run
-run_cli.bat verify "D:\ProjectOutput\main.parts"
-run_cli.bat join "D:\ProjectOutput\main.parts" -o "D:\Temp\main_restored.py"
+run_cli.bat verify "D:\ProjectOutput\main_part"
+run_cli.bat join "D:\ProjectOutput\main_part" -o "D:\Temp\main_restored.py"
 run_cli.bat clean "D:\ProjectOutput"
 ~~~
 
