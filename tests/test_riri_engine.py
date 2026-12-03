@@ -17,9 +17,10 @@ class EngineWorkflowTests(unittest.TestCase):
                 riri_engine.build_parser().parse_args(["split", "--help"])
 
         self.assertEqual(raised.exception.code, 0)
+        rendered_help = " ".join(output.getvalue().split())
         self.assertIn(
             f"+{riri_engine.SEMANTIC_LINE_OVERSHOOT_PERCENT}% lines",
-            output.getvalue(),
+            rendered_help,
         )
 
     def test_max_budget_keeps_complete_structural_function_within_ten_percent(self) -> None:
