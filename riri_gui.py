@@ -258,7 +258,7 @@ class RiriDashboard:
         self.output_entry = ttk.Entry(box, textvariable=self.output, width=38)
         self.output_entry.grid(row=1, column=1, sticky="ew", pady=5)
         self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
-        self._tip(self.output_entry, "Parent output directory. Riri writes generated results here, optionally inside the subfolder named to the right.")
+        self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
         browse_output = ttk.Button(box, text="Browse Output", command=self._browse_output)
         browse_output.grid(row=1, column=2, padx=(6, 0), pady=5)
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
@@ -270,7 +270,7 @@ class RiriDashboard:
             command=self._update_output_subfolder_state,
         )
         self.output_subfolder_check.grid(row=1, column=4, sticky="w", padx=(10, 4), pady=5)
-        self._tip(self.output_subfolder_check, "On: append the named subfolder to the selected output parent. Off: write directly into the selected output folder; Split remains available.")
+        self._tip(self.output_subfolder_check, "On: append the named container under Output before the per-source *_part folders. Off: place per-source *_part folders directly under Output; Split remains available for file and folder input.")
         self.output_subfolder_entry = ttk.Entry(box, textvariable=self.output_subfolder, width=24)
         self.output_subfolder_entry.grid(row=1, column=5, columnspan=2, sticky="ew", padx=(4, 0), pady=5)
         self._tip(self.output_subfolder_entry, "Name of the optional output subfolder (default: part). Disabled when Use subfolder is unchecked; path traversal is rejected.")
@@ -385,13 +385,13 @@ class RiriDashboard:
             variable=self.group_multi_file_parts,
         )
         self.group_parts_check.pack(side="left", padx=(0, 12))
-        self._tip(self.group_parts_check, "On: collect source .parts folders under one subpart/ container for multi-file folder scans. Off: put source .parts folders directly under Output. This setting does not affect the separate Use subfolder option.")
+        self._tip(self.group_parts_check, "On: collect per-source _part folders under one subpart/ container for multi-file folder scans. Off: put them directly under the effective Output folder. This setting does not affect the separate Use subfolder option.")
         self.gitignore_check = ttk.Checkbutton(
             output_options, text="Create optional .gitignore",
             variable=self.create_gitignore,
         )
         self.gitignore_check.pack(side="left")
-        self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *.parts/ folders from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
+        self._tip(self.gitignore_check, "Create a small .gitignore that excludes generated *_part/ folders (and legacy *.parts/ folders) from Git. This is only a Git convenience, not required by Split/Verify/Join/Clean. Off by default; an existing .gitignore is never overwritten.")
 
 
     def _build_estimate(self, parent: ttk.Frame) -> None:
@@ -733,7 +733,7 @@ class RiriDashboard:
         if not raw:
             return
         path = Path(normalize_path_text(raw)).expanduser()
-        base = path.parent if path.is_file() else path
+        base = path.parent
         self.updating_output = True
         self.output.set(normalize_path_text(base))
         self.updating_output = False
@@ -771,8 +771,6 @@ class RiriDashboard:
         ).resolve()
         if output.exists() and not output.is_dir():
             raise ValueError("The effective output path exists but is not a folder.")
-        if source.is_dir() and (output == source or output in source.parents):
-            raise ValueError("The output folder cannot be the source folder or one of its parents.")
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
                 value = int(raw)
@@ -1032,7 +1030,7 @@ class RiriDashboard:
 
     def _verify(self) -> None:
         folder = filedialog.askdirectory(
-            title="Choose a generated .parts folder to verify",
+            title="Choose a generated _part folder to verify",
             initialdir=self._output_initial_dir(),
         )
         if folder:
@@ -1040,12 +1038,12 @@ class RiriDashboard:
 
     def _join(self) -> None:
         folder = filedialog.askdirectory(
-            title="Choose a generated .parts folder to join",
+            title="Choose a generated _part folder to join",
             initialdir=self._output_initial_dir(),
         )
         if not folder:
             return
-        initial = Path(folder).name.removesuffix(".parts")
+        initial = Path(folder).name.removesuffix("_part").removesuffix(".parts")
         destination = filedialog.asksaveasfilename(title="Save reconstructed source as", initialfile=initial)
         if destination:
             self._run_engine(["join", folder, "--output", destination], "join")
