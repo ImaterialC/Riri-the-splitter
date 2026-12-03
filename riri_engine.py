@@ -36,8 +36,10 @@ from pathlib import Path
 from html.parser import HTMLParser
 from typing import Any, Iterable, Optional
 
+from riri_version import VERSION
+
 TOOL_ID = "riri_splitter"
-TOOL_VERSION = "4.0.0"
+TOOL_VERSION = VERSION
 ROOT_MARKER = ".ai-code-splitter-root.json"
 SOURCE_MANIFEST = "manifest.json"
 INDEX_MD = "INDEX.md"
