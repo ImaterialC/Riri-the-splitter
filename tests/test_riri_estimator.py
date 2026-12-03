@@ -1,10 +1,31 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from riri_estimator import estimate_source
+
+
+def settings(**overrides):
+    value = {
+        "max_lines": 100,
+        "max_bytes_kb": 64,
+        "max_tokens": 9000,
+        "threshold_lines": 100,
+        "threshold_bytes_kb": 32,
+        "context_lines": 24,
+        "max_file_mb": 128,
+        "encoding": "auto",
+        "extensions": "",
+        "ignore_patterns": "",
+        "include_sensitive": False,
+        "strategy": "max_budget",
+        "target_parts": 4,
+    }
+    value.update(overrides)
+    return value
 
 
 class EstimateTests(unittest.TestCase):
@@ -15,27 +36,63 @@ class EstimateTests(unittest.TestCase):
             root.mkdir()
             source = root / "large.py"
             source.write_text("def item():\n    return 1\n\n" * 200, encoding="utf-8")
-            settings = {
-                "max_lines": 100,
-                "max_bytes_kb": 64,
-                "max_tokens": 9000,
-                "threshold_lines": 100,
-                "threshold_bytes_kb": 32,
-                "context_lines": 24,
-                "max_file_mb": 128,
-                "encoding": "auto",
-                "extensions": "",
-                "ignore_patterns": "",
-                "include_sensitive": False,
-                "strategy": "max_budget",
-                "target_parts": 4,
-            }
-            result = estimate_source(root, output, settings)
+            result = estimate_source(root, output, settings())
+
             self.assertEqual(result["files"], 1)
             self.assertEqual(result["split_candidates"], 1)
             self.assertGreaterEqual(result["parts"], 2)
             self.assertGreater(result["output_mb"], 0)
             self.assertGreater(result["time_max"], result["time_min"])
+
+    def test_threshold_trigger_does_not_predict_split_when_all_budgets_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            (root / "small.py").write_text("x = 1\n" * 30, encoding="utf-8")
+            result = estimate_source(
+                root,
+                Path(folder) / "output",
+                settings(max_lines=500, threshold_lines=1, threshold_bytes_kb=1024),
+            )
+
+            self.assertEqual(result["files"], 1)
+            self.assertEqual(result["split_candidates"], 0)
+            self.assertEqual(result["parts"], 0)
+
+    def test_utf32_bom_is_decoded_instead_of_misread_as_utf16_or_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            text = "def item():\n    return 1\n\n" * 150
+            (root / "utf32.py").write_bytes(text.encode("utf-32"))
+            result = estimate_source(
+                root,
+                Path(folder) / "output",
+                settings(threshold_lines=1, threshold_bytes_kb=1024),
+            )
+
+            self.assertEqual(result["files"], 1)
+            self.assertEqual(result["skipped_binary"], 0)
+            self.assertGreater(result["tokens"], 0)
+            self.assertEqual(result["split_candidates"], 1)
+
+    def test_directory_scan_skips_file_and_directory_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / "source"
+            outside = base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "real.py").write_text("x = 1\n", encoding="utf-8")
+            (outside / "external.py").write_text("x = 2\n" * 1000, encoding="utf-8")
+            try:
+                (root / "linked.py").symlink_to(outside / "external.py")
+                (root / "linked_dir").symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symbolic links are not available in this environment")
+
+            result = estimate_source(root, base / "output", settings())
+            self.assertEqual(result["files"], 1)
 
 
 if __name__ == "__main__":
