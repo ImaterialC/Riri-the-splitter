@@ -965,8 +965,12 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 if dp[start] == inf:
                     continue
                 if not within_budgets(start, end, allow_semantic_overrun=True):
-                    # Line, byte, and token totals are monotonic as start moves left.
-                    break
+                    lc, bc, tc = segment_metrics(start, end)
+                    # Byte/token/soft-line overflow is monotonic as start moves left.
+                    if bc > max_bytes or tc > max_tokens or lc > soft_max_lines:
+                        break
+                    # A non-semantic start edge may become valid at an earlier AST edge.
+                    continue
                 lc, bc, tc = segment_metrics(start, end)
                 max_ratio = max(lc / max_lines, bc / max_bytes, tc / max_tokens)
                 target_ratio = 0.78
