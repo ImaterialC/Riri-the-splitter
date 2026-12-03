@@ -590,6 +590,7 @@ class RiriDashboard:
             extension_text = DEFAULT_EXTENSIONS_TEXT
             profile["extensions"] = extension_text
         self.extensions.set(extension_text)
+        self.extensions_entry.xview_moveto(0)
         self.ignore_patterns.set(profile["ignore_patterns"])
         self.include_sensitive.set(profile["include_sensitive"])
         self.force.set(profile["force"])
