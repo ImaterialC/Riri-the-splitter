@@ -264,6 +264,49 @@ class EngineWorkflowTests(unittest.TestCase):
                     self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
 
+    def test_force_refresh_preserves_edited_output_as_backup_in_both_modes(self) -> None:
+        for extended in (False, True):
+            with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "refresh.py"
+                output = base / "generated"
+                original = "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(24)).encode("utf-8")
+                source.write_bytes(original)
+                args = [
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "6", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0",
+                ]
+                if not extended:
+                    args.append("--compact-output")
+                self.assertEqual(riri_engine.main(args), 0)
+                part_dir = next(output.glob("*.parts"))
+                extra = part_dir / "user-notes.txt"
+                extra.write_text("keep this backup file", encoding="utf-8")
+                if extended:
+                    edited = sorted(part_dir.glob("*.py"))[0]
+                    edited.write_bytes(edited.read_bytes() + b"\n# user edit\n")
+                else:
+                    edited = part_dir / "INDEX.md"
+                    edited.write_text(edited.read_text(encoding="utf-8") + "\nUser note.\n", encoding="utf-8")
+                edited_content = edited.read_bytes()
+
+                self.assertEqual(riri_engine.main(args + ["--force"]), 0)
+                backups = list(output.glob("*.parts.backup-*"))
+                self.assertEqual(len(backups), 1)
+                backup_file = backups[0] / edited.name
+                self.assertEqual(backup_file.read_bytes(), edited_content)
+                self.assertTrue((backups[0] / extra.name).is_file())
+
+                fresh_part_dir = output / part_dir.name
+                self.assertTrue(fresh_part_dir.is_dir())
+                fresh_parts = sorted(fresh_part_dir.glob("*.py"))
+                self.assertEqual(b"".join(path.read_bytes() for path in fresh_parts), original)
+                self.assertEqual(riri_engine.main(["verify", str(fresh_part_dir)]), 0)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
