@@ -9,9 +9,9 @@ Riri turns large source files and project folders into structure-aware parts for
 - GUI: double-click `run_gui.bat`.
 - CLI: double-click `run_cli.bat` for the interactive workflow, or pass command-line options.
 - GUI startup: drag exactly one source file or one project folder onto `run_gui.bat`. While the GUI is open, drop exactly one file or folder anywhere inside its window.
-- The source status indicator shows file mode or folder mode, including recursive/top-level and extension-filter status. Multiple simultaneous items are rejected.
+- The source mode and file/folder count are shown inline beside **Source**. **Subfolders** and **Extensions** remain explicit scan controls, with full explanations in tooltips. Multiple simultaneous drop items are rejected.
 - Every actionable GUI control and primary action button has a tooltip describing its effect and relevant safety considerations. Secondary path/profile controls use compact Unicode/emoji icons (file, folder, output, open, save); the six primary actions remain text-only.
-- The GUI opens as a compact `980×640` window (minimum `820×540`) rather than maximizing. The Projects panel places the five profile slots on one short row and the profile name/save control on a second row. Folder fields, control padding, tab spacing, and optional Details height are tightened to fit the smaller workspace. **Details** remains collapsible and combines **Estimate** and **Activity** in one tabbed area, opening the relevant tab when either task runs.
+- The GUI opens as a compact `940×600` window (minimum `820×540`) rather than maximizing. The Projects panel places the five profile slots on one short row and the profile name/save control on a second row. Project Folders shows source mode/count inline, with shorter **Subfolders** and **Extensions** labels. Exact part count sits beside the Exact parts strategy. The Split / Options tab area fits the selected page's height instead of reserving unused height from the other tab. **Details** remains collapsible and combines **Estimate** and **Activity** in one tabbed area.
 - Configuration is separated into **Split** and **Options** tabs. Split keeps the strategy, part budgets, thresholds, and context-line settings together; Options has its own full-width workspace for scanning, safety, and output preferences.
 
 ## Source scan options
