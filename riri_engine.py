@@ -18,6 +18,7 @@ import argparse
 import ast
 import fnmatch
 import hashlib
+import math
 import io
 import json
 import os
