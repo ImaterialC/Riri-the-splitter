@@ -166,7 +166,7 @@ class RiriDashboard:
         )
         self.include_subfolders_check.grid(row=0, column=4, sticky="w", padx=(12, 4), pady=5)
         self.filter_extensions_check = ttk.Checkbutton(
-            box, text="Filter extensions", variable=self.filter_extensions,
+            box, text="Target extensions", variable=self.filter_extensions,
             command=self._source_options_changed,
         )
         self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(6, 4), pady=5)
