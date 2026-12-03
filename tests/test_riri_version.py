@@ -8,7 +8,7 @@ from riri_version import VERSION, bump_patch, parse_version
 class VersionTests(unittest.TestCase):
     def test_initial_version_uses_three_numeric_components(self) -> None:
         parsed = parse_version(VERSION)
-        self.assertRegex(VERSION, r"^[0-9]+\\.[0-9]+\\.[0-9]+$")
+        self.assertRegex(VERSION, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertEqual(parsed, tuple(int(part) for part in VERSION.split(".")))
 
     def test_patch_increment_changes_only_patch(self) -> None:
