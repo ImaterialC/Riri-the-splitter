@@ -1579,7 +1579,8 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
         }
         for part in manifest["parts"]
     ]
-    payload = json.dumps(minimal, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    payload = (json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
+               .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
     lines.extend([
         "", "The compact index embeds small integrity metadata for Verify, Join, cache, and safe cleanup.",
         "<!-- RIRI_COMPACT_MANIFEST",
@@ -1712,7 +1713,14 @@ def cmd_split(args: argparse.Namespace) -> int:
             _write_root_index(output_root, results)
         counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
         print("\n[SUMMARY] " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-        print(f"[INDEX] {output_root / INDEX_MD}")
+        if target.is_dir():
+            print(f"[INDEX] {output_root / INDEX_MD}")
+        else:
+            part_index = _source_part_dir(output_root, target, input_root) / INDEX_MD
+            if part_index.is_file():
+                print(f"[INDEX] {part_index}")
+            else:
+                print("[INDEX] No part index generated because the source was kept whole or skipped.")
         return 1 if any(x["status"] == "error" for x in results) else 0
     except Exception as exc:
         print(f"[ERROR] {type(exc).__name__}: {exc}")
@@ -1754,16 +1762,23 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
         if not manifest:
             raise RuntimeError(f"Invalid {SOURCE_MANIFEST}: {manifest_path}")
     else:
+        index_path = part_dir / INDEX_MD
         try:
-            index = (part_dir / INDEX_MD).read_text(encoding="utf-8")
+            index_size = index_path.stat().st_size
+            if index_size > 32 * 1024 * 1024:
+                raise RuntimeError("Compact INDEX.md exceeds the 32 MiB safety limit.")
+            index = index_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
-            raise RuntimeError(f"Missing compact index metadata: {part_dir / INDEX_MD}") from exc
+            raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
         pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
         match = re.search(pattern, index, flags=re.DOTALL)
         if not match:
             raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
+        metadata_text = match.group(1)
+        if len(metadata_text.encode("utf-8")) > 16 * 1024 * 1024:
+            raise RuntimeError("Embedded compact metadata exceeds the 16 MiB safety limit.")
         try:
-            manifest = json.loads(match.group(1))
+            manifest = json.loads(metadata_text)
         except (ValueError, TypeError) as exc:
             raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
         if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
