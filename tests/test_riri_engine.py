@@ -26,6 +26,14 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(split_code, 0)
             part_dirs = list(output.glob("*.parts"))
             self.assertEqual(len(part_dirs), 1)
+            self.assertTrue((part_dirs[0] / "manifest.json").is_file())
+            self.assertTrue((part_dirs[0] / "README_AI.md").is_file())
+            self.assertGreaterEqual(len(list(part_dirs[0].glob("*.context.md"))), 2)
+            extended_index = (part_dirs[0] / "INDEX.md").read_text(encoding="utf-8")
+            extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
+            self.assertIn(riri_engine.sha256_bytes(source_bytes), extended_index)
+            for part in extended_manifest["parts"]:
+                self.assertIn(part["sha256"], extended_index)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
             restored = base / "restored.py"
