@@ -85,7 +85,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
 
 
-**Latest automated verification:** the CI matrix completed successfully for Python 3.10, 3.12, and 3.13 on commit `81d7ecdadae36b327184736f9129db3075f2a20f` (Actions runs #157 and #158 both succeeded). It ran compile checks and the complete unittest suite. Windows 10/11 Tkinter rendering, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
+**Latest automated verification:** push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) completed successfully on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
 - [x] Update user documentation and PR body with behavior changes and limitations.
