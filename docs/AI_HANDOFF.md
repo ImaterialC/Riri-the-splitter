@@ -188,7 +188,7 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 
 ## 7.1 — Compact project-first dashboard
 
-The GUI now opens at a normal `1120x740` window size with a `900x620` minimum; it no longer requests the Windows `zoomed` state. The layout is intentionally project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
+The GUI now opens at a compact `980x640` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. Widget padding, button heights, row gaps, path-entry requested widths, tab padding, and optional Details content heights were reduced together. The Projects panel uses two rows: five preset slots on top, then profile name and Save. The layout remains project-first: profile selection and source/output folders lead the workspace, followed by split settings and the six primary actions.
 
 The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary path/profile controls use compact Unicode/emoji icon-only buttons: 📄 selects a source file, 📁 selects a source folder, 📂 selects the output folder, ↗ opens the output folder, and 💾 saves the active profile. Each has a descriptive tooltip; do not remove those tooltips. The icons use Windows' built-in Segoe UI Emoji font and add no third-party assets or runtime dependencies.
 
