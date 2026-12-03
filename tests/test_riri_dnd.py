@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from riri_dnd import resolve_single_drop, source_kind
+from riri_splitter.dnd import resolve_single_drop, source_kind
 
 
 class DropPathTests(unittest.TestCase):

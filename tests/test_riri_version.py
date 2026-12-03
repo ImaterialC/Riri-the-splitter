@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from riri_version import VERSION, bump_patch, parse_version
+from riri_splitter.version import VERSION, bump_patch, parse_version
 
 
 class VersionTests(unittest.TestCase):

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from riri_estimator import estimate_source
+from riri_splitter.estimator import estimate_source
 
 
 def settings(**overrides):

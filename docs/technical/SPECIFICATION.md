@@ -1,0 +1,96 @@
+# Technical Specification
+
+## Product and runtime
+
+Riri Splitter is a Windows desktop and command-line utility for turning one source file or project folder into structure-aware, AI-navigable parts. Runtime support is Windows 10/11 and Python 3.10 or newer. The application uses the Python standard library; Tkinter is required for the GUI. Source data is read-only.
+
+## Repository and module architecture
+
+- `src/riri_splitter/bootstrap.py`: minimal GUI startup and first-window paint.
+- `src/riri_splitter/gui.py`: Tkinter dashboard, user interaction, and background task orchestration.
+- `src/riri_splitter/engine.py`: scanning, parsing, partitioning, output generation, Verify/Join/Clean, and CLI commands.
+- `src/riri_splitter/estimator.py`: sample-based Estimate calculations.
+- `src/riri_splitter/dnd.py`: Windows Explorer file-drop integration and source-kind probing.
+- `src/riri_splitter/profiles.py`: five profile slots and persistence.
+- `src/riri_splitter/paths.py`: path normalization and output folder validation.
+- `src/riri_splitter/log.py`: timestamp formatting shared by GUI and engine.
+- `src/riri_splitter/extensions.py`: lightweight supported-extension list.
+- `src/riri_splitter/version.py`: canonical application version.
+- `launchers/`: Windows GUI and CLI launchers. `tests/`: automated tests. `.github/workflows/`: CI and post-merge version automation.
+
+The package initializer must stay lightweight. Runtime modules import each other using package-relative imports. GUI engine operations run as `python -m riri_splitter.engine`; launcher scripts set `PYTHONPATH` to the repository's `src` directory.
+
+## Startup sequence
+
+1. The GUI launcher starts `pythonw -m riri_splitter.bootstrap`.
+2. Bootstrap creates the Tk root and a minimal loading surface. It enters `mainloop()` before importing the full dashboard module.
+3. After the initial event/paint opportunity, bootstrap mounts the dashboard on the same root window.
+4. The dashboard creates its workspace shell, then constructs project controls, settings/profile state, and Estimate/Log views across separate Tk callbacks.
+5. Windows drag-and-drop setup and any launcher-provided source selection are deferred until after the dashboard is available.
+
+The initial window and the fully ready workspace are separate milestones. Startup timing in the activity log measures the time from bootstrap entry until the workspace is ready. Do not claim a fixed startup duration from CI: cold-start and first-paint measurements must be collected on a real Windows desktop.
+
+## Source selection and scanning
+
+A source is one regular file or one project directory. Folder scans can be recursive or top-level only and can be filtered by an extension allowlist. Ignore patterns, built-in ignored directories, sensitive-path filtering, binary detection, and the configured maximum source file size constrain the scan. Special files such as pipes, sockets, and devices are not regular source files and are excluded.
+
+The default behavior excludes common credential names and credential directories. The opt-in sensitive-file setting can include them; it is not a secret scanner and does not inspect every possible credential format. Treat generated output as potentially sensitive when that option is enabled.
+
+## Partitioning and encoding
+
+The engine detects the source encoding or honors an explicit encoding selection. It retains the original source bytes when writing source parts. Parsing and symbol extraction are used to prefer meaningful structural boundaries when supported; fallback boundaries are available for formats or syntax that cannot be parsed structurally.
+
+The three per-part constraints are independent:
+
+- **Lines:** configured normal physical-line target. Maximum-budget mode may preserve a complete structure up to the documented 10% structural allowance.
+- **Size:** maximum encoded bytes per part; a hard ceiling.
+- **Tokens:** maximum rough estimated tokens per part; a hard ceiling and not a model-specific tokenizer guarantee.
+
+Maximum-budget mode finds a practical part count subject to all active budgets. Exact-parts mode requests the selected count for each eligible file and keeps budgets strict; infeasible requests are reported. A structural unit larger than the hard size/token ceilings may span multiple parts.
+
+## Estimate model
+
+Estimate samples up to 64 KiB per candidate file. Small files may be read in full; large-file line and token totals are scaled from the sample relative to file size. The result reports its sampling basis and an approximate runtime range. Part rows are balanced projections, not the final parser/partitioner boundaries. Estimated token counts are lexical heuristics and must always be labelled approximate.
+
+## Output contract
+
+The selected Output is a parent directory. For every eligible source file, Riri creates a per-source directory named `<source-stem>_part`. Multi-file scans may group those directories under `subpart/`; the independent Use subfolder option can add a container such as `part/` above the result layout.
+
+The output root contains an ownership marker used by safe cleanup. A project-level `INDEX.md` is created for multi-file folder scans and links to each per-source index. A single-file run does not create a redundant project index. Each per-source directory contains the exact-byte source parts and an `INDEX.md` with part ranges and navigation information. The `subpart/` container itself has no third index.
+
+### Compact mode (default for new profiles)
+
+Compact mode keeps the per-source directory focused on source parts and `INDEX.md`, with `.riri-integrity.json` as machine-only metadata. Routine AI navigation is project index (when present) → per-source index → relevant source part(s). The integrity file supports Verify, Join, cache validation, stale-output checks, and safe Clean; do not load it into an AI prompt by default.
+
+### Extended context mode
+
+Extended mode adds `manifest.json`, `README_AI.md`, and per-part `*.context.md` sidecars. These artifacts provide optional AI reading guidance and local scope context. The manifest is also used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
+
+The optional generated `.gitignore` is a Git convenience only. It must not overwrite an existing `.gitignore`.
+
+## Actions and integrity
+
+- **Estimate:** read metadata/sample data and compute planning projections; no generated output.
+- **Dry Run:** report source candidates and output plan without publishing parts.
+- **Split Now:** partition and publish generated files after integrity checks.
+- **Verify Parts:** validate source/part digests, metadata, and reconstructability.
+- **Join Parts:** concatenate ordered parts to reconstruct the source; modified parts are rejected unless an explicit override is selected.
+- **Clean Output:** remove only unchanged, verifiably Riri-owned generated part directories. Modified files, extra files, and unowned directories are retained.
+
+Both output modes preserve byte-exact source parts and SHA-256 integrity. Machine metadata is size-bounded; reconstructed source output is subject to the engine's safety cap. Force refresh stages replacement output and preserves a backup when existing generated content has user modifications.
+
+## Profiles and configuration
+
+The GUI provides five independent profiles. Profiles are persisted outside the source project in the user's configuration directory. Each profile stores source/output paths, scan filters, split strategy and budgets, encoding, ignore rules, safety options, grouping, output mode, and context settings. A missing profile store is a normal first-run condition. Existing unreadable, malformed, or unsupported profile data must not be silently replaced by defaults.
+
+## Logging and reporting
+
+Activity records use local timezone-aware timestamps. Split reporting identifies processing phases and elapsed durations, reports generated artifact names and byte sizes, and separates source-part estimates, AI-facing Markdown, and machine-only metadata. AI navigation cost is a heuristic symbol-lookup simulation, not a provider billing prediction. A generated result should distinguish one-time source listings from subsequent per-file progress to avoid repeating long absolute paths.
+
+## CLI
+
+The CLI module is `riri_splitter.cli`; engine subcommands are `split`, `verify`, `join`, and `clean`. The Windows launcher is `launchers/run_cli.bat`. Use `--help` for authoritative command options and `--version` for the application version.
+
+## Verification
+
+CI runs `python -m compileall -q src/riri_splitter tests` and `python -m unittest discover -s tests -v` on Windows and Linux across supported Python versions. CI does not substitute for interactive Windows checks of Tk rendering, first paint, Explorer drop behavior, or cold-start timing.

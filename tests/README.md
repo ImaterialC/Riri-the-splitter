@@ -1,9 +1,10 @@
-# Tests
+# Test suite
 
-Run from the repository root:
+Run from the repository root in PowerShell:
 
-~~~bat
+```powershell
+$env:PYTHONPATH = "src"
 py -3 -m unittest discover -s tests -v
-~~~
+```
 
-The test suite covers profile isolation, complete profile persistence, and quick-estimate calculations.
+CI compiles the application package and runs the same suite on Windows and Linux.

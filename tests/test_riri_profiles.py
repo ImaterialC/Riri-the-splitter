@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from riri_profiles import DEFAULT_PROFILE, normalize_profile
+from riri_splitter.profiles import DEFAULT_PROFILE, normalize_profile
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
