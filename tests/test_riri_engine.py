@@ -57,6 +57,43 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest = riri_engine.load_part_manifest(part_dirs[0])
             self.assertEqual(len(manifest["parts"]), 3)
 
+    def test_directory_scan_respects_recursion_and_extension_options(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            (source / "top.py").write_text("top = 1\n", encoding="utf-8")
+            (source / "top.log").write_text("log entry\n", encoding="utf-8")
+            (nested / "child.py").write_text("child = 1\n", encoding="utf-8")
+            (nested / "child.log").write_text("nested log\n", encoding="utf-8")
+            output = base / "output"
+
+            parser = riri_engine.build_parser()
+            top_level = parser.parse_args([
+                "split", str(source), "--no-recursive", "--extensions", ".py",
+            ])
+            top_level.extensions = {".py"}
+            files, _ = riri_engine.collect_targets(source, output, top_level)
+            self.assertEqual({path.name for path in files}, {"top.py"})
+
+            all_top_level = parser.parse_args([
+                "split", str(source), "--no-recursive", "--all-extensions",
+            ])
+            all_top_level.extensions = set(riri_engine.SUPPORTED_EXTENSIONS)
+            files, _ = riri_engine.collect_targets(source, output, all_top_level)
+            self.assertEqual({path.name for path in files}, {"top.py", "top.log"})
+
+            recursive = parser.parse_args([
+                "split", str(source), "--extensions", ".py",
+            ])
+            recursive.extensions = {".py"}
+            files, _ = riri_engine.collect_targets(source, output, recursive)
+            self.assertEqual(
+                {path.relative_to(source).as_posix() for path in files},
+                {"top.py", "nested/child.py"},
+            )
+
     def test_cli_rejects_invalid_budgets_before_processing(self) -> None:
         with self.assertRaises(SystemExit):
             riri_engine.build_parser().parse_args([
