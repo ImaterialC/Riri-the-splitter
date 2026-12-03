@@ -1809,7 +1809,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"Riri Splitter {TOOL_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sp = sub.add_parser("split", help="Split one source file or scan a directory recursively")
+    sp = sub.add_parser("split", help="Split one source file or scan a directory; recursive scanning is enabled by default")
     sp.add_argument("target", help="File or directory to process")
     sp.add_argument("-o", "--output", help="Separate output folder (default: .riri_output beside the source)")
     sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
