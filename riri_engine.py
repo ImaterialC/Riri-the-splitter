@@ -2214,80 +2214,294 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
     raise RuntimeError("Could not allocate a unique generated project-index filename.")
 
 
+def _format_duration(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    whole = int(seconds)
+    hours, remainder = divmod(whole, 3600)
+    minutes, secs = divmod(remainder, 60)
+    millis = int((seconds - whole) * 1000)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+    if minutes:
+        return f"{minutes:02d}:{secs:02d}.{millis:03d}"
+    return f"{secs:02d}.{millis:03d}s"
+
+
+def _format_bytes(value: int) -> str:
+    amount = float(max(0, value))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if amount < 1024 or unit == "TiB":
+            return f"{int(amount):,} B" if unit == "B" else f"{amount:,.2f} {unit}"
+        amount /= 1024
+    return f"{amount:,.2f} TiB"
+
+
+def _text_file_token_count(path: Path) -> int:
+    try:
+        text = _read_text_limited(path, max_bytes=64 * 1024 * 1024)
+    except (OSError, UnicodeError, RuntimeError):
+        return 0
+    return rough_tokens(text)
+
+
+def _report_split_outputs(
+    output_root: Path,
+    results: list[dict[str, Any]],
+    root_index_path: Path | None,
+    log: Callable[[str], None],
+) -> None:
+    """Inventory artefacts and estimate the one-target AI navigation route."""
+    total_files = 0
+    total_bytes = 0
+
+    def add_root_file(path: Path, role: str, count_tokens: bool = False) -> int:
+        nonlocal total_files, total_bytes
+        if not path.is_file() or path.is_symlink() or _is_junction(path):
+            return 0
+        size = path.stat().st_size
+        tokens = _text_file_token_count(path) if count_tokens else 0
+        total_files += 1
+        total_bytes += size
+        try:
+            display = path.relative_to(output_root).as_posix()
+        except ValueError:
+            display = str(path)
+        token_note = f"~{tokens:,} estimated tokens" if count_tokens else "excluded from AI prompt route"
+        log(f"  {display} | {_format_bytes(size)} | {role} | {token_note}")
+        return tokens
+
+    log("[OUTPUT] Root-level generated artefacts:")
+    root_project_tokens = 0
+    add_root_file(output_root / ROOT_MARKER, "machine-only ownership marker")
+    if root_index_path is not None:
+        root_project_tokens = add_root_file(root_index_path, "AI project navigation index", count_tokens=True)
+    gitignore = output_root / ".gitignore"
+    if _is_generated_root_artifact(gitignore):
+        add_root_file(gitignore, "optional generated Git ignore")
+
+    split_results = [
+        item for item in results
+        if item.get("status") in {"split", "cached"} and item.get("output")
+    ]
+    for result in split_results:
+        part_dir = Path(result["output"])
+        if not part_dir.is_dir():
+            continue
+        try:
+            manifest = load_part_manifest(part_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            log(f"[OUTPUT][WARN] Cannot inventory {part_dir}: {exc}")
+            continue
+        extended = manifest.get("extended_output", True) is True
+        legacy_compact = manifest.get("_legacy_embedded_metadata") is True
+        part_items = manifest.get("parts", [])
+        part_by_name = {str(item["filename"]): item for item in part_items}
+        expected_names = {INDEX_MD}
+        if extended:
+            expected_names.update({SOURCE_MANIFEST, README_AI})
+        elif not legacy_compact:
+            expected_names.add(COMPACT_METADATA)
+        if _has_symbol_index(manifest):
+            expected_names.add(SYMBOL_INDEX)
+        for item in part_items:
+            expected_names.add(str(item["filename"]))
+            if extended and item.get("context_filename"):
+                expected_names.add(str(item["context_filename"]))
+
+        rows: list[tuple[str, int, int | None, str]] = []
+        for name in sorted(expected_names):
+            path = part_dir / name
+            if not path.is_file() or path.is_symlink() or _is_junction(path):
+                continue
+            size = path.stat().st_size
+            total_files += 1
+            total_bytes += size
+            if name in part_by_name:
+                tokens: int | None = int(part_by_name[name].get("est_tokens", 0))
+                role = "source part; estimate from manifest"
+            elif name in {SOURCE_MANIFEST, COMPACT_METADATA}:
+                tokens = None
+                role = "machine-only integrity metadata; never include in AI prompt"
+            elif name.endswith(".context.md"):
+                tokens = _text_file_token_count(path)
+                role = "optional per-part context; load only when needed"
+            elif name == README_AI:
+                tokens = _text_file_token_count(path)
+                role = "short optional navigation guide"
+            elif name == SYMBOL_INDEX:
+                tokens = _text_file_token_count(path)
+                role = "on-demand symbol lookup map"
+            elif name == INDEX_MD:
+                tokens = _text_file_token_count(path)
+                role = "source navigation index"
+            else:
+                tokens = _text_file_token_count(path)
+                role = "generated text"
+            rows.append((name, size, tokens, role))
+
+        try:
+            dir_label = part_dir.relative_to(output_root).as_posix()
+        except ValueError:
+            dir_label = str(part_dir)
+        log(f"[OUTPUT] {dir_label}/ ({len(rows):,} artefact file(s)):")
+        for name, size, tokens, role in rows:
+            token_note = "machine-only; excluded from AI route" if tokens is None else f"~{tokens:,} estimated tokens"
+            log(f"  {name} | {_format_bytes(size)} | {role} | {token_note}")
+
+        source_tokens = int(manifest.get("source_estimated_tokens", result.get("estimated_tokens", 0)))
+        source_index_tokens = next((tokens or 0 for name, _size, tokens, _role in rows if name == INDEX_MD), 0)
+        symbols_tokens = next((tokens or 0 for name, _size, tokens, _role in rows if name == SYMBOL_INDEX), 0)
+        guide_tokens = next((tokens or 0 for name, _size, tokens, _role in rows if name == README_AI), 0)
+        part_tokens = [int(item.get("est_tokens", 0)) for item in part_items]
+        average_part_tokens = round(sum(part_tokens) / len(part_tokens)) if part_tokens else 0
+        context_tokens = [
+            next((tokens or 0 for name, _size, tokens, _role in rows if name == item.get("context_filename")), 0)
+            for item in part_items if item.get("context_filename")
+        ]
+        average_context_tokens = round(sum(context_tokens) / len(context_tokens)) if context_tokens else 0
+
+        route_tokens = root_project_tokens + source_index_tokens + symbols_tokens + average_part_tokens
+        difference = source_tokens - route_tokens
+        percent = difference / source_tokens * 100 if source_tokens else 0.0
+        log(f"[AI ROUTE] {manifest.get('source_relative_path', part_dir.name)}")
+        route_items = []
+        if root_project_tokens:
+            route_items.append(f"root INDEX ~{root_project_tokens:,}")
+        route_items.extend([
+            f"source INDEX ~{source_index_tokens:,}",
+            f"SYMBOLS.md ~{symbols_tokens:,}",
+            f"one average part ~{average_part_tokens:,}",
+        ])
+        log(f"  One-target route: {' + '.join(route_items)} = ~{route_tokens:,} tokens.")
+        if source_tokens:
+            if difference >= 0:
+                log(f"  Unsplit source: ~{source_tokens:,} tokens; estimated saving ~{difference:,} ({percent:.1f}%).")
+            else:
+                log(f"  Unsplit source: ~{source_tokens:,} tokens; navigation overhead ~{-difference:,} ({-percent:.1f}%).")
+        else:
+            log("  Unsplit source token estimate unavailable.")
+        if extended:
+            optional_route = route_tokens + guide_tokens + average_context_tokens
+            log(
+                f"  Optional context route: one-target route + README_AI ~{guide_tokens:,} "
+                f"+ one average sidecar ~{average_context_tokens:,} = ~{optional_route:,} tokens."
+            )
+        spanning: list[tuple[int, str, int]] = []
+        for symbol in manifest.get("symbols", []):
+            if symbol.get("kind") not in {"function", "async_function", "class"}:
+                continue
+            start_line = int(symbol.get("start_line", 0))
+            end_line = int(symbol.get("end_line", start_line))
+            linked = [
+                item for item in part_items
+                if not (
+                    int(item.get("end_line", 0)) < start_line
+                    or int(item.get("start_line", 0)) > end_line
+                )
+            ]
+            if len(linked) > 1:
+                source_tokens_for_symbol = sum(int(item.get("est_tokens", 0)) for item in linked)
+                spanning.append((
+                    len(linked),
+                    str(symbol.get("qualified_name", symbol.get("name", "?"))),
+                    source_tokens_for_symbol,
+                ))
+        if spanning:
+            count, name, linked_tokens = max(spanning, key=lambda row: (row[0], row[2]))
+            cross_route = root_project_tokens + source_index_tokens + symbols_tokens + linked_tokens
+            log(f"  Cross-part example: {name} spans {count} parts; all linked parts cost ~{cross_route:,} tokens.")
+        log("  Machine manifest/metadata is not in this route. Counts are heuristics, not exact model-token billing.")
+
+    log(f"[OUTPUT TOTAL] {total_files:,} generated file(s); {_format_bytes(total_bytes)} total artefact size.")
+
+
 def cmd_split(args: argparse.Namespace) -> int:
     target = Path(args.target).expanduser().resolve()
     if not target.exists():
-        print(f"[ERROR] Target does not exist: {target}")
+        print(f"[ERROR] Target does not exist: {target}", flush=True)
         return 2
-    # Output is a user-selected parent directory. Per-source *_part folders
-    # are created beneath it; do not force an extra generic directory.
     output_root = Path(args.output).expanduser().resolve() if args.output else target.parent
+    started_tick = perf_counter()
+
+    def log(message: str) -> None:
+        timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        elapsed = _format_duration(perf_counter() - started_tick)
+        print(f"[{timestamp}][+{elapsed}] {message}", flush=True)
+
+    log(f"[RUN] Split started. Source={target}; Output={output_root}")
+    root_index_path: Path | None = None
     try:
-        print(f"[SCAN] Starting target scan: {target}", flush=True)
-        files, input_root = collect_targets(
-            target, output_root, args,
-            progress=lambda message: print(message, flush=True),
-        )
+        log("[SCAN] Discovering source files.")
+        files, input_root = collect_targets(target, output_root, args, progress=log)
         if not files:
-            print("[INFO] No supported text/source files found.", flush=True)
+            log("[RESULT] No supported source files found; no part output was created.")
+            log(f"[RUN END] Duration {_format_duration(perf_counter() - started_tick)}.")
             return 0
-        # Multi-file grouping is configurable; keep the historical grouped default.
         args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
-        # Disambiguate same-stem files in one source directory without adding a
-        # period/extension to their generated output directory names.
         stem_groups: dict[tuple[Path, str], list[Path]] = {}
         for source_path in files:
             normalized_output_name = _source_part_dir_name(source_path).casefold()
             stem_groups.setdefault((source_path.parent.resolve(), normalized_output_name), []).append(source_path.resolve())
         args.duplicate_part_sources = {
-            source_path
-            for group in stem_groups.values() if len(group) > 1
-            for source_path in group
+            source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
-        print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}", flush=True)
+        log(f"[SCAN] {len(files):,} candidate file(s); output directory: {output_root}")
         if args.dry_run:
             for path in files:
-                print(f"[DRY] {path}")
+                log(f"[DRY RUN] {path}")
+            log(f"[RUN END] Dry run duration {_format_duration(perf_counter() - started_tick)}; no output was written.")
             return 0
         _ensure_output_root(output_root)
         if args.create_gitignore:
             _write_optional_gitignore(output_root)
-        results = []
+        results: list[dict[str, Any]] = []
         for file_number, path in enumerate(files, 1):
-            print(f"[FILE {file_number:,}/{len(files):,}] Starting: {path}", flush=True)
+            file_tick = perf_counter()
+            log(f"[FILE {file_number:,}/{len(files):,}] START {path}")
             try:
                 result = split_one(
                     path, output_root, input_root, args,
-                    progress=lambda message: print(f"  [PROGRESS] {message}", flush=True),
+                    progress=lambda message, source=path: log(f"[FILE {source.name}] {message}"),
                 )
             except Exception as exc:
-                result = {"status": "error", "source": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+                result = {
+                    "status": "error",
+                    "source": str(path),
+                    "reason": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc(limit=8),
+                }
+            result["elapsed_seconds"] = perf_counter() - file_tick
             results.append(result)
-            status = result["status"].upper()
-            msg = result.get("output") or result.get("reason", "")
-            print(f"[{status}] {path} — {msg}", flush=True)
+            status = str(result.get("status", "unknown")).upper()
+            detail = result.get("output") or result.get("reason", "")
+            log(f"[FILE {file_number:,}/{len(files):,}] END {status} after {_format_duration(result['elapsed_seconds'])}: {path} — {detail}")
             for warning in result.get("warnings", []):
-                print(f"  [WARN] {warning}", flush=True)
+                log(f"[WARN] {warning}")
+            if result.get("traceback"):
+                for line in str(result["traceback"]).rstrip().splitlines():
+                    log(f"[TRACE] {line}")
         if target.is_dir() and len(files) > 1:
-            _write_root_index(output_root, results)
-        counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
-        print("\n[SUMMARY] " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-        if target.is_dir() and len(files) > 1:
-            print(f"[INDEX] Project overview: {output_root / INDEX_MD}")
+            root_index_path = _write_root_index(output_root, results)
+            log(f"[INDEX] Project overview created: {root_index_path}")
         elif len(files) == 1:
-            part_index = _source_part_dir(
-                output_root, files[0], input_root,
-                group_parts=bool(getattr(args, "group_parts", False)),
-                duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
-            ) / INDEX_MD
-            if part_index.is_file():
-                print(f"[INDEX] Source map: {part_index}")
-            else:
-                print("[INDEX] No part index generated because the source was kept whole or skipped.")
-        return 1 if any(x["status"] == "error" for x in results) else 0
+            part_dir_value = results[0].get("output")
+            if part_dir_value:
+                index_path = Path(part_dir_value) / INDEX_MD
+                if index_path.is_file():
+                    log(f"[INDEX] Source navigation created: {index_path}")
+        counts = {key: sum(1 for result in results if result["status"] == key) for key in {item["status"] for item in results}}
+        log("[SUMMARY] " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
+        _report_split_outputs(output_root, results, root_index_path, log)
+        finished = datetime.now().astimezone().isoformat(timespec="seconds")
+        log(f"[RUN END] Finished {finished}; total duration {_format_duration(perf_counter() - started_tick)}.")
+        return 1 if any(result["status"] == "error" for result in results) else 0
     except Exception as exc:
-        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        log(f"[ERROR] {type(exc).__name__}: {exc}")
+        for line in traceback.format_exc(limit=10).rstrip().splitlines():
+            log(f"[TRACE] {line}")
+        log(f"[RUN END] Failed after {_format_duration(perf_counter() - started_tick)}.")
         return 2
+
 
 
 def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
