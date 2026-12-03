@@ -158,6 +158,8 @@ class EstimateTests(unittest.TestCase):
             self.assertEqual(detail["parts_by_budget"]["lines"], 1)
             self.assertGreater(detail["parts_by_budget"]["size"], 1)
             self.assertEqual(detail["part_count_drivers"], ["size"])
+            self.assertGreater(len(detail["parts"]), 1)
+            self.assertTrue(all(part["lines"] >= 1 for part in detail["parts"]))
 
     def test_token_budget_is_reported_as_the_part_count_driver(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
