@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import math
+import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -15,6 +16,7 @@ from typing import Any
 from riri_estimator import estimate_source
 from riri_dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
 from riri_profiles import PROFILE_COUNT, load_store, save_store
+from riri_paths import normalize_path_text, resolve_output_path
 
 APP_DIR = Path(__file__).resolve().parent
 ENGINE_FILE = APP_DIR / "riri_engine.py"
@@ -45,6 +47,10 @@ class RiriDashboard:
         self.profile_name = tk.StringVar()
         self.source = tk.StringVar()
         self.output = tk.StringVar()
+        self.output_subfolder = tk.StringVar(value=".riri_output")
+        self.output_subfolder_enabled = tk.BooleanVar(value=True)
+        self.include_subfolders = tk.BooleanVar(value=True)
+        self.filter_extensions = tk.BooleanVar(value=True)
         self.strategy = tk.StringVar()
         self.target_parts = tk.StringVar()
         self.max_lines = tk.StringVar()
@@ -142,19 +148,53 @@ class RiriDashboard:
     def _build_paths(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="Project Paths", padding=10)
         box.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        box.columnconfigure(1, weight=1)
-        ttk.Label(box, text="Source file / folder").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(box, textvariable=self.source).grid(row=0, column=1, sticky="ew", pady=4)
-        ttk.Button(box, text="Browse File", command=self._browse_file).grid(row=0, column=2, padx=(6, 0))
-        ttk.Button(box, text="Browse Folder", command=self._browse_folder).grid(row=0, column=3, padx=(6, 0))
-        ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(box, textvariable=self.output).grid(row=1, column=1, sticky="ew", pady=4)
+        box.columnconfigure(1, weight=3)
+        box.columnconfigure(6, weight=1)
+
+        ttk.Label(box, text="Source").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=5)
+        self.source_entry = ttk.Entry(box, textvariable=self.source, width=38)
+        self.source_entry.grid(row=0, column=1, sticky="ew", pady=5)
+        self.source_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.source))
+        ttk.Button(box, text="Browse File", command=self._browse_file).grid(
+            row=0, column=2, padx=(6, 0), pady=5
+        )
+        ttk.Button(box, text="Browse Folder", command=self._browse_folder).grid(
+            row=0, column=3, padx=(6, 0), pady=5
+        )
+        self.include_subfolders_check = ttk.Checkbutton(
+            box, text="Include subfolders", variable=self.include_subfolders,
+            command=self._source_options_changed,
+        )
+        self.include_subfolders_check.grid(row=0, column=4, sticky="w", padx=(12, 4), pady=5)
+        self.filter_extensions_check = ttk.Checkbutton(
+            box, text="Filter extensions", variable=self.filter_extensions,
+            command=self._source_options_changed,
+        )
+        self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(6, 4), pady=5)
+        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=24)
+        self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(4, 0), pady=5)
+
+        ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=5)
+        self.output_entry = ttk.Entry(box, textvariable=self.output, width=38)
+        self.output_entry.grid(row=1, column=1, sticky="ew", pady=5)
+        self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
         ttk.Button(box, text="Browse Output", command=self._browse_output).grid(
-            row=1, column=2, columnspan=2, sticky="ew", padx=(6, 0)
+            row=1, column=2, padx=(6, 0), pady=5
+        )
+        self.output_subfolder_check = ttk.Checkbutton(
+            box, text="Use subfolder", variable=self.output_subfolder_enabled,
+            command=self._update_output_subfolder_state,
+        )
+        self.output_subfolder_check.grid(row=1, column=3, columnspan=2, sticky="w", padx=(10, 4), pady=5)
+        self.output_subfolder_entry = ttk.Entry(
+            box, textvariable=self.output_subfolder, width=24
+        )
+        self.output_subfolder_entry.grid(
+            row=1, column=5, columnspan=2, sticky="ew", padx=(4, 0), pady=5
         )
 
         indicator = ttk.Frame(box)
-        indicator.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(7, 0))
+        indicator.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(7, 0))
         self.source_lamp = tk.Canvas(
             indicator, width=18, height=18, highlightthickness=0, bd=0
         )
@@ -163,12 +203,15 @@ class RiriDashboard:
             3, 3, 15, 15, fill="#8A8F98", outline=""
         )
         self.source_mode = tk.StringVar(value="NO SOURCE SELECTED")
-        ttk.Label(indicator, textvariable=self.source_mode, font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(
+            indicator, textvariable=self.source_mode, font=("Segoe UI", 9, "bold")
+        ).pack(side="left")
         ttk.Label(
             indicator,
-            text="Drop exactly one file or one folder anywhere in this window.",
+            text="Drop one file or one folder anywhere in this window.",
             foreground="#666666",
         ).pack(side="right")
+        self._update_output_subfolder_state()
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         columns = ttk.Frame(parent)
@@ -218,9 +261,6 @@ class RiriDashboard:
         ttk.Label(scan, text="Encoding").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
         ttk.Entry(scan, textvariable=self.encoding).grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
         ttk.Label(scan, text="auto, utf-8, cp932, etc.").grid(row=1, column=1, columnspan=2, sticky="w")
-        ttk.Label(scan, text="Extensions").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(scan, textvariable=self.extensions).grid(row=2, column=1, columnspan=2, sticky="ew", pady=4)
-        ttk.Label(scan, text="Comma-separated; blank uses all supported types.").grid(row=3, column=1, columnspan=2, sticky="w")
         ttk.Label(scan, text="Ignore patterns").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         ttk.Entry(scan, textvariable=self.ignore_patterns).grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
         ttk.Label(scan, text="Comma-separated file or folder patterns.").grid(row=5, column=1, columnspan=2, sticky="w")
@@ -299,6 +339,10 @@ class RiriDashboard:
         self.source.set(profile["source"])
         self.output.set(profile["output"])
         self.output_is_auto = bool(profile["output_is_auto"])
+        self.output_subfolder.set(profile["output_subfolder"])
+        self.output_subfolder_enabled.set(profile["output_subfolder_enabled"])
+        self.include_subfolders.set(profile["include_subfolders"])
+        self.filter_extensions.set(profile["filter_extensions"])
         self.strategy.set(profile["strategy"])
         self.target_parts.set(str(profile["target_parts"]))
         self.max_lines.set(str(profile["max_lines"]))
@@ -326,9 +370,13 @@ class RiriDashboard:
     def _capture_profile(self) -> dict[str, Any]:
         return {
             "name": self.profile_name.get().strip() or f"Project {self.active_profile + 1}",
-            "source": self.source.get().strip().strip('"'),
-            "output": self.output.get().strip().strip('"'),
+            "source": normalize_path_text(self.source.get()),
+            "output": normalize_path_text(self.output.get()),
             "output_is_auto": bool(self.output_is_auto),
+            "output_subfolder": self.output_subfolder.get().strip(),
+            "output_subfolder_enabled": bool(self.output_subfolder_enabled.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
             "strategy": self.strategy.get() or "max_budget",
             "target_parts": self.target_parts.get(),
             "max_lines": self.max_lines.get(),
@@ -382,8 +430,35 @@ class RiriDashboard:
 
     def _source_changed(self, *_args: Any) -> None:
         self._update_source_indicator()
+        self._update_source_controls()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
+
+    def _normalize_path_field(self, variable: tk.StringVar) -> None:
+        raw = variable.get()
+        normalized = normalize_path_text(raw)
+        if raw != normalized:
+            variable.set(normalized)
+
+    def _update_source_controls(self) -> None:
+        kind = source_kind(self.source.get().strip())
+        enabled = kind == "folder"
+        state = "normal" if enabled else "disabled"
+        self.include_subfolders_check.configure(state=state)
+        self.filter_extensions_check.configure(state=state)
+        self.extensions_entry.configure(
+            state="normal" if enabled and self.filter_extensions.get() else "disabled"
+        )
+
+    def _source_options_changed(self) -> None:
+        self._update_source_controls()
+        self._update_source_indicator()
+        self._clear_metrics()
+
+    def _update_output_subfolder_state(self) -> None:
+        self.output_subfolder_entry.configure(
+            state="normal" if self.output_subfolder_enabled.get() else "disabled"
+        )
 
     def _update_source_indicator(self) -> None:
         raw = self.source.get().strip().strip('"')
@@ -394,7 +469,9 @@ class RiriDashboard:
             if kind == "file":
                 color, label = "#28A45B", "FILE MODE  ·  1 FILE"
             elif kind == "folder":
-                color, label = "#2788D8", "FOLDER MODE  ·  1 FOLDER  ·  RECURSIVE SCAN"
+                scan_mode = "RECURSIVE SCAN" if self.include_subfolders.get() else "TOP LEVEL ONLY"
+                extension_mode = "FILTERED" if self.filter_extensions.get() else "ALL EXTENSIONS"
+                color, label = "#2788D8", f"FOLDER MODE  ·  1 FOLDER  ·  {scan_mode}  ·  {extension_mode}"
             else:
                 color, label = "#D9534F", "SOURCE NOT FOUND"
         self.source_lamp.itemconfigure(self.source_lamp_dot, fill=color)
@@ -409,7 +486,7 @@ class RiriDashboard:
             return
 
         self.output_is_auto = True
-        self.source.set(str(source))
+        self.source.set(normalize_path_text(source))
         self._update_default_output()
         self._update_source_indicator()
         self._clear_metrics()
@@ -429,31 +506,31 @@ class RiriDashboard:
     def _browse_file(self) -> None:
         chosen = filedialog.askopenfilename(title="Choose a source file")
         if chosen:
-            self.source.set(chosen)
+            self.source.set(normalize_path_text(chosen))
             self.output_is_auto = True
             self._update_default_output()
 
     def _browse_folder(self) -> None:
         chosen = filedialog.askdirectory(title="Choose a source folder", mustexist=True)
         if chosen:
-            self.source.set(chosen)
+            self.source.set(normalize_path_text(chosen))
             self.output_is_auto = True
             self._update_default_output()
 
     def _browse_output(self) -> None:
         chosen = filedialog.askdirectory(title="Choose an output folder", mustexist=False)
         if chosen:
-            self.output.set(chosen)
+            self.output.set(normalize_path_text(chosen))
             self.output_is_auto = False
 
     def _update_default_output(self) -> None:
         raw = self.source.get().strip().strip('"')
         if not raw:
             return
-        path = Path(raw).expanduser()
+        path = Path(normalize_path_text(raw)).expanduser()
         base = path.parent if path.is_file() else path
         self.updating_output = True
-        self.output.set(str(base / ".riri_output"))
+        self.output.set(normalize_path_text(base))
         self.updating_output = False
 
     def _update_strategy(self) -> None:
@@ -464,8 +541,8 @@ class RiriDashboard:
             value.set("—")
 
     def _read_settings(self) -> dict[str, Any]:
-        source_text = self.source.get().strip().strip('"')
-        output_text = self.output.get().strip().strip('"')
+        source_text = normalize_path_text(self.source.get())
+        output_text = normalize_path_text(self.output.get())
         if not source_text:
             raise ValueError("Choose a source file or folder.")
         source = Path(source_text).expanduser()
@@ -473,13 +550,24 @@ class RiriDashboard:
             raise ValueError(f"Source path does not exist: {source}")
         if not output_text:
             raise ValueError("Choose an output folder.")
-        output = Path(output_text).expanduser()
-        if output.exists() and not output.is_dir():
+        output_base = Path(output_text).expanduser()
+        if output_base.exists() and not output_base.is_dir():
             raise ValueError("The output path exists but is not a folder.")
         source = source.resolve()
-        output = output.resolve()
+        output_base = output_base.resolve()
+        output = resolve_output_path(
+            output_base,
+            bool(self.output_subfolder_enabled.get()),
+            self.output_subfolder.get(),
+        ).resolve()
+        if output.exists() and not output.is_dir():
+            raise ValueError("The effective output path exists but is not a folder.")
         if source.is_dir() and (output == source or output in source.parents):
             raise ValueError("The output folder cannot be the source folder or one of its parents.")
+        if source.is_file() and output == source.parent:
+            raise ValueError(
+                "For a single file, choose a separate output folder or enable the output subfolder."
+            )
 
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
@@ -505,6 +593,7 @@ class RiriDashboard:
         return {
             "source": source,
             "output": output,
+            "output_base": output_base,
             "strategy": strategy,
             "target_parts": integer("Exact part count", self.target_parts.get(), 2),
             "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),
@@ -519,6 +608,8 @@ class RiriDashboard:
             "ignore_patterns": self.ignore_patterns.get().strip(),
             "include_sensitive": bool(self.include_sensitive.get()),
             "force": bool(self.force.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
         }
 
     def _engine_args(self, config: dict[str, Any], dry_run: bool = False) -> list[str]:
@@ -535,6 +626,11 @@ class RiriDashboard:
         ]
         if config["strategy"] == "exact_parts":
             args.extend(["--parts", str(config["target_parts"])])
+        if Path(config["source"]).is_dir():
+            if not config["include_subfolders"]:
+                args.append("--no-recursive")
+            if not config["filter_extensions"]:
+                args.append("--all-extensions")
         if config["extensions"]:
             args.extend(["--extensions", config["extensions"]])
         for pattern in (item.strip() for item in config["ignore_patterns"].split(",") if item.strip()):
