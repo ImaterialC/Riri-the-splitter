@@ -13,6 +13,12 @@ from riri_splitter.profiles import load_store
 
 
 class StartupAndFilesystemSafetyTests(unittest.TestCase):
+    def test_windows_launchers_are_at_repository_root(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for name in ("run_gui.vbs", "run_gui.bat", "run_cli.bat"):
+            self.assertTrue((root / name).is_file(), name)
+        self.assertFalse((root / "launchers").exists())
+
     def test_runtime_modules_are_packaged_outside_repository_root(self) -> None:
         root = Path(__file__).resolve().parents[1]
         self.assertTrue((root / "src" / "riri_splitter" / "engine.py").is_file())

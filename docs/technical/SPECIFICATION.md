@@ -16,7 +16,7 @@ Riri Splitter is a Windows desktop and command-line utility for turning one sour
 - `src/riri_splitter/log.py`: timestamp formatting shared by GUI and engine.
 - `src/riri_splitter/extensions.py`: lightweight supported-extension list.
 - `src/riri_splitter/version.py`: canonical application version.
-- `launchers/`: Windows GUI and CLI launchers. `tests/`: automated tests. `.github/workflows/`: CI and post-merge version automation.
+- Root-level `run_gui.vbs`, `run_gui.bat`, and `run_cli.bat`: Windows launchers. `tests/`: automated tests. `.github/workflows/`: CI and post-merge version automation.
 
 The package initializer must stay lightweight. Runtime modules import each other using package-relative imports. GUI engine operations run as `python -m riri_splitter.engine`; launcher scripts set `PYTHONPATH` to the repository's `src` directory.
 

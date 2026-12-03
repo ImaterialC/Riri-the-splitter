@@ -2,9 +2,8 @@
 setlocal
 chcp 65001 >nul
 set "PYTHONUTF8=1"
-set "RIRI_ROOT=%~dp0.."
-for %%I in ("%RIRI_ROOT%") do set "RIRI_ROOT=%%~fI"
-set "PYTHONPATH=%RIRI_ROOT%\src;%PYTHONPATH%"
+set "RIRI_ROOT=%~dp0"
+set "PYTHONPATH=%RIRI_ROOT%src;%PYTHONPATH%"
 
 REM Use a windowed interpreter and detach immediately so Explorer's cmd host closes.
 REM Explorer-dropped paths are forwarded unchanged.

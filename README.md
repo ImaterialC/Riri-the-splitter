@@ -6,9 +6,9 @@ Riri turns a source file or project folder into structure-aware parts that are e
 
 Requirements: **Windows 10/11** and **Python 3.10+** with Tkinter. Riri uses only the Python standard library.
 
-- **GUI (recommended):** double-click [`launchers/run_gui.vbs`](launchers/run_gui.vbs).
-- **GUI with a visible command wrapper:** [`launchers/run_gui.bat`](launchers/run_gui.bat).
-- **Command line:** [`launchers/run_cli.bat`](launchers/run_cli.bat).
+- **GUI (recommended):** double-click [`run_gui.vbs`](run_gui.vbs).
+- **GUI with a visible command wrapper:** [`run_gui.bat`](run_gui.bat).
+- **Command line:** [`run_cli.bat`](run_cli.bat).
 
 Drop one file or one folder onto the GUI launcher, or drop one item into the open application.
 
