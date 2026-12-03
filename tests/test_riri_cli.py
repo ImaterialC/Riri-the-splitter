@@ -35,6 +35,10 @@ class ProfileStoreTests(unittest.TestCase):
             "include_sensitive": True,
             "force": True,
             "output_is_auto": False,
+            "include_subfolders": False,
+            "filter_extensions": False,
+            "output_subfolder_enabled": True,
+            "output_subfolder": "Parts",
         }
         normalized = normalize_profile(source, 1)
         self.assertEqual(normalized["source"], source["source"])
@@ -44,14 +48,53 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertTrue(normalized["include_sensitive"])
         self.assertTrue(normalized["force"])
         self.assertFalse(normalized["output_is_auto"])
+        self.assertFalse(normalized["include_subfolders"])
+        self.assertFalse(normalized["filter_extensions"])
+        self.assertTrue(normalized["output_subfolder_enabled"])
+        self.assertEqual(normalized["output_subfolder"], "Parts")
 
-    def test_string_false_values_do_not_enable_dangerous_options(self) -> None:
+    def test_string_false_values_do_not_enable_options(self) -> None:
         normalized = normalize_profile(
-            {"include_sensitive": "false", "force": "false"},
+            {
+                "include_sensitive": "false",
+                "force": "false",
+                "include_subfolders": "false",
+                "filter_extensions": "false",
+                "output_subfolder_enabled": "false",
+            },
             1,
         )
         self.assertFalse(normalized["include_sensitive"])
         self.assertFalse(normalized["force"])
+        self.assertFalse(normalized["include_subfolders"])
+        self.assertFalse(normalized["filter_extensions"])
+        self.assertFalse(normalized["output_subfolder_enabled"])
+
+    def test_legacy_auto_output_is_migrated_without_double_nesting(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy_output = root / ".riri_output"
+            normalized = normalize_profile(
+                {
+                    "source": str(root / "source"),
+                    "output": str(legacy_output),
+                    "output_is_auto": True,
+                },
+                1,
+            )
+            self.assertEqual(normalized["output"], str(root))
+            self.assertTrue(normalized["output_subfolder_enabled"])
+            self.assertEqual(normalized["output_subfolder"], ".riri_output")
+
+    def test_legacy_manual_output_remains_the_effective_output(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            manual_output = Path(folder) / "chosen-output"
+            normalized = normalize_profile(
+                {"output": str(manual_output), "output_is_auto": False},
+                1,
+            )
+            self.assertEqual(normalized["output"], str(manual_output))
+            self.assertFalse(normalized["output_subfolder_enabled"])
 
     def test_profiles_round_trip_without_overwriting_other_slots(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -61,6 +104,9 @@ class ProfileStoreTests(unittest.TestCase):
             profiles[0]["output"] = "D:/OutputA"
             profiles[0]["output_is_auto"] = True
             profiles[0]["max_lines"] = 450
+            profiles[0]["include_subfolders"] = False
+            profiles[0]["filter_extensions"] = False
+            profiles[0]["output_subfolder"] = "SplitResults"
             profiles[1]["source"] = "D:/ProjectB"
             save_store({"active_profile": 1, "profiles": profiles}, path)
             loaded = load_store(path)
@@ -68,6 +114,9 @@ class ProfileStoreTests(unittest.TestCase):
             self.assertEqual(loaded["profiles"][0]["source"], "D:/ProjectA")
             self.assertEqual(loaded["profiles"][0]["output_is_auto"], True)
             self.assertEqual(loaded["profiles"][0]["max_lines"], 450)
+            self.assertFalse(loaded["profiles"][0]["include_subfolders"])
+            self.assertFalse(loaded["profiles"][0]["filter_extensions"])
+            self.assertEqual(loaded["profiles"][0]["output_subfolder"], "SplitResults")
             self.assertEqual(loaded["profiles"][1]["source"], "D:/ProjectB")
             self.assertEqual(len(loaded["profiles"]), 5)
 
