@@ -552,7 +552,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("Machine integrity data", index)
             self.assertNotIn('"symbols":', index)
             for item in manifest["parts"]:
-                self.assertIn(item["sha256"], index)
+                self.assertIn(item["sha256"], compact_integrity)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
             restored = base / "restored_compact.py"
@@ -612,11 +612,43 @@ class EngineWorkflowTests(unittest.TestCase):
             ]), 0)
             part_dir = next(output.glob("*_part"))
             manifest = riri_engine.load_part_manifest(part_dir)
-            index = riri_engine.render_compact_source_index({**manifest, "_legacy_embedded_metadata": True})
+            manifest.pop("index_format", None)
+            index = riri_engine._render_compact_source_index_legacy(manifest)
             (part_dir / riri_engine.COMPACT_METADATA).unlink()
             (part_dir / "INDEX.md").write_text(index, encoding="utf-8")
             loaded = riri_engine.load_part_manifest(part_dir)
             self.assertTrue(loaded.get("_legacy_embedded_metadata"))
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_legacy_extended_index_and_readme_remain_verifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "legacy_extended.py"
+            output = base / "generated"
+            source.write_text(
+                "import math\n\n" + "".join(f"def item_{i}():\n    return math.sqrt({i})\n\n" for i in range(16)),
+                encoding="utf-8",
+            )
+            self.assertEqual(riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "5", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ]), 0)
+            part_dir = next(output.glob("*_part"))
+            manifest_path = part_dir / "manifest.json"
+            manifest = riri_engine.load_part_manifest(part_dir)
+            manifest.pop("index_format", None)
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            (part_dir / "INDEX.md").write_text(
+                riri_engine._render_source_index_legacy(manifest), encoding="utf-8"
+            )
+            (part_dir / "README_AI.md").write_text(
+                riri_engine._render_ai_readme_legacy(manifest), encoding="utf-8"
+            )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
