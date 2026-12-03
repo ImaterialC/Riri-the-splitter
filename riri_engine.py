@@ -1538,7 +1538,7 @@ COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    """Render a V1-inspired index with full digests and embedded maintenance metadata."""
+    """Render a V1-inspired index with full digests and bounded maintenance metadata."""
     lines = [
         f"# Split index — {manifest['source_name']}", "",
         f"- Source: \`{manifest['source_relative_path']}\`",
@@ -1555,16 +1555,37 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
             f"| L{p['start_line']}–L{p['end_line']} | {p['line_count']} "
             f"| {p['raw_bytes']} | {p['est_tokens']} | \`{p['sha256']}\` |"
         )
-    payload = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    minimal = {
+        key: manifest[key]
+        for key in (
+            "tool_id", "manifest_version", "tool_version", "extended_output",
+            "created_at", "source_relative_path", "source_name", "source_sha256",
+            "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
+            "bom_hex", "newline_types", "parser", "parse_status", "parse_message",
+            "config", "config_signature", "warnings", "reconstruction_sha256",
+            "reconstruction_verified",
+        )
+        if key in manifest
+    }
+    minimal["parts"] = [
+        {
+            key: part.get(key)
+            for key in (
+                "number", "filename", "start_line", "end_line", "start_col",
+                "end_col", "start_byte", "end_byte", "line_count", "raw_bytes",
+                "est_tokens", "cut_before", "cut_after", "sha256",
+                "context_filename", "context_sha256",
+            )
+        }
+        for part in manifest["parts"]
+    ]
+    payload = json.dumps(minimal, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     lines.extend([
-        "", "## Integrity", "",
-        "Part files contain original source bytes only. Full SHA-256 digests are used by Verify and Join.",
-        f"- Reconstructed source SHA-256: \`{manifest['reconstruction_sha256']}\`",
-        "", "<!-- Compact metadata is embedded for Verify, Join, cache, and safe cleanup. Do not edit this block.",
-        COMPACT_MANIFEST_START,
+        "", "The compact index embeds small integrity metadata for Verify, Join, cache, and safe cleanup.",
+        "<!-- RIRI_COMPACT_MANIFEST",
         payload,
-        COMPACT_MANIFEST_END,
-        "-->", "",
+        "RIRI_COMPACT_MANIFEST_END -->",
+        "",
     ])
     return "\n".join(lines)
 
@@ -1745,7 +1766,7 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
             manifest = json.loads(match.group(1))
         except (ValueError, TypeError) as exc:
             raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
-        if manifest.get("extended_output") is not False:
+        if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
             raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
     return _validate_part_manifest(manifest, part_dir)
 
@@ -1795,8 +1816,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 problems.append("README_AI.md differs from generated content")
         except (OSError, UnicodeError):
             problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
-        actual_files = {p.name for p in part_dir.iterdir() if p.is_file()}
-        problems.extend(f"Unexpected file in part directory: {name}" for name in sorted(actual_files - expected_files))
+        actual_files = {p.name for p in part_dir.iterdir()}
+        problems.extend(f"Unexpected file or directory in part directory: {name}" for name in sorted(actual_files - expected_files))
         problems.extend(f"Missing generated file: {name}" for name in sorted(expected_files - actual_files))
         digest = sha256_bytes(b"".join(chunks))
         if digest != manifest["source_sha256"]:
