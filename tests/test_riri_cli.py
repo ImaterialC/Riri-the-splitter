@@ -87,7 +87,7 @@ class ProfileStoreTests(unittest.TestCase):
             )
             self.assertEqual(normalized["output"], str(root))
             self.assertTrue(normalized["output_subfolder_enabled"])
-            self.assertEqual(normalized["output_subfolder"], ".riri_output")
+            self.assertEqual(normalized["output_subfolder"], "part")
 
     def test_legacy_manual_output_remains_the_effective_output(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -124,9 +124,10 @@ class ProfileStoreTests(unittest.TestCase):
             self.assertEqual(len(loaded["profiles"]), 5)
 
 
-    def test_legacy_profiles_default_to_extended_context(self) -> None:
+    def test_legacy_profiles_default_to_extended_context_and_part_folder(self) -> None:
         normalized = normalize_profile({"name": "Old profile"}, 1)
         self.assertTrue(normalized["extended_context"])
+        self.assertEqual(normalized["output_subfolder"], "part")
 
     def test_extended_context_setting_survives_profile_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

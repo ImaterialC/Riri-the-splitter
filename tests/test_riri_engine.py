@@ -74,6 +74,66 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest = riri_engine.load_part_manifest(part_dirs[0])
             self.assertEqual(len(manifest["parts"]), 3)
 
+
+    def test_multi_file_folder_scan_groups_source_part_folders_under_subpart(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            (source / "alpha.py").write_text(
+                "".join(f"def alpha_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                encoding="utf-8",
+            )
+            (nested / "beta.py").write_text(
+                "".join(f"def beta_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                encoding="utf-8",
+            )
+            output = base / "output"
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "8192",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+
+            part_dirs = sorted((output / "subpart").rglob("*.parts"))
+            self.assertEqual(len(part_dirs), 2)
+            self.assertTrue((output / "INDEX.md").is_file())
+            self.assertFalse((output / "subpart" / "INDEX.md").exists())
+            project_index = (output / "INDEX.md").read_text(encoding="utf-8")
+            for part_dir in part_dirs:
+                self.assertTrue((part_dir / "INDEX.md").is_file())
+                self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
+            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertFalse((output / ".gitignore").exists())
+            self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
+
+    def test_single_file_can_write_directly_beside_source_when_subfolder_is_off(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            source = output / "module.py"
+            source.write_text(
+                "".join(f"def item_{i}():\\n    return {i}\\n\\n" for i in range(30)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dirs = list(output.glob("*.parts"))
+            self.assertEqual(len(part_dirs), 1)
+            self.assertTrue((part_dirs[0] / "INDEX.md").is_file())
+            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertFalse((output / ".gitignore").exists())
+            self.assertTrue(source.is_file())
+
     def test_directory_scan_respects_recursion_and_extension_options(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -142,7 +202,7 @@ class EngineWorkflowTests(unittest.TestCase):
             part_dir = part_dirs[0]
 
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
-            self.assertTrue((output / ".gitignore").is_file())
+            self.assertFalse((output / ".gitignore").exists())
             self.assertFalse((output / "INDEX.md").exists(), "single-file runs must not create a duplicate root index")
             self.assertTrue((part_dir / "INDEX.md").is_file())
             self.assertFalse((part_dir / "manifest.json").exists())

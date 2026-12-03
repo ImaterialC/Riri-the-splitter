@@ -2,6 +2,7 @@
 """Riri Splitter v4 dashboard with five complete project profiles."""
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import sys
@@ -102,7 +103,7 @@ class RiriDashboard:
         self.profile_name = tk.StringVar()
         self.source = tk.StringVar()
         self.output = tk.StringVar()
-        self.output_subfolder = tk.StringVar(value=".riri_output")
+        self.output_subfolder = tk.StringVar(value="part")
         self.output_subfolder_enabled = tk.BooleanVar(value=True)
         self.include_subfolders = tk.BooleanVar(value=True)
         self.filter_extensions = tk.BooleanVar(value=True)
@@ -256,15 +257,18 @@ class RiriDashboard:
         browse_output = ttk.Button(box, text="Browse Output", command=self._browse_output)
         browse_output.grid(row=1, column=2, padx=(6, 0), pady=5)
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
+        open_output = ttk.Button(box, text="Open Folder", command=self._open_output_folder)
+        open_output.grid(row=1, column=3, padx=(6, 0), pady=5)
+        self._tip(open_output, "Open the effective output folder in your file manager. If the subfolder does not exist yet, open its parent.")
         self.output_subfolder_check = ttk.Checkbutton(
             box, text="Use subfolder", variable=self.output_subfolder_enabled,
             command=self._update_output_subfolder_state,
         )
-        self.output_subfolder_check.grid(row=1, column=3, columnspan=2, sticky="w", padx=(10, 4), pady=5)
-        self._tip(self.output_subfolder_check, "On: append the named subfolder to the selected output parent. Off: write directly into the selected output folder.")
+        self.output_subfolder_check.grid(row=1, column=4, sticky="w", padx=(10, 4), pady=5)
+        self._tip(self.output_subfolder_check, "On: append the named subfolder to the selected output parent. Off: write directly into the selected output folder; Split remains available.")
         self.output_subfolder_entry = ttk.Entry(box, textvariable=self.output_subfolder, width=24)
         self.output_subfolder_entry.grid(row=1, column=5, columnspan=2, sticky="ew", padx=(4, 0), pady=5)
-        self._tip(self.output_subfolder_entry, "Name of the output subfolder, for example .riri_output. Disabled when Use subfolder is unchecked; path traversal is rejected.")
+        self._tip(self.output_subfolder_entry, "Name of the optional output subfolder (default: part). Disabled when Use subfolder is unchecked; path traversal is rejected.")
 
         indicator = ttk.Frame(box)
         indicator.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(7, 0))
@@ -368,7 +372,7 @@ class RiriDashboard:
             variable=self.extended_context,
         )
         self.extended_context_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 2))
-        self._tip(self.extended_context_check, "On: generate per-part .context.md files, manifest.json, and README_AI.md. Off: generate source part files and one compact INDEX.md with full SHA-256 checksums. Both modes retain byte-exact source parts, Verify/Join support, the root ownership marker, and .gitignore.")
+        self._tip(self.extended_context_check, "On: generate per-part .context.md files, manifest.json, and README_AI.md. Off: generate source part files and one compact INDEX.md with full SHA-256 checksums. Both modes retain byte-exact source parts, Verify/Join support, and the root ownership marker used by safe Clean Output.")
 
 
     def _build_estimate(self, parent: ttk.Frame) -> None:
@@ -667,6 +671,35 @@ class RiriDashboard:
             self.output.set(normalize_path_text(chosen))
             self.output_is_auto = False
 
+    def _open_output_folder(self) -> None:
+        try:
+            base_text = normalize_path_text(self.output.get())
+            if not base_text:
+                raise ValueError("Choose an output folder first.")
+            base = Path(base_text).expanduser()
+            selected = resolve_output_path(
+                base,
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
+            if selected.is_dir():
+                folder = selected
+            elif base.is_dir():
+                folder = base
+            else:
+                folder = base.parent
+            if not folder.is_dir():
+                raise ValueError(f"No existing folder is available to open: {folder}")
+            folder = folder.resolve()
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Open Output Folder", str(exc))
+
     def _update_default_output(self) -> None:
         raw = self.source.get().strip().strip('"')
         if not raw:
@@ -712,11 +745,6 @@ class RiriDashboard:
             raise ValueError("The effective output path exists but is not a folder.")
         if source.is_dir() and (output == source or output in source.parents):
             raise ValueError("The output folder cannot be the source folder or one of its parents.")
-        if source.is_file() and output == source.parent:
-            raise ValueError(
-                "For a single file, choose a separate output folder or enable the output subfolder."
-            )
-
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
                 value = int(raw)

@@ -44,7 +44,7 @@ ROOT_MARKER = ".ai-code-splitter-root.json"
 SOURCE_MANIFEST = "manifest.json"
 INDEX_MD = "INDEX.md"
 README_AI = "README_AI.md"
-DEFAULT_OUTPUT_DIR = ".riri_output"
+DEFAULT_OUTPUT_DIR = "part"
 
 DEFAULT_MAX_LINES = 600
 DEFAULT_MAX_BYTES = 64 * 1024
@@ -1107,23 +1107,24 @@ def _is_root_owned(root: Path) -> bool:
     return bool(marker and marker.get("tool_id") == TOOL_ID and marker.get("marker_version") == 1)
 
 
-def _ensure_output_root(root: Path) -> None:
+def _ensure_output_root(root: Path, allow_existing_source_directory: bool = False) -> None:
+    """Prepare output without claiming arbitrary existing folders.
+
+    Single-file mode may write beside its source when Use subfolder is off.
+    In that explicit case the folder already contains the source file; Clean
+    still removes only validated, tool-owned *.parts directories.
+    """
     if root.exists():
         if not root.is_dir():
             raise RuntimeError(f"Output path exists and is not a directory: {root}")
         entries = list(root.iterdir())
-        if not entries:
-            pass
-        elif not _is_root_owned(root):
+        if entries and not _is_root_owned(root) and not allow_existing_source_directory:
             raise RuntimeError(f"Refusing to use non-empty output directory without our ownership marker: {root}")
     else:
         root.mkdir(parents=True, exist_ok=True)
     if not _is_root_owned(root):
         marker = {"tool_id": TOOL_ID, "marker_version": 1, "tool_version": TOOL_VERSION, "created_at": utc_now()}
         _atomic_write(root / ROOT_MARKER, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
-    gi = root / ".gitignore"
-    if not gi.exists():
-        _atomic_write(gi, b"*\n!.gitignore\n" + (f"!{ROOT_MARKER}\n!{INDEX_MD}\n!AI_SPLIT_INDEX.generated.md\n!{README_AI}\n").encode("utf-8"))
 
 
 def _rmtree_writable(path: Path) -> None:
@@ -1230,12 +1231,18 @@ def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
                 print(f"[WARN] New output is ready, but owned backup could not be removed: {backup} ({exc})")
 
 
-def _source_part_dir(output_root: Path, source: Path, input_root: Path) -> Path:
+def _source_part_dir(
+    output_root: Path,
+    source: Path,
+    input_root: Path,
+    group_parts: bool = False,
+) -> Path:
     try:
         rel = source.resolve().relative_to(input_root.resolve())
     except ValueError:
         rel = Path(source.name)
-    parent = output_root / rel.parent
+    container = output_root / "subpart" if group_parts else output_root
+    parent = container / rel.parent
     return parent / f"{_safe_filename(source.name, 100)}.parts"
 
 
@@ -1367,7 +1374,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_lines = len(lines)
     total_bytes = len(raw)
     total_tokens = rough_tokens(text)
-    part_dir = _source_part_dir(output_root, source, input_root)
+    part_dir = _source_part_dir(output_root, source, input_root, group_parts=bool(getattr(args, "group_parts", False)))
     if not text:
         stale_note = _remove_stale_owned_parts(part_dir)
         return {"status": "kept", "source": str(source), "reason": "empty file" + (f"; {stale_note}" if stale_note else "")}
@@ -1674,7 +1681,14 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> None:
     for r in results:
         status = r.get("status", "unknown")
         src = r.get("source", "?")
-        output = r.get("output") or r.get("reason", "")
+        raw_output = r.get("output")
+        if raw_output:
+            try:
+                output = Path(raw_output).resolve().relative_to(root.resolve()).as_posix()
+            except (OSError, ValueError):
+                output = str(raw_output)
+        else:
+            output = r.get("reason", "")
         lines.append(f"| {status} | `{src}` | {r.get('parts', 0)} | `{output}` |")
     lines.append("")
     _atomic_write(index_path, "\n".join(lines).encode("utf-8"))
@@ -1691,12 +1705,14 @@ def cmd_split(args: argparse.Namespace) -> int:
         if not files:
             print("[INFO] No supported text/source files found.")
             return 0
+        # Multi-file folder scans share one container; single-file runs stay flat.
+        args.group_parts = target.is_dir() and len(files) > 1
         print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}")
         if args.dry_run:
             for path in files:
                 print(f"[DRY] {path}")
             return 0
-        _ensure_output_root(output_root)
+        _ensure_output_root(output_root, allow_existing_source_directory=target.is_file() and output_root == target.parent)
         results = []
         for path in files:
             try:
@@ -1709,16 +1725,19 @@ def cmd_split(args: argparse.Namespace) -> int:
             print(f"[{status}] {path} — {msg}")
             for warning in result.get("warnings", []):
                 print(f"  [WARN] {warning}")
-        if target.is_dir():
+        if target.is_dir() and len(files) > 1:
             _write_root_index(output_root, results)
         counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
         print("\n[SUMMARY] " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-        if target.is_dir():
-            print(f"[INDEX] {output_root / INDEX_MD}")
-        else:
-            part_index = _source_part_dir(output_root, target, input_root) / INDEX_MD
+        if target.is_dir() and len(files) > 1:
+            print(f"[INDEX] Project overview: {output_root / INDEX_MD}")
+        elif len(files) == 1:
+            part_index = _source_part_dir(
+                output_root, files[0], input_root,
+                group_parts=bool(getattr(args, "group_parts", False)),
+            ) / INDEX_MD
             if part_index.is_file():
-                print(f"[INDEX] {part_index}")
+                print(f"[INDEX] Source map: {part_index}")
             else:
                 print("[INDEX] No part index generated because the source was kept whole or skipped.")
         return 1 if any(x["status"] == "error" for x in results) else 0
@@ -1974,7 +1993,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("split", help="Split one source file or scan a directory; recursive scanning is enabled by default")
     sp.add_argument("target", help="File or directory to process")
-    sp.add_argument("-o", "--output", help="Separate output folder (default: .riri_output beside the source)")
+    sp.add_argument("-o", "--output", help="Output folder (default: part beside the source)")
     sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
     sp.add_argument("--parts", dest="target_parts", type=_at_least_two, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
     sp.add_argument("--max-bytes", type=_positive_int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")

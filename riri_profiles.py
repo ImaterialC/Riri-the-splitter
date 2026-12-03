@@ -16,7 +16,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "source": "",
     "output": "",
     "output_is_auto": True,
-    "output_subfolder": ".riri_output",
+    "output_subfolder": "part",
     "output_subfolder_enabled": True,
     "include_subfolders": True,
     "filter_extensions": True,
@@ -89,11 +89,13 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     for key in ("encoding", "extensions", "ignore_patterns", "output_subfolder"):
         profile[key] = str(profile[key] or "")
     profile["encoding"] = profile["encoding"] or "auto"
-    profile["output_subfolder"] = profile["output_subfolder"] or ".riri_output"
+    profile["output_subfolder"] = profile["output_subfolder"] or "part"
+    if profile["output_subfolder"].lower() == ".riri_output":
+        profile["output_subfolder"] = "part"
 
     # Migrate profiles created before output-root and output-subfolder were
-    # separate controls. Auto-generated ".riri_output" roots become parent +
-    # enabled subfolder; manually selected roots remain direct output roots.
+    # separate controls. Old ".riri_output" roots become parent + "part";
+    # manually selected roots remain direct output roots.
     has_new_output_settings = (
         isinstance(value, dict)
         and "output_subfolder_enabled" in value
@@ -110,7 +112,7 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
             and old_output.name.lower() == ".riri_output"
         ):
             profile["output"] = normalize_path_text(old_output.parent)
-            profile["output_subfolder"] = old_output.name
+            profile["output_subfolder"] = "part"
             profile["output_subfolder_enabled"] = True
         elif old_output is not None:
             profile["output_subfolder_enabled"] = False
