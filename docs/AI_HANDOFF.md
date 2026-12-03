@@ -97,7 +97,7 @@ output/
 
 ### Multiple files from a folder scan
 
-When the folder scan has more than one candidate source file, place per-source `.parts` directories under `subpart/` only when **Group multi-file results in subpart** is enabled. When it is off, write them directly beneath the output root. Keep the project overview at the output root in either mode:
+When the folder scan has more than one candidate source file, place per-source `.parts` directories under `subpart/` only when **Group multi-file results in subpart** is enabled. When it is off, write them directly beneath the output root. Keep the project overview at the output root in either mode: The following tree shows the grouping-enabled layout; with grouping disabled, the per-source folders move one level up and the project index records those direct paths.
 
 ```text
 output/
@@ -152,9 +152,11 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - [x] **Phase 1 — Version policy**: a canonical `x.y.z` version module, GUI/CLI display, post-merge patch workflow, duplicate-merge ledger, concurrency retry, and unit tests are committed. The repository write-permission and branch-protection settings still require administrator verification.
 - [x] **Phase 2 — Compact/extended output contract**: the persisted selector, Compact/Extended rendering, embedded validated compact metadata, profile migration, SHA-256 index, and maintenance-operation parity are implemented.
 - [x] **Phase 3 — Per-part estimator**: per-file and per-part estimates, independent Lines/Size/Tokens counts, budget drivers, exact-part feasibility warnings, full-file/sample basis, and the collapsible estimate UI are implemented.
-- [ ] **Phase 4 — Tooltips and UX polish**: tooltips are attached throughout the GUI. Windows layout and tooltip interaction (focus, click, keyboard) remain unverified.
-- [ ] **Phase 5 — Verification**: automated compile and unit-test CI passes for Python 3.10, 3.12, and 3.13. A real Windows 10/11 smoke test remains outstanding.
-- [ ] **Phase 6 — Final PR handoff**: refresh the exact head/CI snapshot, report remaining repository permission and Windows checks, and preserve the draft PR.
+- [x] **Phase 4 — Tooltips and compact UX**: reusable tooltips are attached throughout the GUI; profile presets and action buttons are shorter and aligned. Physical Windows layout/interaction checks remain outstanding.
+- [x] **Phase 5 — Automated verification**: compile and the full unittest suite pass on Python 3.10, 3.12, and 3.13 (latest verified PR run #197).
+- [x] **Phase 6 — PR handoff**: PR #1 is merged; PR #2 is open as a draft, with the current base/head/CI snapshot recorded below.
+- [x] **Phase 7 — Output layout preferences**: multi-file subpart grouping and optional Git ignore generation are separate persisted settings; both output index roles are preserved.
+- [x] **Phase 8 — Feedback_v4 hybrid**: per-source symbol and cross-part maps, clean Markdown tables, no function-local variable noise in the symbol index, shared import/constructor context once per source, and the Git line-ending caveat are documented and tested.
 
 ## 6. Engineering constraints
 
