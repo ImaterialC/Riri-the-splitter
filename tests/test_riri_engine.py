@@ -43,6 +43,15 @@ class EngineWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(restored.read_bytes(), source_bytes)
 
+            cached_args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            cached_result = riri_engine.split_one(source, output, source.parent, cached_args)
+            self.assertEqual(cached_result["status"], "cached")
+
     def test_exact_parts_mode_creates_the_requested_count(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
