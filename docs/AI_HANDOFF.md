@@ -32,7 +32,7 @@ Use semantic version format `x.y.z`.
 
 ### R2 — Quick Estimate must explain every predicted part
 
-The current estimator only reports an aggregate part count. Replace that with a file-and-part breakdown.
+The original pre-upgrade estimator reported only an aggregate part count. The active branch now implements the file-and-part breakdown; preserve its per-budget and per-part detail when extending the estimator.
 
 For each supported source file, show:
 - Source-relative path and whether the file is estimated to split or remain whole.
@@ -129,13 +129,13 @@ The workflow uses a retry loop to resolve concurrent push races. If a protected-
 
 Work in the order below. Keep each phase reviewable and preserve this document as the authoritative contract.
 
-- [ ] **Phase 0 — Documentation baseline**: finish this handoff, V1/V4 research, phased acceptance checklist, and link them from the README before changing application behavior.
-- [ ] **Phase 1 — Version policy**: add a single version source, use it throughout the app/CLI, add post-merge patch-bump automation, and test the increment logic and event guards.
-- [ ] **Phase 2 — Compact/extended output contract**: implement the persisted checkbox, compact index metadata, backward-compatible profile migration, and parity for cache/verify/join/clean in both modes.
-- [ ] **Phase 3 — Per-part estimator**: return file details and per-part estimates, identify line/byte/token constraints, support exact-part feasibility warnings, and add a readable scrollable table in the GUI.
-- [ ] **Phase 4 — Tooltips and UX polish**: cover every control and button, explain estimate uncertainty, keep the one-screen layout usable, and avoid clutter.
-- [ ] **Phase 5 — Verification**: add focused tests for version math, both output modes, all maintenance actions in both modes, profile migration, estimates for all three dimensions, exact-part infeasibility, and tooltip attachment coverage where testable. Run the full CI matrix.
-- [ ] **Phase 6 — Final PR handoff**: update README and PR description, report exact commit/CI state, list Windows-only checks still requiring a real Windows run, and leave the PR draft unless the user explicitly authorizes otherwise.
+- [x] **Phase 0 — Documentation baseline**: the handoff, research, and phased acceptance checklist exist and are linked from the README.
+- [x] **Phase 1 — Version policy**: a canonical `x.y.z` version module, GUI/CLI display, post-merge patch workflow, duplicate-merge ledger, concurrency retry, and unit tests are committed. The repository write-permission and branch-protection settings still require administrator verification.
+- [x] **Phase 2 — Compact/extended output contract**: the persisted selector, Compact/Extended rendering, embedded validated compact metadata, profile migration, SHA-256 index, and maintenance-operation parity are implemented.
+- [x] **Phase 3 — Per-part estimator**: per-file and per-part estimates, independent Lines/Size/Tokens counts, budget drivers, exact-part feasibility warnings, full-file/sample basis, and the collapsible estimate UI are implemented.
+- [ ] **Phase 4 — Tooltips and UX polish**: tooltips are attached throughout the GUI. Windows layout and tooltip interaction (focus, click, keyboard) remain unverified.
+- [ ] **Phase 5 — Verification**: automated compile and unit-test CI passes for Python 3.10, 3.12, and 3.13. A real Windows 10/11 smoke test remains outstanding.
+- [ ] **Phase 6 — Final PR handoff**: refresh the exact head/CI snapshot, report remaining repository permission and Windows checks, and preserve the draft PR.
 
 ## 6. Engineering constraints
 
