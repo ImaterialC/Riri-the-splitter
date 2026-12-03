@@ -48,6 +48,8 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         {("." + item.strip().lstrip(".")).lower() for item in raw_extensions.split(",") if item.strip()}
         if raw_extensions else set(engine.SUPPORTED_EXTENSIONS)
     )
+    filter_extensions = settings.get("filter_extensions", True) is True
+    include_subfolders = settings.get("include_subfolders", True) is True
     patterns = [item.strip() for item in str(settings.get("ignore_patterns", "")).split(",") if item.strip()]
     max_file_mb = float(settings.get("max_file_mb", 128) or 0)
     if not math.isfinite(max_file_mb) or max_file_mb < 0:
@@ -60,6 +62,8 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     elif source_path.is_dir():
         for current, directories, filenames in os.walk(source_path):
             current_path = Path(current)
+            if not include_subfolders and current_path == source_path:
+                directories[:] = []
             kept = []
             for name in directories:
                 child = current_path / name
@@ -80,7 +84,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 candidate = current_path / filename
                 if candidate.is_symlink():
                     continue
-                if candidate.suffix.lower() not in extensions:
+                if filter_extensions and candidate.suffix.lower() not in extensions:
                     continue
                 relative = str(candidate.relative_to(source_path))
                 if any(fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns):
