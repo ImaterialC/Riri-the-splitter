@@ -1774,7 +1774,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("split", help="Split one source file or scan a directory recursively")
     sp.add_argument("target", help="File or directory to process")
-    sp.add_argument("-o", "--output", help="Folder hasil terpisah (default: .riri_output di samping sumber)")
+    sp.add_argument("-o", "--output", help="Separate output folder (default: .riri_output beside the source)")
     sp.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES, help=f"Maximum physical lines per part (default {DEFAULT_MAX_LINES})")
     sp.add_argument("--parts", dest="target_parts", type=int, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
     sp.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
