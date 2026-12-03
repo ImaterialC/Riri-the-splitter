@@ -51,6 +51,18 @@ A part's “limiting budget” is the dimension with the highest estimated utili
 
 Never present estimated tokens as exact model tokens. Keep the 64 KiB sample-based approach clearly labelled as approximate unless the implementation changes and is tested. Predicted part ranges and per-part loads are planning estimates; actual AST/semantic boundaries can move them.
 
+### R2.1 — Structural line tolerance and estimate range
+
+- In **Maximum budgets** mode, treat the configured Lines value as the normal target, not an absolute reason to cut through a complete structural unit.
+- Permit a complete structural span to exceed the line target by at most `SEMANTIC_LINE_OVERSHOOT_PERCENT = 10` when both its start and end are structure-aware boundaries (tier 0 or 1). At the default 600-line target, the ceiling is 660 lines.
+- Byte and estimated-token budgets remain hard limits. Never use the line allowance to bypass either one.
+- Strongly discourage cuts inside a function whose complete line span fits within the soft line ceiling; still allow an internal cut when byte/token limits require it or the function itself exceeds the soft ceiling.
+- **Exact parts** mode remains strict and must not use semantic line overshoot.
+- Record each emitted over-target part in the warnings so the user can see its actual line count and the configured target.
+- Quick Estimate must show both the strict part-count estimate and the best-case structural-tolerance estimate as a range, including an explicit `±` spread (for example `37–41 parts (±2)`).
+- The lower bound is a structural best-case scenario, not a statistical confidence interval. The upper bound is the conservative strict-line estimate. Per-part preview rows use the upper count and must be labelled as conservative projections.
+- Keep the 64 KiB sample/scale caveat visible. Exact-part feasibility calculations remain based on strict budgets.
+
 ### R3 — Offer a compact V1-style output and an extended V4 AI context pack
 
 Add one profile-persisted checkbox named **Generate extended AI context (V4)**.
