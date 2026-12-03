@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from bisect import bisect_right
 import ast
 import fnmatch
 import hashlib
@@ -35,7 +36,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from html.parser import HTMLParser
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from riri_version import VERSION
 
@@ -190,14 +191,18 @@ def utc_now() -> str:
 
 
 def rough_tokens(text: str) -> int:
-    """Conservative, model-agnostic estimate; never presented as exact tokens."""
+    """Conservative token estimate without allocating a list of every match."""
     if not text:
         return 0
-    # Count code-like lexical pieces and non-ASCII characters separately. This
-    # tends to be less misleading for identifiers/punctuation than len(text)/4.
-    pieces = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+|[^\w\s]|\w+", text, flags=re.UNICODE)
-    ascii_est = sum(max(1, (len(p) + 3) // 4) for p in pieces if p.isascii())
-    non_ascii_est = sum(max(1, len(p)) for p in pieces if not p.isascii())
+    ascii_est = 0
+    non_ascii_est = 0
+    pattern = r"[A-Za-z_][A-Za-z0-9_]*|\d+|[^\w\s]|\w+"
+    for match in re.finditer(pattern, text, flags=re.UNICODE):
+        piece = match.group(0)
+        if piece.isascii():
+            ascii_est += max(1, (len(piece) + 3) // 4)
+        else:
+            non_ascii_est += max(1, len(piece))
     return max(1, ascii_est + non_ascii_est)
 
 
@@ -338,10 +343,25 @@ def make_atoms(text: str, codec: str, bom: bytes, max_bytes: int, max_tokens: in
             )
             atoms.append(atom)
             byte_cursor += len(piece.encode(codec))
-    rebuilt = b"".join(a.data for a in atoms)
-    expected = bom + text.encode(codec)
-    if rebuilt != expected:
-        raise RuntimeError("Internal byte mapping failed: atom concatenation differs from source bytes.")
+    # Validate each atom against its own text slice. Joining every atom into a
+    # second whole-file bytes object here needlessly doubles peak memory.
+    expected_offset = 0
+    for atom_index, atom in enumerate(atoms):
+        expected_data = atom.text.encode(codec)
+        if atom_index == 0 and bom:
+            expected_data = bom + expected_data
+        expected_end = expected_offset + len(expected_data)
+        if (
+            atom.data != expected_data
+            or atom.source_byte_start != expected_offset
+            or atom.source_byte_end != expected_end
+        ):
+            raise RuntimeError("Internal byte mapping failed: atom bytes or offsets differ from source text.")
+        expected_offset = expected_end
+    if not atoms and bom:
+        raise RuntimeError("Internal byte mapping failed: source BOM has no atom.")
+    if expected_offset != byte_cursor:
+        raise RuntimeError("Internal byte mapping failed: atom byte offsets are inconsistent.")
     return atoms
 
 
@@ -826,8 +846,10 @@ def analyse_source(text: str, path: Path) -> Analysis:
     if ext in {".txt"}:
         # Paragraph breaks are meaningful for plain text, unlike blank lines in code.
         a = analyse_data_or_text(text, ext)
-        for no, line in enumerate(physical_lines(text), 1):
-            if not line.strip() and no < len(physical_lines(text)):
+        lines = physical_lines(text)
+        line_count = len(lines)
+        for no, line in enumerate(lines, 1):
+            if not line.strip() and no < line_count:
                 _add_boundary(a.boundaries, no + 1, 2, "paragraph_boundary", [])
         return a
     return analyse_c_like(text, ext)
@@ -835,7 +857,8 @@ def analyse_source(text: str, path: Path) -> Analysis:
 
 def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                    max_bytes: int, max_tokens: int,
-                   target_parts: Optional[int] = None) -> list[tuple[int, int, str, str]]:
+                   target_parts: Optional[int] = None,
+                   progress: Optional[Callable[[str], None]] = None) -> list[tuple[int, int, str, str]]:
     """Dynamic-programming partition over line/byte/token budgets.
 
     If target_parts is supplied, return exactly that many parts or fail clearly.
@@ -910,16 +933,29 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
             and semantic_edge(end)
         )
 
-    def cuts_inside_small_function(index: int) -> bool:
-        if index <= 0 or index >= n:
-            return False
-        line = atoms[index].line_start
-        return any(
-            scope.get("kind") == "function"
-            and int(scope.get("start_line", 0)) < line <= int(scope.get("end_line", 0))
-            and int(scope.get("end_line", 0)) - int(scope.get("start_line", 0)) + 1 <= soft_max_lines
-            for scope in analysis.scopes
-        )
+    # Build a difference-array over atom boundaries. The old implementation
+    # scanned every scope inside each DP transition, multiplying planner work
+    # by the number of functions in the source.
+    atom_lines = [atom.line_start for atom in atoms]
+    function_cut_delta = [0] * (n + 1)
+    for scope in analysis.scopes:
+        if scope.get("kind") != "function":
+            continue
+        scope_start = int(scope.get("start_line", 0))
+        scope_end = int(scope.get("end_line", 0))
+        if scope_end - scope_start + 1 > soft_max_lines:
+            continue
+        first_cut = bisect_right(atom_lines, scope_start, 1, n)
+        after_last_cut = bisect_right(atom_lines, scope_end, first_cut, n)
+        if first_cut < after_last_cut:
+            function_cut_delta[first_cut] += 1
+            function_cut_delta[after_last_cut] -= 1
+    cuts_inside_small_function = bytearray(n + 1)
+    active_small_functions = 0
+    for boundary_index in range(1, n):
+        active_small_functions += function_cut_delta[boundary_index]
+        if active_small_functions:
+            cuts_inside_small_function[boundary_index] = 1
 
     if target_parts is not None:
         # Rolling cost rows avoid a second large Python matrix. A compact
@@ -940,12 +976,16 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         target_tokens = total_tokens / target_parts
         transitions = 0
         for part_no in range(1, target_parts + 1):
+            if progress:
+                progress(f"Exact partition planning: part {part_no:,}/{target_parts:,}.")
             current_costs = [inf] * width
             min_end = part_no
             max_end = n - (target_parts - part_no)
             for end in range(min_end, max_end + 1):
                 for start in range(end - 1, part_no - 2, -1):
                     transitions += 1
+                    if progress and transitions % 250_000 == 0:
+                        progress(f"Exact partition planning: {transitions:,} candidate transitions.")
                     if transitions > MAX_EXACT_DP_TRANSITIONS:
                         raise RuntimeError(
                             "Exact-partition planning exceeded its safe work limit. "
@@ -992,8 +1032,12 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         dp = [inf] * (n + 1)
         prev_idx = [-1] * (n + 1)
         dp[0] = 0.0
+        transitions = 0
         for end in range(1, n + 1):
             for start in range(end - 1, -1, -1):
+                transitions += 1
+                if progress and transitions % 250_000 == 0:
+                    progress(f"Partition planning: {transitions:,} candidate transitions; atom {end:,}/{n:,}.")
                 if dp[start] == inf:
                     continue
                 if not within_budgets(start, end, allow_semantic_overrun=True):
@@ -1472,7 +1516,13 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         return f"Could not remove stale output: {exc}"
 
 
-def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace) -> dict[str, Any]:
+def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
+              progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+    def report(message: str) -> None:
+        if progress:
+            progress(message)
+
+    report("Reading source bytes.")
     try:
         size = source.stat().st_size
         if args.max_file_mb > 0 and size > args.max_file_mb * 1024 * 1024:
@@ -1480,6 +1530,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         raw = source.read_bytes()
     except OSError as exc:
         return {"status": "error", "source": str(source), "reason": f"read failed: {exc}"}
+    report("Checking file type and decoding source text.")
     if _is_binary(raw):
         return {"status": "skipped", "source": str(source), "reason": "binary file"}
     if _looks_sensitive(source) and not args.include_sensitive:
@@ -1488,6 +1539,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         codec, bom, text = detect_encoding(raw, source, args.encoding)
     except ValueError as exc:
         return {"status": "skipped", "source": str(source), "reason": str(exc)}
+    report("Counting physical lines and estimating tokens.")
     lines = physical_lines(text)
     total_lines = len(lines)
     total_bytes = len(raw)
@@ -1504,6 +1556,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         stale_note = _remove_stale_owned_parts(part_dir)
         return {"status": "kept", "source": str(source), "reason": "below split thresholds" + (f"; {stale_note}" if stale_note else "")}
 
+    report("Checking source hash and output cache.")
     source_sha = sha256_bytes(raw)
     extended_output = not getattr(args, "compact_output", False)
     config = {
@@ -1516,10 +1569,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     if _part_dir_cache_valid(part_dir, source_sha, config_sig) and not args.force:
         return {"status": "cached", "source": str(source), "parts": len(load_part_manifest(part_dir).get("parts", [])), "output": str(part_dir)}
 
+    report("Parsing source structure.")
     analysis = analyse_source(text, source)
+    report("Building split atoms.")
     atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens)
+    report(f"Planning parts from {len(atoms):,} atoms.")
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
-                            target_parts=getattr(args, "target_parts", None))
+                            target_parts=getattr(args, "target_parts", None), progress=progress)
     if len(ranges) <= 1:
         # A file can remain whole when one complete semantic unit fits within
         # the explicitly documented line tolerance and hard byte/token budgets.
@@ -1542,7 +1598,9 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     parts: list[Part] = []
     manifest_parts: list[dict[str, Any]] = []
     try:
+        report(f"Writing {len(ranges):,} part(s).")
         for part_no, (a0, a1, cut_before, cut_after) in enumerate(ranges, 1):
+            report(f"Writing part {part_no:,}/{len(ranges):,}.")
             subset = atoms[a0:a1]
             data = b"".join(a.data for a in subset)
             start_atom, end_atom = subset[0], subset[-1]
@@ -1579,10 +1637,22 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             parts.append(part)
             manifest_parts.append(asdict(part))
 
-        # Byte-exact reconstruction is checked before publishing the directory.
-        reconstructed = b"".join((stage / p.filename).read_bytes() for p in parts)
-        if reconstructed != raw:
-            raise RuntimeError("Pre-publish reconstruction check failed: output bytes differ from source.")
+        # Verify each staged part incrementally against the original source. Do
+        # not concatenate all output files into another whole-file RAM buffer.
+        report("Verifying byte-exact reconstruction.")
+        reconstruction_digest = hashlib.sha256()
+        reconstructed_bytes = 0
+        for part in parts:
+            with (stage / part.filename).open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    expected = raw[reconstructed_bytes:reconstructed_bytes + len(chunk)]
+                    if chunk != expected:
+                        raise RuntimeError("Pre-publish reconstruction check failed: output bytes differ from source.")
+                    reconstruction_digest.update(chunk)
+                    reconstructed_bytes += len(chunk)
+        if reconstructed_bytes != len(raw):
+            raise RuntimeError("Pre-publish reconstruction check failed: output length differs from source.")
+        reconstruction_sha256 = reconstruction_digest.hexdigest()
 
         warnings = list(analysis.warnings)
         if secret_count:
@@ -1623,7 +1693,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "headings": analysis.headings,
             "warnings": sorted(set(warnings)),
             "parts": manifest_parts,
-            "reconstruction_sha256": sha256_bytes(reconstructed),
+            "reconstruction_sha256": reconstruction_sha256,
             "reconstruction_verified": True,
         }
         index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
@@ -1632,6 +1702,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             _atomic_write(stage / SOURCE_MANIFEST, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
+        report("Publishing verified output directory.")
         _replace_owned_directory(stage, part_dir, args.force)
     except Exception:
         try:
@@ -1903,11 +1974,14 @@ def _contains_reparse_point(root: Path) -> bool:
     return False
 
 
-def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -> tuple[list[Path], Path]:
+def collect_targets(target: Path, output_root: Path, args: argparse.Namespace,
+                    progress: Optional[Callable[[str], None]] = None) -> tuple[list[Path], Path]:
     # Keep the caller's absolute path spelling; resolve() may replace a Windows
     # long path with an 8.3 alias while os.walk() still yields the long form.
     target = target.expanduser().absolute()
     if target.is_file():
+        if progress:
+            progress(f"[SCAN] Single-file target: {target}")
         return [target], target.parent
     if not target.is_dir():
         raise FileNotFoundError(f"Target does not exist: {target}")
@@ -1922,8 +1996,16 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
             output_scan_exclusion = target / output_relative.parts[0]
     except ValueError:
         pass
+    visited_directories = 0
+    visited_entries = 0
     for current, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        visited_directories += 1
         cur = Path(current)
+        if progress and (visited_directories == 1 or visited_directories % 25 == 0):
+            progress(
+                f"[SCAN] Visited {visited_directories:,} directories; "
+                f"{len(files):,} candidate file(s) found so far: {cur}"
+            )
         if getattr(args, "no_recursive", False) and cur == target:
             dirnames[:] = []
         kept = []
@@ -1944,6 +2026,12 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
             kept.append(dirname)
         dirnames[:] = kept
         for filename in filenames:
+            visited_entries += 1
+            if progress and visited_entries % 5000 == 0:
+                progress(
+                    f"[SCAN] Inspected {visited_entries:,} directory entries; "
+                    f"{len(files):,} candidate file(s) found."
+                )
             path = cur / filename
             if path.is_symlink() or _is_junction(path) or path.resolve() == output_resolved or _is_generated_root_artifact(path):
                 continue
@@ -1957,6 +2045,11 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
                 files.append(path)
             else:
                 files.append(path)
+    if progress:
+        progress(
+            f"[SCAN] Complete: {visited_directories:,} directories and "
+            f"{visited_entries:,} entries inspected; {len(files):,} candidate file(s)."
+        )
     return sorted(files), target
 
 
@@ -2025,9 +2118,13 @@ def cmd_split(args: argparse.Namespace) -> int:
     # are created beneath it; do not force an extra generic directory.
     output_root = Path(args.output).expanduser().resolve() if args.output else target.parent
     try:
-        files, input_root = collect_targets(target, output_root, args)
+        print(f"[SCAN] Starting target scan: {target}", flush=True)
+        files, input_root = collect_targets(
+            target, output_root, args,
+            progress=lambda message: print(message, flush=True),
+        )
         if not files:
-            print("[INFO] No supported text/source files found.")
+            print("[INFO] No supported text/source files found.", flush=True)
             return 0
         # Multi-file grouping is configurable; keep the historical grouped default.
         args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
@@ -2042,7 +2139,7 @@ def cmd_split(args: argparse.Namespace) -> int:
             for group in stem_groups.values() if len(group) > 1
             for source_path in group
         }
-        print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}")
+        print(f"[SCAN] {len(files)} candidate file(s); output: {output_root}", flush=True)
         if args.dry_run:
             for path in files:
                 print(f"[DRY] {path}")
@@ -2051,17 +2148,21 @@ def cmd_split(args: argparse.Namespace) -> int:
         if args.create_gitignore:
             _write_optional_gitignore(output_root)
         results = []
-        for path in files:
+        for file_number, path in enumerate(files, 1):
+            print(f"[FILE {file_number:,}/{len(files):,}] Starting: {path}", flush=True)
             try:
-                result = split_one(path, output_root, input_root, args)
+                result = split_one(
+                    path, output_root, input_root, args,
+                    progress=lambda message: print(f"  [PROGRESS] {message}", flush=True),
+                )
             except Exception as exc:
                 result = {"status": "error", "source": str(path), "reason": f"{type(exc).__name__}: {exc}"}
             results.append(result)
             status = result["status"].upper()
             msg = result.get("output") or result.get("reason", "")
-            print(f"[{status}] {path} — {msg}")
+            print(f"[{status}] {path} — {msg}", flush=True)
             for warning in result.get("warnings", []):
-                print(f"  [WARN] {warning}")
+                print(f"  [WARN] {warning}", flush=True)
         if target.is_dir() and len(files) > 1:
             _write_root_index(output_root, results)
         counts = {k: sum(1 for x in results if x["status"] == k) for k in {x["status"] for x in results}}
