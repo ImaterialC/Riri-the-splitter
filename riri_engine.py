@@ -44,6 +44,7 @@ TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
 ROOT_MARKER = ".ai-code-splitter-root.json"
 SOURCE_MANIFEST = "manifest.json"
+COMPACT_METADATA = ".riri-integrity.json"
 INDEX_MD = "INDEX.md"
 README_AI = "README_AI.md"
 
@@ -52,7 +53,7 @@ DEFAULT_MAX_BYTES = 64 * 1024
 DEFAULT_MAX_TOKENS = 9000  # heuristic estimate, NOT a model tokenizer guarantee
 DEFAULT_THRESHOLD_LINES = 300
 DEFAULT_THRESHOLD_BYTES = 32 * 1024
-DEFAULT_CONTEXT_LINES = 12
+DEFAULT_CONTEXT_LINES = 0
 DEFAULT_MAX_FILE_MB = 128
 SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 MAX_EXACT_DP_CELLS = 8_000_000
@@ -60,6 +61,31 @@ MAX_EXACT_DP_TRANSITIONS = 30_000_000
 MAX_BUDGET_DP_TRANSITIONS = 30_000_000
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_RECONSTRUCTION_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _emit(message: str, level: str = "INFO") -> None:
+    """Write one flushed, timezone-aware log event."""
+    stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    print(f"[{stamp}] [{level}] {message}", flush=True)
+
+
+def _format_elapsed(seconds: float) -> str:
+    milliseconds = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+    return f"{minutes:02d}:{secs:02d}.{millis:03d}"
+
+
+def _format_size(byte_count: int) -> str:
+    value = float(max(0, byte_count))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{int(value):,} {unit}" if unit == "B" else f"{value:,.2f} {unit}"
+        value /= 1024
+    return f"{value:,.2f} GB"
 
 SUPPORTED_EXTENSIONS = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -1238,11 +1264,11 @@ def _write_optional_gitignore(root: Path) -> None:
     try:
         with path.open("x", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
-        print(f"[GIT] Created optional ignore rules: {path}")
+        _emit(f"Created optional ignore rules: {path}", "OUTPUT")
     except FileExistsError:
-        print(f"[GIT] Existing .gitignore preserved (not overwritten): {path}")
+        _emit(f"Existing .gitignore preserved (not overwritten): {path}", "OUTPUT")
     except OSError as exc:
-        print(f"[WARN] Could not create optional .gitignore: {path} ({exc})")
+        _emit(f"Could not create optional .gitignore: {path} ({exc})", "WARN")
 
 
 def _ensure_output_root(root: Path) -> None:
@@ -1332,6 +1358,8 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
     expected = {INDEX_MD}
     if extended:
         expected.update({SOURCE_MANIFEST, README_AI})
+    elif (dest / COMPACT_METADATA).is_file():
+        expected.add(COMPACT_METADATA)
     changed: list[str] = []
     for item in manifest.get("parts", []):
         try:
@@ -1354,6 +1382,9 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
             changed.append(INDEX_MD)
         if extended and _read_text_limited(dest / README_AI) != render_ai_readme(manifest):
             changed.append(README_AI)
+        if not extended and (dest / COMPACT_METADATA).is_file():
+            if _read_text_limited(dest / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
+                changed.append(COMPACT_METADATA)
     except (OSError, UnicodeError, RuntimeError):
         changed.append("generated-index-or-readme-missing")
     extras = sorted({p.name for p in dest.iterdir()} - expected)
@@ -1379,14 +1410,14 @@ def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
     if backup:
         changed, details = _owned_directory_has_manual_changes(backup)
         if changed:
-            print(f"[BACKUP] Previous output had manual edits/extra files and was preserved: {backup}")
+            _emit(f"Previous output had manual edits/extra files and was preserved: {backup}", "BACKUP")
             for detail in details[:10]:
-                print(f"  - {detail}")
+                _emit(detail, "BACKUP")
         else:
             try:
                 _rmtree_writable(backup)
             except OSError as exc:
-                print(f"[WARN] New output is ready, but owned backup could not be removed: {backup} ({exc})")
+                _emit(f"New output is ready, but owned backup could not be removed: {backup} ({exc})", "WARN")
 
 
 def _source_part_dir_name(source: Path, disambiguate: bool = False) -> str:
@@ -1475,8 +1506,12 @@ def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> b
             return False
         if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
             return False
-        if not extended and any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
-            return False
+        if not extended:
+            if (part_dir / COMPACT_METADATA).is_file():
+                if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
+                    return False
+            if any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
+                return False
     except (OSError, UnicodeError, RuntimeError):
         return False
     return True
@@ -1498,6 +1533,8 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
     expected = {INDEX_MD}
     if extended:
         expected.update({SOURCE_MANIFEST, README_AI})
+    elif (part_dir / COMPACT_METADATA).is_file():
+        expected.add(COMPACT_METADATA)
     for item in manifest.get("parts", []):
         try:
             fname = _safe_manifest_filename(item.get("filename"))
@@ -1650,7 +1687,10 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                 part.context_sha256 = sha256_bytes(context_bytes)
                 _atomic_write(stage / ctx_name, context_bytes)
             parts.append(part)
-            manifest_parts.append(asdict(part))
+            manifest_parts.append({
+                key: value for key, value in asdict(part).items()
+                if key not in {"enclosing_scopes", "symbols"}
+            })
 
         # Verify each staged part incrementally against the original source. Do
         # not concatenate all output files into another whole-file RAM buffer.
@@ -1699,13 +1739,19 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "newline_types": {"CRLF": text.count("\r\n"), "LF_only": text.count("\n") - text.count("\r\n"), "CR_only": text.count("\r") - text.count("\r\n")},
             "parser": analysis.parser,
             "parse_status": analysis.parse_status,
-            "parse_message": analysis.parse_message,
             "config": config,
             "config_signature": config_sig,
-            "imports": analysis.imports,
-            "symbols": [asdict(s) for s in analysis.symbols],
-            "scopes": analysis.scopes,
-            "headings": analysis.headings,
+            "symbols": [
+                {
+                    "name": symbol.name,
+                    "qualified_name": symbol.qualified_name,
+                    "kind": symbol.kind,
+                    "start_line": symbol.start_line,
+                    "end_line": symbol.end_line,
+                }
+                for symbol in analysis.symbols
+                if symbol.kind in {"class", "function", "async_function"}
+            ],
             "warnings": sorted(set(warnings)),
             "parts": manifest_parts,
             "reconstruction_sha256": reconstruction_sha256,
@@ -1714,9 +1760,12 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
         _atomic_write(stage / INDEX_MD, index.encode("utf-8"))
         if extended_output:
-            _atomic_write(stage / SOURCE_MANIFEST, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
+        else:
+            _atomic_write(stage / COMPACT_METADATA, _serialize_compact_metadata(manifest).encode("utf-8"))
         report("Publishing verified output directory.")
         _replace_owned_directory(stage, part_dir, args.force)
     except Exception:
@@ -1816,9 +1865,41 @@ def render_source_index(manifest: dict[str, Any]) -> str:
 COMPACT_MANIFEST_START = "<!-- RIRI_COMPACT_MANIFEST"
 COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
+def _compact_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Return the compact machine-only data required by Verify/Join/cache/Clean."""
+    minimal = {
+        key: manifest[key]
+        for key in (
+            "tool_id", "manifest_version", "tool_version", "extended_output",
+            "created_at", "source_relative_path", "source_name", "source_sha256",
+            "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
+            "bom_hex", "newline_types", "parser", "parse_status",
+            "config", "config_signature", "warnings", "reconstruction_sha256",
+            "reconstruction_verified",
+        ) if key in manifest
+    }
+    minimal["symbols"] = [
+        {key: symbol.get(key) for key in ("name", "qualified_name", "kind", "start_line", "end_line")}
+        for symbol in manifest.get("symbols", [])
+        if symbol.get("kind") in {"class", "function", "async_function"}
+    ]
+    minimal["parts"] = [
+        {key: part.get(key) for key in (
+            "number", "filename", "start_line", "end_line", "start_col", "end_col",
+            "start_byte", "end_byte", "line_count", "raw_bytes", "est_tokens",
+            "cut_before", "cut_after", "sha256", "context_filename", "context_sha256",
+            "standalone_syntax",
+        )} for part in manifest["parts"]
+    ]
+    return minimal
+
+def _serialize_compact_metadata(manifest: dict[str, Any]) -> str:
+    return json.dumps(
+        _compact_manifest_payload(manifest), ensure_ascii=False, separators=(",", ":")
+    ) + "\n"
 
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    """Render a compact V1-inspired symbol index with embedded integrity metadata."""
+    """Render an AI-facing index; machine integrity data stays in a separate file."""
     tick = chr(96)
     lines = [
         f"# Split index — {manifest['source_name']}", "",
@@ -1837,88 +1918,67 @@ def render_compact_source_index(manifest: dict[str, Any]) -> str:
             f"| {part['raw_bytes']} | {part['est_tokens']} | {tick}{part['sha256']}{tick} |"
         )
     lines.extend(_render_symbol_jump_map(manifest))
-    minimal = {
-        key: manifest[key]
-        for key in (
-            "tool_id", "manifest_version", "tool_version", "extended_output",
-            "created_at", "source_relative_path", "source_name", "source_sha256",
-            "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
-            "bom_hex", "newline_types", "parser", "parse_status", "parse_message",
-            "config", "config_signature", "warnings", "reconstruction_sha256",
-            "reconstruction_verified",
-        ) if key in manifest
-    }
-    minimal["symbols"] = [
-        {key: symbol.get(key) for key in ("name", "qualified_name", "kind", "start_line", "end_line")}
-        for symbol in manifest.get("symbols", [])
-        if symbol.get("kind") in {"class", "function", "async_function"}
-    ]
-    minimal["parts"] = [
-        {key: part.get(key) for key in (
-            "number", "filename", "start_line", "end_line", "start_col", "end_col",
-            "start_byte", "end_byte", "line_count", "raw_bytes", "est_tokens",
-            "cut_before", "cut_after", "sha256", "context_filename", "context_sha256",
-        )} for part in manifest["parts"]
-    ]
-    payload = (json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
-               .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
-    lines.extend([
-        "",
-        "Embedded metadata supports Verify, Join, cache and safe Clean.",
-        COMPACT_MANIFEST_START,
-        payload,
-        COMPACT_MANIFEST_END,
-        "",
-    ])
+    if manifest.get("_legacy_embedded_metadata"):
+        payload = (json.dumps(_compact_manifest_payload(manifest), ensure_ascii=False, separators=(",", ":"))
+                   .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
+        lines.extend([
+            "", "Embedded metadata supports Verify, Join, cache and safe Clean.",
+            COMPACT_MANIFEST_START, payload, COMPACT_MANIFEST_END, "",
+        ])
+    else:
+        lines.extend([
+            "", f"- Machine integrity data: `{COMPACT_METADATA}` (Riri Verify/Join/cache/Clean only; do not load for AI analysis).",
+            "",
+        ])
     return "\n".join(lines)
-
-
 
 def render_ai_readme(manifest: dict[str, Any]) -> str:
-    lines = [
+    # Preserve byte-for-byte rendering for existing Extended output packs.
+    if "imports" in manifest:
+        lines = [
+            f"# AI reading guide — {manifest['source_name']}", "",
+            "This directory is a reference view of one source file; numbered parts are not guaranteed to be importable modules.", "",
+            "1. Read `INDEX.md` and search its **Symbol jump map** for the class/function you need.",
+            "2. Open only the linked source part(s), matching context note(s), and adjacent parts when a symbol crosses a boundary.",
+            "3. Use **Cross-part symbols** to find functions continued in another part.",
+            "4. Context notes are advisory; numbered source parts are authoritative.",
+            "5. Do not load every context note or the machine-oriented `manifest.json` for routine analysis.",
+            "6. After intentional edits, use `join`; modified parts are rejected by default.",
+            "", "## Shared source context (read once)", "",
+            "Imports and constructor hints are listed once here instead of being repeated in every part context note.",
+            "", "### Imports",
+        ]
+        imports = manifest.get("imports", [])
+        lines.extend([f"- `{item}`" for item in imports] or ["- No imports detected"])
+        constructors = [item for item in manifest.get("symbols", []) if item.get("qualified_name", "").endswith(".__init__")]
+        constructor = max(constructors, key=lambda item: len(item.get("self_attributes", [])), default=None)
+        if constructor and constructor.get("self_attributes"):
+            attrs = constructor["self_attributes"]
+            preview = attrs[:100]
+            lines.extend(["", "### Constructor attributes", "", ", ".join(f"`{item}`" for item in preview)])
+            if len(attrs) > len(preview):
+                lines.append(f"{len(attrs) - len(preview)} additional attributes omitted.")
+        lines.extend([
+            "", "## Parsing and confidence", "",
+            f"- Parser: `{manifest['parser']}`",
+            f"- Parse status: `{manifest['parse_status']}`",
+            f"- Message: {manifest.get('parse_message') or 'none'}",
+            "- Token counts are rough estimates, not exact tokens for any particular AI model.",
+            "", "## Safety", "",
+            "- Review for credentials/secrets before sharing generated source copies.",
+            "- Clean only removes verified Riri-owned part folders.",
+            "- Original files are never modified by `split`.", "",
+        ])
+        return "\n".join(lines)
+    return "\n".join([
         f"# AI reading guide — {manifest['source_name']}", "",
-        "This directory is a reference view of one source file; numbered parts are not guaranteed to be importable modules.", "",
-        "1. Read `INDEX.md` and search its **Symbol jump map** for the class/function you need.",
-        "2. Open only the linked source part(s), matching context note(s), and adjacent parts when a symbol crosses a boundary.",
-        "3. Use **Cross-part symbols** to find functions continued in another part.",
-        "4. Context notes are advisory; numbered source parts are authoritative.",
-        "5. Do not load every context note or the machine-oriented `manifest.json` for routine analysis.",
-        "6. After intentional edits, use `join`; modified parts are rejected by default.",
-        "", "## Shared source context (read once)", "",
-        "Imports and constructor hints are listed once here instead of being repeated in every part context note.",
-        "", "### Imports",
-    ]
-    imports = manifest.get("imports", [])
-    lines.extend([f"- `{item}`" for item in imports] or ["- No imports detected"])
-    constructors = [
-        item for item in manifest.get("symbols", [])
-        if item.get("qualified_name", "").endswith(".__init__")
-    ]
-    constructor = max(
-        constructors,
-        key=lambda item: len(item.get("self_attributes", [])),
-        default=None,
-    )
-    if constructor and constructor.get("self_attributes"):
-        attrs = constructor["self_attributes"]
-        preview = attrs[:100]
-        lines.extend(["", "### Constructor attributes", "", ", ".join(f"`{item}`" for item in preview)])
-        if len(attrs) > len(preview):
-            lines.append(f"{len(attrs) - len(preview)} additional attributes omitted.")
-    lines.extend([
-        "", "## Parsing and confidence", "",
-        f"- Parser: `{manifest['parser']}`",
-        f"- Parse status: `{manifest['parse_status']}`",
-        f"- Message: {manifest.get('parse_message') or 'none'}",
-        "- Token counts are rough estimates, not exact tokens for any particular AI model.",
-        "", "## Safety", "",
-        "- Review for credentials/secrets before sharing generated source copies.",
-        "- Clean only removes verified Riri-owned part folders.",
-        "- Original files are never modified by `split`.", "",
+        "1. Search `INDEX.md` for the requested class or function.",
+        "2. Open only the linked source part(s); cross-part symbols list every required part.",
+        "3. Read a matching `.context.md` only when scope or cut boundaries need clarification.",
+        "4. Source parts are reference fragments, not standalone modules; source bytes are unchanged.",
+        "5. `manifest.json` is machine-only integrity data for Riri. Do not load it for routine AI analysis.",
+        "",
     ])
-    return "\n".join(lines)
-
-
 
 def _is_generated_root_artifact(path: Path) -> bool:
     """Exclude Riri's own root metadata when Output is also the scan folder."""
@@ -2264,29 +2324,43 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
         if not manifest:
             raise RuntimeError(f"Invalid or oversized {SOURCE_MANIFEST}: {manifest_path}")
     else:
-        index_path = part_dir / INDEX_MD
-        try:
-            if index_path.is_symlink() or _is_junction(index_path):
-                raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
-            index_size = index_path.stat().st_size
-            if index_size > MAX_MANIFEST_BYTES:
-                raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
-            index = _read_text_limited(index_path)
-        except (OSError, UnicodeError) as exc:
-            raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
-        pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
-        match = re.search(pattern, index, flags=re.DOTALL)
-        if not match:
-            raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
-        metadata_text = match.group(1)
-        if len(metadata_text.encode("utf-8")) > 16 * 1024 * 1024:
-            raise RuntimeError("Embedded compact metadata exceeds the 16 MiB safety limit.")
-        try:
-            manifest = json.loads(metadata_text)
-        except (ValueError, TypeError) as exc:
-            raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
-        if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
-            raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
+        compact_path = part_dir / COMPACT_METADATA
+        if compact_path.is_file():
+            if compact_path.is_symlink() or _is_junction(compact_path):
+                raise RuntimeError("Compact integrity metadata must not be a symbolic link or junction.")
+            try:
+                metadata_text = _read_text_limited(compact_path)
+                manifest = json.loads(metadata_text)
+            except (OSError, UnicodeError, ValueError, TypeError, RuntimeError) as exc:
+                raise RuntimeError(f"Missing, oversized, or invalid compact integrity metadata: {compact_path}") from exc
+            if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
+                raise RuntimeError("Compact integrity metadata has an invalid output-mode flag.")
+        else:
+            # Backward compatibility with v4 compact packs that embedded JSON in INDEX.md.
+            index_path = part_dir / INDEX_MD
+            try:
+                if index_path.is_symlink() or _is_junction(index_path):
+                    raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
+                index_size = index_path.stat().st_size
+                if index_size > MAX_MANIFEST_BYTES:
+                    raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+                index = _read_text_limited(index_path)
+            except (OSError, UnicodeError) as exc:
+                raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
+            pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
+            match = re.search(pattern, index, flags=re.DOTALL)
+            if not match:
+                raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
+            metadata_text = match.group(1)
+            if len(metadata_text.encode("utf-8")) > 16 * 1024 * 1024:
+                raise RuntimeError("Embedded compact metadata exceeds the 16 MiB safety limit.")
+            try:
+                manifest = json.loads(metadata_text)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
+            if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
+                raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
+            manifest["_legacy_embedded_metadata"] = True
     return _validate_part_manifest(manifest, part_dir)
 
 
@@ -2305,6 +2379,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         expected_files = {INDEX_MD}
         if extended:
             expected_files.update({SOURCE_MANIFEST, README_AI})
+        elif (part_dir / COMPACT_METADATA).is_file():
+            expected_files.add(COMPACT_METADATA)
+            if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
+                problems.append("Compact integrity metadata differs from the validated record")
         reconstruction_hash = hashlib.sha256()
         total_verified_bytes = 0
         for item in manifest["parts"]:
@@ -2452,6 +2530,12 @@ def cmd_join(args: argparse.Namespace) -> int:
                         raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
                     if _read_text_limited(readme_path) != render_ai_readme(manifest):
                         raise RuntimeError("Join integrity check failed: README_AI.md differs from the manifest.")
+                elif (part_dir / COMPACT_METADATA).is_file():
+                    metadata_path = part_dir / COMPACT_METADATA
+                    if metadata_path.is_symlink() or _is_junction(metadata_path):
+                        raise RuntimeError("Join integrity check failed: compact metadata is a symbolic link or junction.")
+                    if _read_text_limited(metadata_path) != _serialize_compact_metadata(manifest):
+                        raise RuntimeError("Join integrity check failed: compact metadata differs from the validated record.")
             os.replace(temp_path, output)
             temp_path = None
         finally:
