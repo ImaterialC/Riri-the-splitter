@@ -34,7 +34,7 @@ def source_kind(path: str | Path) -> str:
 
 
 class WindowsFileDropTarget:
-    """Accept Explorer WM_DROPFILES messages on a Tk top-level window."""
+    """Accept Explorer WM_DROPFILES messages on a Tk window and its child widgets."""
 
     WM_DROPFILES = 0x0233
     GWLP_WNDPROC = -4
@@ -45,11 +45,12 @@ class WindowsFileDropTarget:
         self.callback = callback
         self.enabled = False
         self.error = ""
-        self._hwnd = None
-        self._old_proc = None
+        self._windows: list[tuple[int, int | None]] = []
         self._wndproc = None
         self._user32 = None
         self._shell32 = None
+        self._wintypes = None
+        self._set_window_proc = None
 
         if sys.platform != "win32":
             return
@@ -84,26 +85,45 @@ class WindowsFileDropTarget:
             setter.restype = ctypes.c_void_p
             self._set_window_proc = setter
 
-            self._hwnd = wintypes.HWND(root.winfo_id())
+            self._hwnd_callback_type = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+            )
+            self._enum_child_windows = self._user32.EnumChildWindows
+            self._enum_child_windows.argtypes = [
+                wintypes.HWND, self._hwnd_callback_type, wintypes.LPARAM
+            ]
+            self._enum_child_windows.restype = wintypes.BOOL
+
             callback_type = ctypes.WINFUNCTYPE(
                 ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                 wintypes.WPARAM, wintypes.LPARAM
             )
             self._wndproc = callback_type(self._window_proc)
-            ctypes.set_last_error(0)
-            old_proc = setter(
-                self._hwnd,
-                self.GWLP_WNDPROC,
-                ctypes.cast(self._wndproc, ctypes.c_void_p),
+
+            root_hwnd = int(root.winfo_id())
+            hwnds = [root_hwnd]
+            enum_callback = self._hwnd_callback_type(
+                lambda hwnd, _param: (hwnds.append(int(hwnd)) or True)
             )
-            if not old_proc and ctypes.get_last_error():
-                raise ctypes.WinError(ctypes.get_last_error())
-            self._old_proc = old_proc
-            self._shell32.DragAcceptFiles(self._hwnd, True)
+            self._enum_child_windows(wintypes.HWND(root_hwnd), enum_callback, 0)
+
+            for hwnd_value in hwnds:
+                hwnd = wintypes.HWND(hwnd_value)
+                ctypes.set_last_error(0)
+                old_proc = setter(
+                    hwnd,
+                    self.GWLP_WNDPROC,
+                    ctypes.cast(self._wndproc, ctypes.c_void_p),
+                )
+                if not old_proc and ctypes.get_last_error():
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self._windows.append((hwnd_value, old_proc))
+                self._shell32.DragAcceptFiles(hwnd, True)
+
             self.enabled = True
         except Exception as exc:
             self.error = str(exc)
-            self._restore_window_proc()
+            self._restore_windows()
 
     def _window_proc(self, hwnd, message, wparam, lparam):
         if message == self.WM_DROPFILES and self._shell32 is not None:
@@ -128,27 +148,30 @@ class WindowsFileDropTarget:
                 pass
             return 0
 
-        return self._user32.CallWindowProcW(
-            self._old_proc, hwnd, message, wparam, lparam
-        )
-
-    def _restore_window_proc(self) -> None:
-        if self._user32 is None or self._hwnd is None or self._old_proc is None:
-            return
-        try:
-            self._set_window_proc(
-                self._hwnd, self.GWLP_WNDPROC, self._old_proc
+        old_proc = dict(self._windows).get(int(hwnd))
+        if old_proc:
+            return self._user32.CallWindowProcW(
+                old_proc, hwnd, message, wparam, lparam
             )
-        except Exception:
-            pass
-        self._old_proc = None
+        return 0
+
+    def _restore_windows(self) -> None:
+        if self._user32 is None or self._set_window_proc is None:
+            self._windows.clear()
+            return
+        for hwnd_value, old_proc in reversed(self._windows):
+            hwnd = self._wintypes.HWND(hwnd_value)
+            try:
+                self._shell32.DragAcceptFiles(hwnd, False)
+            except Exception:
+                pass
+            if old_proc:
+                try:
+                    self._set_window_proc(hwnd, self.GWLP_WNDPROC, old_proc)
+                except Exception:
+                    pass
+        self._windows.clear()
 
     def close(self) -> None:
-        if not self.enabled:
-            self._restore_window_proc()
-            return
-        try:
-            self._shell32.DragAcceptFiles(self._hwnd, False)
-        finally:
-            self._restore_window_proc()
-            self.enabled = False
+        self._restore_windows()
+        self.enabled = False
