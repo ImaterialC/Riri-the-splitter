@@ -228,13 +228,24 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         part_lines = distribute(lines, parts)
         part_bytes = distribute(size, parts)
         part_tokens = distribute(tokens, parts)
-        cursor = 1
+        projected_ranges: list[tuple[int, int, int]] = []
+        if 0 < lines < parts:
+            # Byte/token boundaries may split one original physical line across many parts.
+            # Show overlapping source-line spans rather than implausible zero-line fragments.
+            for index in range(parts):
+                start_line = min(lines, (index * lines) // parts + 1)
+                end_line = min(lines, max(start_line, math.ceil((index + 1) * lines / parts)))
+                projected_ranges.append((start_line, end_line, end_line - start_line + 1))
+        else:
+            cursor = 1
+            for part_line_count in part_lines:
+                start_line = cursor
+                end_line = max(start_line, cursor + max(0, part_line_count - 1))
+                projected_ranges.append((start_line, end_line, part_line_count))
+                cursor += part_line_count
+
         for index in range(parts):
-            part_line_count = part_lines[index]
-            # A byte/token split can divide one long physical line into several parts.
-            start_line = cursor
-            end_line = max(start_line, cursor + max(0, part_line_count - 1))
-            cursor += part_line_count
+            start_line, end_line, part_line_count = projected_ranges[index]
             loads = {
                 "lines": part_line_count / max_lines,
                 "size": part_bytes[index] / max_bytes,
