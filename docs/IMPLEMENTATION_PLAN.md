@@ -85,7 +85,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
 
 
-**Latest automated verification:** push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) completed successfully on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
+**Latest automated verification:** PR run [#197](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47100482428) completed successfully on commit `42494c8aeb73d20e186673902266e9a8d6c10cba`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
 - [x] PR #1 was merged into `main`; the post-merge version workflow advanced the app to `4.0.1`.
@@ -119,7 +119,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Compact the profile presets and align the action buttons.
 - [x] Add tests for index navigation, local-variable filtering, flat multi-file output, Git-ignore opt-in, and profile defaults.
 - [x] Document the Git text-normalization caveat observed in the supplied reference pack.
-- [ ] Re-check current PR head and CI after all documentation updates.
+- [x] Re-check current PR head and CI after all documentation updates (PR run #197 passed on the current head).
 - [ ] Physically test the Tkinter UI at normal and maximized sizes on Windows 10/11.
 
 **Acceptance:** both output layouts work; the compact index is searchable by symbol; a function crossing boundaries links to every affected part; context files do not repeat source-wide import/constructor inventories; the dashboard uses less vertical space; Git ignore rules are created only on explicit opt-in; integrity and Clean protections remain tested.
