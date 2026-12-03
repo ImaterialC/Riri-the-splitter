@@ -37,6 +37,7 @@ class ProfileStoreTests(unittest.TestCase):
             "output_is_auto": False,
             "include_subfolders": False,
             "filter_extensions": False,
+            "extended_context": False,
             "output_subfolder_enabled": True,
             "output_subfolder": "Parts",
         }
