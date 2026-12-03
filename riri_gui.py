@@ -150,15 +150,28 @@ class RiriDashboard:
         self._load_profile(self.active_profile)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.update_idletasks()
-        self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
-        if sys.platform == "win32" and not self.drop_target.enabled:
-            self._log(f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}")
+        self.drop_target: WindowsFileDropTarget | None = None
+        # Win32 DLL loading and subclassing Tk child windows are not required
+        # to paint the initial window; initialize them after the first render.
+        self.root.after(250, self._initialize_drop_target)
         if startup_paths:
-            self.root.after_idle(self._handle_drop, startup_paths)
+            self.root.after(250, self._handle_drop, startup_paths)
         if not self.profile_store_writable:
             self.status.set("Profile store protected; changes will not be saved.")
             self._log(f"[WARN] {self.profile_store_error}")
         self.root.after(100, self._drain_messages)
+
+    def _initialize_drop_target(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
+            if sys.platform == "win32" and not self.drop_target.enabled:
+                self._log(
+                    f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}"
+                )
+        except tk.TclError:
+            return
 
     def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
         self.tooltips.append(ToolTip(widget, message))
@@ -1381,10 +1394,11 @@ class RiriDashboard:
                 ):
                     return
         # Never replace an unreadable/unsupported existing profile store on exit.
-        try:
-            self.drop_target.close()
-        except Exception as exc:
-            self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        if self.drop_target is not None:
+            try:
+                self.drop_target.close()
+            except Exception as exc:
+                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
         self.root.destroy()
 
 
