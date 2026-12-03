@@ -7,11 +7,11 @@
 - Repository: `ImaterialC/Riri-the-splitter`
 - Active work branch: `v4/compact-layout-followup`
 - Baseline PR #1 ([Riri Splitter v4](https://github.com/ImaterialC/Riri-the-splitter/pull/1)) is merged.
-- PR #2 — feedback-driven UX and output/navigation polish — merged into `main`. The compact-layout follow-up is being developed from the post-merge `main` baseline.
+- PR #2 — feedback-driven UX and output/navigation polish — merged into `main`. Active follow-up PR: [#3 — adaptive compact workspace](https://github.com/ImaterialC/Riri-the-splitter/pull/3), open as a draft.
 - Current work branch: `v4/compact-layout-followup`; target branch: `main` at `3541b19d3c339ba2be0661a6493e61dc40230a19` (release baseline `4.0.2`).
 - Do not push implementation changes directly to `main`. Keep follow-up work in its own pull request.
 - Current application baseline: `4.0.2` after PR #2 merged.
-- Latest adaptive layout CI: [run #327](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144237600), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
+- Latest verified follow-up CI: [run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129), compile and tests passed on Python 3.10, 3.12, and 3.13. Windows 10/11 interactive UI verification remains outstanding.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
 
@@ -200,11 +200,13 @@ The initial dimensions and compact paddings are design defaults, not verified Wi
 ## 8. Last verified handoff snapshot
 
 - Snapshot date: December 3, 2026.
-- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`. The canonical application version on `main` is `4.0.1`.
-- PR #2 is open and draft: [Riri Splitter v4: feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2).
-- Current branch: `v4/feedback-v4-polish`. The latest complete-window compaction code revision is `8d6997915df7d271ed47491c1eb7ae7fe3dbd9a8`; it sets `980x640` startup geometry and `820x540` minimum size, compacts widget spacing and path-field requests, and lays out Projects in two rows. The latest branch head also includes synchronized README, plan, and handoff notes.
-- PR #2 base SHA / current main baseline: `b33bd30bfb973bc28fd3925e200ff9413ecea2bd`; the live main ref was rechecked at this SHA and the main version remains `4.0.1`. No implementation changes from this task were pushed to main.
-- Current PR head: `1d9ebeada3ed9790051c60d962f4f5e93c4ac3c9`. The compact-window implementation and synchronized documentation passed compile and the full unittest matrix on Python 3.10, 3.12, and 3.13 in [push CI run #313](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119910536) and [PR CI run #314](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47119922039). The PR remains open, draft, and unmerged.
+- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`.
+- PR #2 merged into `main` at merge commit `1a4eedf7d7542bd099c55a53b843f435f5a13a8a`; the post-merge version workflow advanced the app to `4.0.2`.
+- Current `main` baseline: `3541b19d3c339ba2be0661a6493e61dc40230a19`. No follow-up layout changes have been pushed to `main`.
+- Active follow-up PR #3: [Riri Splitter v4: adaptive compact workspace follow-up](https://github.com/ImaterialC/Riri-the-splitter/pull/3), draft, targeting `main`.
+- Current branch: `v4/compact-layout-followup`; current PR head before the next documentation sync: `a7201f7f856615c1f16fbddaf675c18bdbf8d460`.
+- Latest UI code change: `9c608c8d88bdcbef3ca8abdb6d3d5fdb540a4cc8`. It sets `940x600` startup geometry with an `820x540` minimum, inline source status, shorter scan labels, Exact count beside strategy, and active-tab-sized Split / Options height.
+- The branch head and documentation passed compile and the full unittest matrix on Python 3.10, 3.12, and 3.13 in [push CI run #332](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47144659129). Windows 10/11 visual inspection remains outstanding.
 - New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
 - Per-source INDEX.md carries a class/function jump map and explicit cross-part mapping in both output modes. Extended context is slimmer: imports and the most informative constructor hints appear once in README_AI.md; function-local assignments are not indexed. New profiles default to 12 neighboring context lines; saved existing values are preserved.
 - docs/FEEDBACK_V4_REVIEW.md records the AI feedback synthesis and the Git line-ending integrity caveat measured in the supplied Misora reference artifacts.
