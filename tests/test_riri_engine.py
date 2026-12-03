@@ -674,6 +674,19 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertGreater(class_row.count("[P"), 1)
             self.assertIn("Cross-part symbols", index)
 
+    def test_log_messages_escape_control_characters(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            riri_engine._emit("source.py\n[ERROR] forged\x1b[2J")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("source.py\\x0a[ERROR] forged\\x1b[2J", lines[0])
+
+    def test_markdown_table_cells_escape_user_controlled_names(self) -> None:
+        self.assertEqual(
+            riri_engine._markdown_cell("folder\\name|part`x\nnext"),
+            "folder&#92;name&#124;part&#96;x&#92;x0anext",
+        )
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
         for extended in (False, True):
             with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:

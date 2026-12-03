@@ -32,6 +32,7 @@ import tempfile
 import time
 import tokenize
 import uuid
+from urllib.parse import quote
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -64,10 +65,36 @@ MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_RECONSTRUCTION_BYTES = 4 * 1024 * 1024 * 1024
 
 
+def _sanitize_log_text(value: Any) -> str:
+    """Escape control characters so untrusted paths/errors cannot forge log entries."""
+    pieces: list[str] = []
+    for char in str(value):
+        codepoint = ord(char)
+        if char.isprintable():
+            pieces.append(char)
+        elif codepoint <= 0xFF:
+            pieces.append(f"\\x{codepoint:02x}")
+        else:
+            pieces.append(f"\\u{codepoint:04x}")
+    return "".join(pieces)
+
+
+def _markdown_cell(value: Any) -> str:
+    """Encode user-controlled text so it stays inert inside a Markdown table cell."""
+    text = _sanitize_log_text(value)
+    for character, entity in (
+        ("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"),
+        ("|", "&#124;"), ("`", "&#96;"), ("[", "&#91;"), ("]", "&#93;"),
+        ("*", "&#42;"), ("_", "&#95;"), ("~", "&#126;"), ("\\", "&#92;"),
+    ):
+        text = text.replace(character, entity)
+    return text
+
+
 def _emit(message: str, level: str = "INFO") -> None:
     """Write one flushed, timezone-aware log event."""
     stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-    print(f"[{stamp}] [{level}] {message}", flush=True)
+    print(f"[{stamp}] [{level}] {_sanitize_log_text(message)}", flush=True)
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -2468,19 +2495,18 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
         "|---|---|---:|---|",
     ]
     for result in results:
-        status = result.get("status", "unknown")
-        source = result.get("source", "?")
+        status = _markdown_cell(result.get("status", "unknown"))
+        source_display = _markdown_cell(result.get("source", "?"))
         raw_output = result.get("output")
         if raw_output:
             try:
-                relative_output = Path(raw_output).resolve().relative_to(root.resolve()).as_posix()
-                source_index = f"{relative_output}/INDEX.md"
-                output = f"[Source index](<{source_index}>)"
+                relative_index = Path(raw_output).resolve().relative_to(root.resolve()).as_posix() + "/INDEX.md"
+                output_display = f"[Source index](<{quote(relative_index, safe='/._-')}>)"
             except (OSError, ValueError):
-                output = f"`{raw_output}`"
+                output_display = _markdown_cell(raw_output)
         else:
-            output = f"`{result.get('reason', '')}`"
-        lines.append(f"| {status} | `{source}` | {result.get('parts', 0)} | {output} |")
+            output_display = _markdown_cell(result.get("reason", ""))
+        lines.append(f"| {status} | {source_display} | {result.get('parts', 0)} | {output_display} |")
     lines.append("")
     payload = "\n".join(lines).encode("utf-8")
     index_path = root / INDEX_MD

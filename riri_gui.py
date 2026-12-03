@@ -556,15 +556,16 @@ class RiriDashboard:
         self._log("Ready. Choose a project, review its settings, then select Estimate, Dry Run, or Split Now.")
 
     def _log(self, text: str) -> None:
-        rendered: list[str] = []
-        for line in text.rstrip("\n").splitlines() or [text]:
-            if line.startswith("[20") and "] [" in line[:40]:
-                rendered.append(line)
-            else:
-                stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-                rendered.append(f"[{stamp}] [GUI] {line}")
+        # Each GUI event is one physical line. Escape embedded control characters
+        # rather than letting a path/error forge additional log entries.
+        safe_text = engine._sanitize_log_text(str(text).rstrip("\r\n"))
+        if safe_text.startswith("[20") and "] [" in safe_text[:40]:
+            rendered = safe_text
+        else:
+            stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            rendered = f"[{stamp}] [GUI] {safe_text}"
         self.log.configure(state="normal")
-        self.log.insert("end", "\n".join(rendered) + "\n")
+        self.log.insert("end", rendered + "\n")
         line_count = int(self.log.index("end-1c").split(".")[0])
         if line_count > MAX_LOG_LINES:
             self.log.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
