@@ -672,6 +672,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(part_dirs), 2)
                 self.assertFalse((output / "subpart" / "INDEX.md").exists())
                 project_index = (output / "INDEX.md").read_text(encoding="utf-8")
+                self.assertIn("Source index", project_index)
                 for part_dir in part_dirs:
                     self.assertTrue((part_dir / "INDEX.md").is_file())
                     self.assertIn(part_dir.relative_to(output).as_posix(), project_index)

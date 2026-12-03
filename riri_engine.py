@@ -2316,12 +2316,14 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
         raw_output = result.get("output")
         if raw_output:
             try:
-                output = Path(raw_output).resolve().relative_to(root.resolve()).as_posix()
+                relative_output = Path(raw_output).resolve().relative_to(root.resolve()).as_posix()
+                source_index = f"{relative_output}/INDEX.md"
+                output = f"[Source index](<{source_index}>)"
             except (OSError, ValueError):
-                output = str(raw_output)
+                output = f"`{raw_output}`"
         else:
-            output = result.get("reason", "")
-        lines.append(f"| {status} | `{source}` | {result.get('parts', 0)} | `{output}` |")
+            output = f"`{result.get('reason', '')}`"
+        lines.append(f"| {status} | `{source}` | {result.get('parts', 0)} | {output} |")
     lines.append("")
     payload = "\n".join(lines).encode("utf-8")
     index_path = root / INDEX_MD
@@ -2489,13 +2491,13 @@ def cmd_split(args: argparse.Namespace) -> int:
             _emit(
                 f"AI route for {source_label}: project INDEX ~{root_tokens:,} + source INDEX ~{summary['index_tokens']:,} + "
                 f"required code parts ~{route['route_min'] - root_tokens - summary['index_tokens']:,}–"
-                f"{route['route_max'] - root_tokens - summary['index_tokens']:,} tokens; average route ~{route['route_average']:,} "
-                f"tokens across {route['symbol_count']:,} symbol lookups.",
+                f"{route['route_max'] - root_tokens - summary['index_tokens']:,} heuristic tokens; average route ~{route['route_average']:,} "
+                f"heuristic tokens across {route['symbol_count']:,} symbol lookups.",
                 "AI ROUTE",
             )
             if route["whole_source_tokens"]:
                 _emit(
-                    f"Compare unsplit source ~{route['whole_source_tokens']:,} tokens; estimated saving "
+                    f"Compare unsplit source ~{route['whole_source_tokens']:,} heuristic tokens; estimated saving "
                     f"{route['saving_percent']:.1f}% for one symbol lookup (before dependency reads).",
                     "AI ROUTE",
                 )

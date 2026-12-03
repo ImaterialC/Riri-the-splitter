@@ -81,6 +81,7 @@ This does **not** disprove the local splitter's pre-publication byte-exact check
 - Move Compact mode's machine-readable integrity payload out of the AI-facing INDEX.md comment and into a separate `.riri-integrity.json` file. INDEX.md now contains only navigation-relevant source/part data, symbol links, and SHA-256 values. The loader retains backward compatibility with older Compact indexes that embedded JSON.
 - Slim new Extended manifests to source-level declarations and part integrity/range records. Keep detailed runtime/call/scope context out of the default AI reading path; context sidecars remain optional.
 - Add timestamped phase logs, per-file/whole-run elapsed time, actual output artifact sizes, token-cost inventory, and an explicitly heuristic root-index → source-index → symbol-part reading simulation.
+- Make each project index row link directly to the corresponding per-source INDEX.md, so the simulated project → source → symbol-part route is actionable.
 - Compress the GUI's vertical layout, make the five profile presets single-line/shorter, and align the six action buttons in one compact row.
 
 ## Deliberate trade-off: long functions versus hard budgets

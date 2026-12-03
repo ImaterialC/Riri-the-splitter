@@ -155,3 +155,5 @@ The original V4 implementation embedded its compact machine payload in an HTML c
 New profiles default to Compact output and zero neighboring context lines. Extended output remains available as an explicit opt-in. New Extended manifests are also reduced to the fields needed for integrity, source ranges, and symbol navigation; local-variable inventories and repeated source-wide details are not emitted as routine AI context.
 
 The Split result log now inventories the actual generated files and their byte sizes, estimates tokens separately for source parts and AI-facing Markdown, marks machine-only metadata as excluded from AI reading, and estimates the cost of navigating from a project index to a selected symbol's part(s). These counts are heuristic and do not include task-specific dependency reads or guarantee a provider's token billing.
+
+The project-level INDEX.md now links directly to each per-source INDEX.md. Token reporting labels all counts as heuristic and explains that the symbol lookup simulation excludes additional imports/dependencies not requested by the indexed symbol.
