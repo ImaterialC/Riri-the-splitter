@@ -42,8 +42,11 @@ def _decode_sample(raw: bytes, encoding: str, path: Path) -> str:
 
 def estimate_source(source: str | Path, output: str | Path, settings: dict[str, Any]) -> dict[str, Any]:
     """Estimate file and part loads; all sampled values are explicitly approximate."""
-    source_path = Path(source).expanduser().resolve()
-    output_path = Path(output).expanduser().resolve()
+    # Preserve the path spelling used by os.walk(); Windows resolve() may
+    # canonicalize a long path to its 8.3 alias and break relative_to().
+    source_path = Path(source).expanduser().absolute()
+    output_path = Path(output).expanduser().absolute()
+    output_resolved = output_path.resolve()
     raw_extensions = str(settings.get("extensions", "")).strip()
     extensions = (
         {("." + item.strip().lstrip(".")).lower() for item in raw_extensions.split(",") if item.strip()}
@@ -82,7 +85,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 relative = str(child.relative_to(source_path))
                 child_resolved = child.resolve()
                 output_excluded = (
-                    child_resolved == output_path
+                    child_resolved == output_resolved
                     or (
                         output_scan_exclusion is not None
                         and child_resolved == output_scan_exclusion.resolve()
@@ -106,7 +109,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
                 if any(fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns):
                     continue
                 candidate_resolved = candidate.resolve()
-                if candidate_resolved == output_path:
+                if candidate_resolved == output_resolved:
                     continue
                 paths.append(candidate)
     else:

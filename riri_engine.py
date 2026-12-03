@@ -1904,7 +1904,9 @@ def _contains_reparse_point(root: Path) -> bool:
 
 
 def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -> tuple[list[Path], Path]:
-    target = target.resolve()
+    # Keep the caller's absolute path spelling; resolve() may replace a Windows
+    # long path with an 8.3 alias while os.walk() still yields the long form.
+    target = target.expanduser().absolute()
     if target.is_file():
         return [target], target.parent
     if not target.is_dir():
@@ -1914,7 +1916,8 @@ def collect_targets(target: Path, output_root: Path, args: argparse.Namespace) -
     output_resolved = output_root.resolve()
     output_scan_exclusion: Path | None = None
     try:
-        output_relative = output_resolved.relative_to(target)
+        output_absolute = output_root.expanduser().absolute()
+        output_relative = output_absolute.relative_to(target)
         if output_relative.parts:
             output_scan_exclusion = target / output_relative.parts[0]
     except ValueError:

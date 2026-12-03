@@ -164,7 +164,8 @@ class AuditRegressionTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows junction semantics only")
     def _create_junction(self, link: Path, target: Path) -> None:
         result = subprocess.run(
-            ["cmd.exe", "/c", f'mklink /J "{link}" "{target}"'],
+            f'mklink /J "{link}" "{target}"',
+            shell=True,
             capture_output=True,
             text=True,
             check=False,
