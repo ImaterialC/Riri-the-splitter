@@ -907,16 +907,22 @@ class RiriDashboard:
         self.metrics["output"].set(f"~{result['output_mb']:.2f} MB")
         self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
 
-        skipped = result["skipped_sensitive"] + result["skipped_binary"] + result["skipped_large"]
         infeasible = result.get("infeasible_files", 0)
+        skipped = result["skipped_sensitive"] + result["skipped_binary"] + result["skipped_large"]
+        if result.get("exact_parts_mode"):
+            line_policy_note = "Exact parts mode is strict; no line overshoot allowance is applied."
+        else:
+            line_policy_note = (
+                f"Line target {int(result.get('max_lines', 0)):,}; structural ceiling "
+                f"{int(result.get('soft_max_lines', 0)):,} (+{int(result.get('line_overshoot_lines', 0)):,}). "
+                f"Lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit; "
+                "upper end enforces the strict line target."
+            )
         self.estimate_note.set(
             result.get("sampling_note", "")
             + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
             + f" Estimated parts: {parts_low:,}–{parts_high:,} (±{int(result.get('parts_delta', 0)):,}); "
-            + f"Line target {int(result.get('max_lines', 0)):,}; structural ceiling "
-            + f"{int(result.get('soft_max_lines', 0)):,} (+{int(result.get('line_overshoot_lines', 0)):,}). "
-            + f"Lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit; "
-            + "upper end enforces the strict line target. Byte and token budgets remain hard limits. "
+            + line_policy_note + " Byte and token budgets remain hard limits. "
             + "The range is a structural scenario, not a statistical confidence interval. "
             + "Part rows use the conservative upper count; actual AST boundaries can move them."
         )
