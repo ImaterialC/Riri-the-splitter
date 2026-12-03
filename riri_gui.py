@@ -92,6 +92,8 @@ class RiriDashboard:
         self.root.minsize(700, 430)
 
         self.store = load_store()
+        self.profile_store_writable = self.store.get("_store_writable", True) is True
+        self.profile_store_error = str(self.store.get("_store_error", ""))
         self.profiles = self.store["profiles"]
         self.active_profile = self.store["active_profile"]
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -153,6 +155,9 @@ class RiriDashboard:
             self._log(f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}")
         if startup_paths:
             self.root.after_idle(self._handle_drop, startup_paths)
+        if not self.profile_store_writable:
+            self.status.set("Profile store protected; changes will not be saved.")
+            self._log(f"[WARN] {self.profile_store_error}")
         self.root.after(100, self._drain_messages)
 
     def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
@@ -720,6 +725,12 @@ class RiriDashboard:
             button.configure(text=f"{index + 1} · {name[:10]}{active}")
 
     def _save_profile(self) -> None:
+        if not self.profile_store_writable:
+            messagebox.showerror(
+                "Profile Store Protected",
+                self.profile_store_error + "\n\nRestore or repair the original profile file before saving.",
+            )
+            return
         self.profiles[self.active_profile] = self._capture_profile()
         self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
         try:
@@ -735,17 +746,19 @@ class RiriDashboard:
         if index == self.active_profile:
             return
         self.profiles[self.active_profile] = self._capture_profile()
-        try:
-            save_store({"active_profile": self.active_profile, "profiles": self.profiles})
-        except OSError as exc:
-            messagebox.showerror("Profile Save Error", str(exc))
-            return
+        if self.profile_store_writable:
+            try:
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                messagebox.showerror("Profile Save Error", str(exc))
+                return
         self._load_profile(index)
         self.store = {"active_profile": index, "profiles": self.profiles}
-        try:
-            save_store(self.store)
-        except OSError as exc:
-            self._log(f"[WARN] Could not persist active profile selection: {exc}")
+        if self.profile_store_writable:
+            try:
+                save_store(self.store)
+            except OSError as exc:
+                self._log(f"[WARN] Could not persist active profile selection: {exc}")
         self.status.set(f"Loaded {self.profiles[index]['name']}.")
 
     def _source_changed(self, *_args: Any) -> None:
@@ -1357,15 +1370,17 @@ class RiriDashboard:
                 "A Riri operation is still running. Wait for it to finish before closing the application.",
             )
             return
-        try:
-            self.profiles[self.active_profile] = self._capture_profile()
-            save_store({"active_profile": self.active_profile, "profiles": self.profiles})
-        except OSError as exc:
-            if not messagebox.askyesno(
-                "Profile Save Error",
-                f"Could not save the current profile:\n{exc}\n\nExit without saving?",
-            ):
-                return
+        if self.profile_store_writable:
+            try:
+                self.profiles[self.active_profile] = self._capture_profile()
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                if not messagebox.askyesno(
+                    "Profile Save Error",
+                    f"Could not save the current profile:\n{exc}\n\nExit without saving?",
+                ):
+                    return
+        # Never replace an unreadable/unsupported existing profile store on exit.
         try:
             self.drop_target.close()
         except Exception as exc:
