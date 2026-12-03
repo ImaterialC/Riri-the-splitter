@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from riri_profiles import PROFILE_COUNT, default_profiles, load_store, normalize_profile, save_store
+from riri_splitter.profiles import PROFILE_COUNT, default_profiles, load_store, normalize_profile, save_store
 
 
 class ProfileStoreTests(unittest.TestCase):

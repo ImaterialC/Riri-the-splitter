@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-import riri_engine
+from riri_splitter import engine as riri_engine
 
 
 class EngineWorkflowTests(unittest.TestCase):

@@ -7,14 +7,37 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import riri_engine
-from riri_estimator import estimate_source
-from riri_profiles import load_store
+from riri_splitter import engine as riri_engine
+from riri_splitter.estimator import estimate_source
+from riri_splitter.profiles import load_store
 
 
 class StartupAndFilesystemSafetyTests(unittest.TestCase):
+    def test_runtime_modules_are_packaged_outside_repository_root(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        self.assertTrue((root / "src" / "riri_splitter" / "engine.py").is_file())
+        self.assertTrue((root / "src" / "riri_splitter" / "gui.py").is_file())
+        self.assertFalse((root / "riri_engine.py").exists())
+        self.assertFalse((root / "riri_gui.py").exists())
+
+    def test_bootstrap_defers_dashboard_import_until_after_initial_window(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        path = root / "src" / "riri_splitter" / "bootstrap.py"
+        source = path.read_text(encoding="utf-8")
+        module = ast.parse(source)
+        top_level_imports = {
+            node.module for node in module.body
+            if isinstance(node, ast.ImportFrom)
+        }
+        self.assertNotIn("gui", top_level_imports)
+        self.assertTrue(any(
+            isinstance(node, ast.ImportFrom) and node.module == "gui"
+            for node in ast.walk(module)
+        ))
+        self.assertIn("root.after(80, mount_dashboard)", source)
+
     def test_gui_does_not_eagerly_import_engine_or_estimator(self) -> None:
-        gui_path = Path(__file__).resolve().parents[1] / "riri_gui.py"
+        gui_path = Path(__file__).resolve().parents[1] / "src" / "riri_splitter" / "gui.py"
         module = ast.parse(gui_path.read_text(encoding="utf-8"))
         imported: set[str] = set()
         for node in module.body:
@@ -23,9 +46,9 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module)
 
-        self.assertNotIn("riri_engine", imported)
-        self.assertNotIn("riri_estimator", imported)
-        self.assertIn("riri_extensions", imported)
+        self.assertNotIn("engine", imported)
+        self.assertNotIn("estimator", imported)
+        self.assertIn("extensions", imported)
 
     def test_missing_profile_store_is_first_run_and_writable(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

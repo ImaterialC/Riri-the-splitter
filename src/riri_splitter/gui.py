@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""Riri Splitter v4 dashboard with five complete project profiles."""
+from __future__ import annotations
+
+import os
+import queue
+from datetime import datetime
+import subprocess
+import sys
+import threading
+import math
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Any
+
+from .extensions import SUPPORTED_EXTENSIONS
+from .dnd import WindowsFileDropTarget, resolve_single_drop, source_kind
+from .profiles import PROFILE_COUNT, load_store, save_store
+from .paths import normalize_path_text, resolve_output_path
+from .version import VERSION
+from .log import format_log_record
+
+APP_DIR = Path(__file__).resolve().parent
+MAX_LOG_LINES = 10000
+DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
+
+
+class ToolTip:
+    """Small native Tk tooltip that does not intercept widget interaction."""
+
+    def __init__(self, widget: tk.Widget, message: str) -> None:
+        self.widget = widget
+        self.message = message
+        self.window: tk.Toplevel | None = None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self._destroyed, add="+")
+
+    def show(self, _event: Any = None) -> None:
+        if self.window is not None or not self.message:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            window = tk.Toplevel(self.widget)
+            window.wm_overrideredirect(True)
+            label = tk.Label(
+                window,
+                text=self.message,
+                justify="left",
+                wraplength=440,
+                background="#FFF8D8",
+                foreground="#262626",
+                relief="solid",
+                borderwidth=1,
+                padx=8,
+                pady=6,
+                font=("Segoe UI", 9),
+            )
+            label.pack()
+            window.update_idletasks()
+            x = self.widget.winfo_rootx() + 10
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 7
+            window.wm_geometry(f"+{x}+{y}")
+            self.window = window
+        except tk.TclError:
+            self.window = None
+
+    def hide(self, _event: Any = None) -> None:
+        if self.window is not None:
+            try:
+                self.window.destroy()
+            except tk.TclError:
+                pass
+            self.window = None
+
+    def _destroyed(self, event: Any = None) -> None:
+        if event is None or getattr(event, "widget", None) is self.widget:
+            self.hide()
+
+
+class RiriDashboard:
+    def __init__(
+        self, root: tk.Tk, startup_paths: list[str] | None = None,
+        startup_started: float | None = None,
+    ) -> None:
+        self.root = root
+        self.root.title(f"Riri Splitter {VERSION}")
+        self.root.geometry("760x460")
+        self.root.minsize(700, 430)
+        self.startup_paths = list(startup_paths or [])
+        self.startup_started = startup_started
+        # Replace the already-painted bootstrap surface with a lightweight shell.
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.store: dict[str, Any] = {}
+        self.profile_store_writable = True
+        self.profile_store_error = ""
+        self.profiles: list[dict[str, Any]] = []
+        self.active_profile = 0
+        self.profile_ready = False
+        self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._source_probe_token = 0
+        self._source_probe_after: str | None = None
+        self._source_kind = "missing"
+        self.busy = False
+        self.output_is_auto = True
+        self.loading_profile = False
+        self.updating_output = False
+        self.drop_target: WindowsFileDropTarget | None = None
+        self._pending_log_records: list[str] = []
+        self.log: scrolledtext.ScrolledText | None = None
+        self.status = tk.StringVar(value="Preparing workspace…")
+        self.profile_name = tk.StringVar()
+        self.source = tk.StringVar()
+        self.output = tk.StringVar()
+        self.output_subfolder = tk.StringVar(value="part")
+        self.output_subfolder_enabled = tk.BooleanVar(value=True)
+        self.include_subfolders = tk.BooleanVar(value=True)
+        self.filter_extensions = tk.BooleanVar(value=True)
+        self.extended_context = tk.BooleanVar(value=True)
+        self.group_multi_file_parts = tk.BooleanVar(value=True)
+        self.create_gitignore = tk.BooleanVar(value=False)
+        self.strategy = tk.StringVar()
+        self.target_parts = tk.StringVar()
+        self.max_lines = tk.StringVar()
+        self.max_bytes_kb = tk.StringVar()
+        self.max_tokens = tk.StringVar()
+        self.threshold_lines = tk.StringVar()
+        self.threshold_bytes_kb = tk.StringVar()
+        self.context_lines = tk.StringVar()
+        self.max_file_mb = tk.StringVar()
+        self.encoding = tk.StringVar()
+        self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS_TEXT)
+        self.ignore_patterns = tk.StringVar()
+        self.include_sensitive = tk.BooleanVar()
+        self.force = tk.BooleanVar()
+        self.metrics = {
+            "files": tk.StringVar(value="—"), "split": tk.StringVar(value="—"),
+            "parts": tk.StringVar(value="—"), "tokens": tk.StringVar(value="—"),
+            "output": tk.StringVar(value="—"), "time": tk.StringVar(value="—"),
+        }
+        self.profile_buttons: list[ttk.Button] = []
+        self.action_buttons: list[ttk.Button] = []
+        self.estimate_tree: ttk.Treeview | None = None
+        self.estimate_note = tk.StringVar(value="No estimate yet. Per-part values are planning estimates.")
+        self.tooltips: list[ToolTip] = []
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self._build()
+
+    def _startup_root_exists(self) -> bool:
+        try:
+            return bool(self.root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _build_project_basics(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self.project_placeholder.destroy()
+        self.project_tab.columnconfigure(0, weight=1)
+        self._build_profiles(self.project_tab)
+        self._build_paths(self.project_tab)
+        self.root.after(10, self._build_project_settings)
+
+    def _build_project_settings(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self._build_settings(self.project_tab)
+        self.source.trace_add("write", self._source_changed)
+        self.output.trace_add("write", self._output_changed)
+        self.store = load_store()
+        self.profile_store_writable = self.store.get("_store_writable", True) is True
+        self.profile_store_error = str(self.store.get("_store_error", ""))
+        self.profiles = self.store["profiles"]
+        self.active_profile = self.store["active_profile"]
+        self.profile_ready = True
+        self._load_profile(self.active_profile)
+        self.root.after(10, self._build_secondary_views)
+
+    def _build_secondary_views(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self.estimate_placeholder.destroy()
+        self.log_placeholder.destroy()
+        self._build_estimate(self.estimate_tab)
+        self._build_log(self.log_tab)
+        if self._pending_log_records:
+            pending = self._pending_log_records
+            self._pending_log_records = []
+            self._append_log_records(pending)
+        for button in self.action_buttons:
+            button.configure(state="normal")
+        if not self.profile_store_writable:
+            self.status.set("Profile store protected; changes will not be saved.")
+            self._log(f"[WARN] {self.profile_store_error}")
+        else:
+            self.status.set("Ready. Choose a project profile and review its settings.")
+        if self.startup_started is not None:
+            elapsed = max(0.0, time.perf_counter() - self.startup_started)
+            self._log(f"[STARTUP] Workspace ready {elapsed:.2f}s after bootstrap entry; the initial window was shown first.")
+        self.root.after(250, self._initialize_drop_target)
+        if self.startup_paths:
+            self.root.after(250, self._handle_drop, self.startup_paths)
+        self.root.after(100, self._drain_messages)
+
+    def _initialize_drop_target(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
+            if sys.platform == "win32" and not self.drop_target.enabled:
+                self._log(
+                    f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}"
+                )
+        except tk.TclError:
+            return
+
+    def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
+        self.tooltips.append(ToolTip(widget, message))
+        return widget
+
+    def _build(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Metric.TLabel", font=("Segoe UI", 11, "bold"))
+        style.configure("TButton", padding=(3, 0))
+        style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"), padding=(5, 0))
+        style.configure("Profile.TButton", font=("Segoe UI", 8, "bold"), padding=(3, 0))
+        style.configure("Utility.TButton", font=("Segoe UI Emoji", 9), padding=(1, 0))
+        outer = ttk.Frame(self.root, padding=3)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+        self.main_notebook = ttk.Notebook(outer)
+        self.main_notebook.grid(row=0, column=0, sticky="nsew")
+        self.project_tab = ttk.Frame(self.main_notebook, padding=3)
+        self.estimate_tab = ttk.Frame(self.main_notebook, padding=3)
+        self.log_tab = ttk.Frame(self.main_notebook, padding=3)
+        self.main_notebook.add(self.project_tab, text="Project")
+        self.main_notebook.add(self.estimate_tab, text="Estimate")
+        self.main_notebook.add(self.log_tab, text="Log")
+        self.project_placeholder = ttk.Label(self.project_tab, text="Preparing project controls…", anchor="center")
+        self.project_placeholder.pack(fill="both", expand=True)
+        self.estimate_placeholder = ttk.Label(self.estimate_tab, text="Estimate view will be ready shortly.", anchor="center")
+        self.estimate_placeholder.pack(fill="both", expand=True)
+        self.log_placeholder = ttk.Label(self.log_tab, text="Activity log will be ready shortly.", anchor="center")
+        self.log_placeholder.pack(fill="both", expand=True)
+        self.bottom_dock = ttk.Frame(outer, relief="groove", borderwidth=1, padding=(5, 4))
+        self.bottom_dock.grid(row=1, column=0, sticky="ew", pady=(3, 0))
+        self._build_actions(self.bottom_dock)
+        ttk.Separator(self.bottom_dock, orient="horizontal").pack(fill="x", pady=(4, 3))
+        status_row = ttk.Frame(self.bottom_dock)
+        status_row.pack(fill="x")
+        ttk.Label(status_row, textvariable=self.status, anchor="w").pack(side="left", fill="x", expand=True)
+        for button in self.action_buttons:
+            button.configure(state="disabled")
+        # Tk can paint the shell before the forms and secondary tabs are created.
+        self.root.after(10, self._build_project_basics)
+
+    def _select_main_tab(self, tab: str) -> None:
+        pages = {
+            "project": self.project_tab,
+            "estimate": self.estimate_tab,
+            "log": self.log_tab,
+        }
+        self.main_notebook.select(pages[tab])
+
+
+    def _build_profiles(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Projects", padding=2)
+        box.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+
+        preset_row = ttk.Frame(box)
+        preset_row.pack(fill="x")
+        for index in range(PROFILE_COUNT):
+            button = ttk.Button(
+                preset_row, text=f"{index + 1} · Project {index + 1}",
+                command=lambda slot=index: self._switch_profile(slot),
+                style="Profile.TButton", width=12,
+            )
+            button.pack(side="left", padx=(0, 3), ipadx=0)
+            self.profile_buttons.append(button)
+            self._tip(button, f"Switch to Project Profile {index + 1}. Each profile keeps its own source, output, scan options, budgets, and output format.")
+
+        # Profile selection, naming, and saving share one compact toolbar row.
+        ttk.Separator(preset_row, orient="vertical").pack(side="left", fill="y", padx=(4, 6), pady=2)
+        name_row = preset_row
+        ttk.Label(name_row, text="Profile name").pack(side="left", padx=(2, 6))
+        self.profile_name_entry = ttk.Entry(name_row, textvariable=self.profile_name, width=18)
+        self.profile_name_entry.pack(side="left")
+        self._tip(self.profile_name_entry, "Name the active project profile. This label helps distinguish the five independent configurations.")
+        save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
+        save_button.pack(side="left", padx=(5, 0))
+        self._tip(save_button, "Save the active profile's current settings immediately to your user configuration folder.")
+
+
+    def _build_paths(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Project Folders", padding=3)
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 3))
+        # Keep only the source path elastic. Extension and subfolder fields
+        # retain deliberate widths instead of expanding to consume spare space.
+        box.columnconfigure(1, weight=1)
+
+        source_info = ttk.Frame(box)
+        source_info.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Label(source_info, text="Source").pack(side="left")
+        self.source_lamp = tk.Canvas(source_info, width=12, height=12, highlightthickness=0, bd=0)
+        self.source_lamp.pack(side="left", padx=(6, 3))
+        self.source_lamp_dot = self.source_lamp.create_oval(2, 2, 10, 10, fill="#8A8F98", outline="")
+        self.source_mode = tk.StringVar(value="NO SOURCE")
+        self.source_mode_label = ttk.Label(source_info, textvariable=self.source_mode, font=("Segoe UI", 8, "bold"))
+        self.source_mode_label.pack(side="left")
+        self._tip(self.source_mode_label, "Detected source type and count. Folder scan scope is controlled by Subfolders and Extensions.")
+        self.source_entry = ttk.Entry(box, textvariable=self.source, width=24)
+        self.source_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        self.source_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.source))
+        self._tip(self.source_entry, "Path to one source file or a project folder. Folder scan options apply only when this path is a folder. Drop one file or folder anywhere in the window.")
+        browse_file = ttk.Button(box, text="📄", command=self._browse_file, style="Utility.TButton", width=3)
+        browse_file.grid(row=0, column=2, padx=(4, 0), pady=2)
+        self._tip(browse_file, "Choose one source file. Recursive scan and extension filtering are disabled for single-file input.")
+        browse_folder = ttk.Button(box, text="📁", command=self._browse_folder, style="Utility.TButton", width=3)
+        browse_folder.grid(row=0, column=3, padx=(4, 0), pady=2)
+        self._tip(browse_folder, "Choose a project folder to scan. Include subfolders and Target extensions then control the scan scope.")
+        self.include_subfolders_check = ttk.Checkbutton(
+            box, text="Subfolders", variable=self.include_subfolders,
+            command=self._source_options_changed,
+        )
+        self.include_subfolders_check.grid(row=0, column=4, sticky="w", padx=(8, 3), pady=2)
+        self._tip(self.include_subfolders_check, "On: scan the selected folder and its nested folders. Off: scan only files directly inside the selected folder.")
+        self.filter_extensions_check = ttk.Checkbutton(
+            box, text="Extensions", variable=self.filter_extensions,
+            command=self._source_options_changed,
+        )
+        self.filter_extensions_check.grid(row=0, column=5, sticky="w", padx=(4, 3), pady=2)
+        self._tip(self.filter_extensions_check, "On: include only the extensions listed in the field. New profiles and older profiles with an empty list are populated automatically from the engine-supported extensions. Off: include all non-binary files.")
+        self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=15)
+        self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(3, 0), pady=2)
+        self.extensions_entry.bind("<FocusOut>", self._ensure_extensions_default)
+        self._tip(self.extensions_entry, "Editable comma-separated extension allowlist. Empty values restore the complete SUPPORTED_EXTENSIONS list from riri_engine when you leave the field. Use Ctrl+A to replace the list. This field is used only when Extensions is enabled.")
+
+        ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.output_entry = ttk.Entry(box, textvariable=self.output, width=24)
+        self.output_entry.grid(row=1, column=1, sticky="ew", pady=2)
+        self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
+        self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
+        browse_output = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
+        browse_output.grid(row=1, column=2, padx=(4, 0), pady=2)
+        self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
+        open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
+        open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
+        self._tip(open_output, "Open the effective output folder in your file manager. If the subfolder does not exist yet, open its parent.")
+        self.output_subfolder_check = ttk.Checkbutton(
+            box, text="Use subfolder", variable=self.output_subfolder_enabled,
+            command=self._update_output_subfolder_state,
+        )
+        self.output_subfolder_check.grid(row=1, column=4, sticky="w", padx=(8, 3), pady=2)
+        self._tip(self.output_subfolder_check, "On: append the named container under Output before the per-source *_part folders. Off: place per-source *_part folders directly under Output; Split remains available for file and folder input.")
+        self.output_subfolder_entry = ttk.Entry(box, textvariable=self.output_subfolder, width=13)
+        self.output_subfolder_entry.grid(row=1, column=5, columnspan=2, sticky="ew", padx=(3, 0), pady=2)
+        self._tip(self.output_subfolder_entry, "Name of the optional output subfolder (default: part). Disabled when Use subfolder is unchecked; path traversal is rejected.")
+
+        self._update_output_subfolder_state()
+
+
+
+    def _build_settings(self, parent: ttk.Frame) -> None:
+        settings = ttk.Notebook(parent)
+        settings.grid(row=2, column=0, sticky="ew", pady=(0, 3))
+        self.settings_notebook = settings
+
+        split = ttk.Frame(settings, padding=4)
+        options = ttk.Frame(settings, padding=4)
+        self.split_panel = split
+        self.options_panel = options
+        settings.add(split, text="Split")
+        settings.add(options, text="Options")
+        settings.bind("<<NotebookTabChanged>>", self._fit_settings_tab, add="+")
+        self.root.after_idle(self._fit_settings_tab)
+
+        split.columnconfigure(1, weight=1)
+        split.columnconfigure(3, weight=1)
+
+        ttk.Label(split, text="Strategy").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        strategy_row = ttk.Frame(split)
+        strategy_row.grid(row=0, column=1, columnspan=3, sticky="w")
+        max_budget_radio = ttk.Radiobutton(
+            strategy_row, text="Maximum budgets", variable=self.strategy,
+            value="max_budget", command=self._update_strategy,
+        )
+        max_budget_radio.pack(side="left", padx=(0, 10))
+        self._tip(max_budget_radio, "Choose the smallest part count needed to satisfy all three per-part limits: physical lines, encoded bytes, and estimated tokens.")
+        exact_radio = ttk.Radiobutton(
+            strategy_row, text="Exact parts per file", variable=self.strategy,
+            value="exact_parts", command=self._update_strategy,
+        )
+        exact_radio.pack(side="left")
+        self._tip(exact_radio, "Request the same number of parts for every eligible source file. The request can be impossible when any per-part budget requires more parts.")
+        self.parts_label = ttk.Label(strategy_row, text="Count")
+        self.parts_label.pack(side="left", padx=(10, 4))
+        self.parts_entry = ttk.Entry(strategy_row, textvariable=self.target_parts, width=6)
+        self.parts_entry.pack(side="left")
+        self._tip(self.parts_label, "Exact part count per eligible source file. Available only with Exact parts per file.")
+        self._tip(self.parts_entry, "Number of parts per eligible source file in Exact parts mode. Quick Estimate warns when this is below the minimum imposed by the budgets.")
+        split_fields = [
+            ("Maximum lines / part", self.max_lines, 1, 0, "Normal line target per part. In Maximum budgets mode only, a complete structural unit may remain intact up to +10% (for example 600 → 660 lines) when byte and token limits still fit. Exact parts mode keeps the configured line limit strict. Quick Estimate shows both scenarios."),
+            ("Maximum size / part (KB)", self.max_bytes_kb, 1, 2, "Maximum encoded source bytes per part. Long or minified lines may hit this limit even when the line count is low."),
+            ("Maximum estimated tokens", self.max_tokens, 2, 0, "Approximate token ceiling per part. This is a heuristic, not an exact tokenizer count for a particular AI model."),
+            ("Split threshold (lines)", self.threshold_lines, 2, 2, "Minimum file line count that triggers a split attempt. A threshold alone does not force parts when all maximum budgets still fit."),
+            ("Split threshold (KB)", self.threshold_bytes_kb, 3, 0, "Minimum source file size that triggers a split attempt. A threshold alone does not force a split when all budgets fit."),
+            ("Context lines", self.context_lines, 3, 2, "Number of neighboring source lines included in each optional V4 context sidecar. It does not change the source-part bytes."),
+        ]
+        for label, variable, row, col, tip in split_fields:
+            label_widget = ttk.Label(split, text=label)
+            label_widget.grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
+            entry = ttk.Entry(split, textvariable=variable, width=8)
+            entry.grid(row=row, column=col + 1, sticky="w", padx=(0, 8), pady=2)
+            self._tip(label_widget, tip)
+            self._tip(entry, tip)
+
+        # Option groups use their natural content width. Long, empty entry
+        # fields and equally weighted columns made the previous page look sparse.
+        options.columnconfigure(0, weight=0)
+        options.columnconfigure(1, weight=0)
+
+        scan = ttk.LabelFrame(options, text="Scanning", padding=3)
+        scan.grid(row=0, column=0, sticky="nw", padx=(0, 5), pady=(0, 4))
+        scan.columnconfigure(1, weight=0)
+
+        encoding_label = ttk.Label(scan, text="Encoding")
+        encoding_label.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.encoding_entry = ttk.Entry(scan, textvariable=self.encoding, width=20)
+        self.encoding_entry.grid(row=0, column=1, sticky="w", pady=2)
+        encoding_help = ttk.Label(scan, text="Auto detects common formats; set a codec only when needed.")
+        encoding_help.grid(row=1, column=1, sticky="w")
+        encoding_tip = "Decode source text. Auto detects BOM/UTF-8; set a codec such as cp932 only when required."
+        self._tip(encoding_label, encoding_tip)
+        self._tip(self.encoding_entry, encoding_tip)
+
+        ignore_label = ttk.Label(scan, text="Ignore patterns")
+        ignore_label.grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.ignore_entry = ttk.Entry(scan, textvariable=self.ignore_patterns, width=20)
+        self.ignore_entry.grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Label(scan, text="Comma-separated file/folder globs.").grid(row=3, column=1, sticky="w")
+        ignore_tip = "Exclude matching files or folders with comma-separated globs (e.g. tests/*, *.log, generated)."
+        self._tip(ignore_label, ignore_tip)
+        self._tip(self.ignore_entry, ignore_tip)
+
+        safety = ttk.LabelFrame(options, text="Safety", padding=3)
+        safety.grid(row=0, column=1, sticky="nw", padx=(5, 0), pady=(0, 4))
+        safety.columnconfigure(1, weight=0)
+        max_file_label = ttk.Label(safety, text="Maximum file size (MB; 0 = off)")
+        max_file_label.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=8)
+        max_file_entry.grid(row=0, column=1, sticky="w", pady=2)
+        max_file_tip = "Skip files above this size. Set 0 to disable the limit."
+        self._tip(max_file_label, max_file_tip)
+        self._tip(max_file_entry, max_file_tip)
+        self.include_sensitive_check = ttk.Checkbutton(
+            safety, text="Include sensitive filenames (may copy secrets)",
+            variable=self.include_sensitive,
+        )
+        self.include_sensitive_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 2))
+        self._tip(self.include_sensitive_check, "Allow sensitive names such as .env or credentials. Their contents may include secrets copied into output.")
+        self.force_check = ttk.Checkbutton(
+            safety, text="Force refresh existing Riri output",
+            variable=self.force,
+        )
+        self.force_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+        self._tip(self.force_check, "Refresh existing Riri output. Modified results and extra files are backed up, not silently deleted.")
+
+        output_options = ttk.LabelFrame(options, text="Output", padding=3)
+        output_options.grid(row=1, column=0, columnspan=2, sticky="w")
+        for column in range(3):
+            output_options.columnconfigure(column, weight=0)
+
+        self.extended_context_check = ttk.Checkbutton(
+            output_options, text="Generate extended AI context (V4)",
+            variable=self.extended_context,
+        )
+        self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
+        self._tip(
+            self.extended_context_check,
+            "Off: compact INDEX.md plus machine-only integrity data. On: also write per-part context, manifest.json, and README_AI.md. Source parts remain byte-exact.",
+        )
+
+        self.group_parts_check = ttk.Checkbutton(
+            output_options, text="Group multi-file results in subpart",
+            variable=self.group_multi_file_parts,
+        )
+        self.group_parts_check.grid(row=0, column=1, sticky="w", padx=(0, 10), pady=2)
+        self._tip(self.group_parts_check, "Group each source's _part folder under subpart/ for multi-file scans. Independent of Use subfolder.")
+
+        self.gitignore_check = ttk.Checkbutton(
+            output_options, text="Create optional .gitignore",
+            variable=self.create_gitignore,
+        )
+        self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
+        self._tip(self.gitignore_check, "Optionally ignore generated part folders in Git. Off by default; existing .gitignore files are never overwritten.")
+
+    def _fit_settings_tab(self, _event: Any = None) -> None:
+        """Fit Split / Options to the selected settings page, not the tallest page."""
+        try:
+            self.root.update_idletasks()
+            selected_path = self.settings_notebook.select()
+            if not selected_path:
+                return
+            selected = self.root.nametowidget(selected_path)
+            pages = [self.root.nametowidget(path) for path in self.settings_notebook.tabs()]
+            if not hasattr(self, "_settings_tab_chrome"):
+                natural_height = self.settings_notebook.winfo_reqheight()
+                tallest_page = max((page.winfo_reqheight() for page in pages), default=0)
+                self._settings_tab_chrome = max(0, natural_height - tallest_page)
+            target_height = selected.winfo_reqheight() + self._settings_tab_chrome
+            self.settings_notebook.configure(height=max(1, target_height))
+        except tk.TclError:
+            # The root may be closing while a queued tab-change callback is running.
+            return
+
+    def _build_estimate(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Quick Estimate", padding=4)
+        box.pack(fill="both", expand=True, padx=3, pady=3)
+        box.rowconfigure(3, weight=1)
+        items = [
+            ("files", "Files scanned", "Files accepted after scan and safety filters."),
+            ("split", "Files to split", "Files expected to receive part output."),
+            ("parts", "Parts (min–max)", "Planning range; complete structures may exceed the line target by up to 10%. Size and token limits remain hard."),
+            ("tokens", "Tokens (est.)", "Heuristic estimate, not an exact model tokenizer count."),
+            ("output", "Output (est.)", "Estimated generated files and metadata for the selected output mode."),
+            ("time", "Time (est.)", "Planning estimate based on file count, sampled bytes, and predicted parts."),
+        ]
+        for col, (key, label, tip) in enumerate(items):
+            box.columnconfigure(col, weight=1)
+            cell = ttk.Frame(box)
+            cell.grid(row=0, column=col, sticky="ew", padx=3)
+            title = ttk.Label(cell, text=label)
+            title.pack(anchor="w")
+            value = ttk.Label(cell, textvariable=self.metrics[key], style="Metric.TLabel")
+            value.pack(anchor="w", pady=(1, 0))
+            self._tip(title, tip)
+            self._tip(value, tip)
+
+        summary_heading = ttk.Label(box, text="Summary")
+        summary_heading.grid(row=1, column=0, columnspan=6, sticky="w", padx=3, pady=(4, 0))
+        self.estimate_note_label = ttk.Label(
+            box, textvariable=self.estimate_note, foreground="#666666",
+            wraplength=690, justify="left", anchor="w",
+        )
+        self.estimate_note_label.grid(row=2, column=0, columnspan=6, sticky="ew", padx=3, pady=(1, 4))
+        box.bind(
+            "<Configure>",
+            lambda event: self.estimate_note_label.configure(
+                wraplength=max(260, event.width - 22)
+            ),
+            add="+",
+        )
+        table_frame = ttk.Frame(box)
+        table_frame.grid(row=3, column=0, columnspan=6, sticky="nsew", padx=3, pady=(0, 2))
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
+        columns = ("status", "lines", "bytes", "tokens", "limit", "confidence")
+        self.estimate_tree = ttk.Treeview(table_frame, columns=columns, show="tree headings", height=3)
+        self.estimate_tree.heading("#0", text="Source / predicted part")
+        self.estimate_tree.column("#0", width=170, minwidth=125, stretch=True)
+        headings = {
+            "status": ("State", 82),
+            "lines": ("Lines", 52),
+            "bytes": ("Size", 65),
+            "tokens": ("Tokens", 68),
+            "limit": ("Budget/driver", 132),
+            "confidence": ("Basis", 68),
+        }
+        for key, (heading, width) in headings.items():
+            self.estimate_tree.heading(key, text=heading)
+            self.estimate_tree.column(
+                key, width=width, minwidth=max(45, width - 14), stretch=False
+            )
+        yscroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.estimate_tree.yview)
+        xscroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.estimate_tree.xview)
+        self.estimate_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.estimate_tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self._tip(yscroll, "Scroll the estimate file/part breakdown vertically to inspect rows beyond the visible area.")
+        self._tip(xscroll, "Scroll the estimate table horizontally to inspect columns that do not fit in the current window width.")
+        self.estimate_tree.tag_configure("file", font=("Segoe UI", 9, "bold"))
+        self.estimate_tree.tag_configure("part", foreground="#555555")
+        self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
+        self.estimate_tree.tag_configure("kept", foreground="#666666")
+        self._tip(self.estimate_tree, "Budget abbreviations: L = Lines (strict/structural), S = Size, T = Tokens. Basis is Full or Sample; sampled totals are scaled estimates.")
+
+
+    def _build_actions(self, parent: ttk.Frame) -> None:
+        # This row lives in the root-level bottom dock, not inside Project.
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x")
+        actions = [
+            ("Estimate", self._estimate, "Scan eligible files and calculate approximate file-level and per-part line, byte, and token budgets. Does not write output."),
+            ("Dry Run", self._dry_run, "Preview eligible source files and the selected output destination without generating part files."),
+            ("Split Now", self._split, "Generate source parts using the selected strategy and budgets. Source files remain unchanged; output is written to the selected output folder."),
+            ("Verify Parts", self._verify, "Recheck part SHA-256 digests, metadata, generated sidecars, and byte-exact reconstruction against the source checksum."),
+            ("Join Parts", self._join, "Reconstruct a source file by concatenating its numbered parts. Modified parts are rejected unless you explicitly allow them in the join dialog."),
+            ("Clean Output", self._clean, "Delete only unchanged Riri-owned part directories under the selected output root. Modified parts, added files, and unowned folders are preserved."),
+        ]
+        for index in range(len(actions)):
+            bar.columnconfigure(index, weight=1, uniform="actions")
+        for index, (label, callback, tip) in enumerate(actions):
+            button = ttk.Button(
+                bar, text=label, command=callback,
+                style="Primary.TButton" if label == "Split Now" else "TButton",
+                width=11,
+            )
+            button.grid(row=0, column=index, sticky="ew", padx=(0, 3))
+            self.action_buttons.append(button)
+            self._tip(button, tip)
+
+
+
+
+    def _build_log(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Activity log", padding=3)
+        box.pack(fill="both", expand=True, padx=3, pady=3)
+        toolbar = ttk.Frame(box)
+        toolbar.pack(fill="x", pady=(0, 3))
+        self.save_log_button = ttk.Button(
+            toolbar, text="Save Log…", command=self._save_log, width=11
+        )
+        self.save_log_button.pack(side="right")
+        self._tip(self.save_log_button, "Export the visible activity log as UTF-8 text.")
+        self._log_trimmed = False
+        self.log = scrolledtext.ScrolledText(
+            box, wrap="word", height=3, font=("Consolas", 9),
+            state="disabled", undo=False,
+        )
+        self.log.pack(fill="both", expand=True)
+        self.log.tag_configure("timestamp", foreground="#777777")
+        self.log.tag_configure("error", foreground="#B3261E")
+        self.log.tag_configure("warn", foreground="#9A6700")
+        self.log.tag_configure("result", font=("Consolas", 9, "bold"))
+        self.log.tag_configure("phase", foreground="#245B91")
+        self._tip(self.log, "Timestamped operation output. Embedded CLI line breaks are shown as readable, indented lines.")
+
+    def _append_log_records(self, records: list[str]) -> None:
+        if not records:
+            return
+        if self.log is None:
+            self._pending_log_records.extend(records)
+            return
+        self.log.configure(state="normal")
+        for record in records:
+            stamp, level, message = format_log_record(record)
+            tag = level.casefold().replace(" ", "_")
+            self.log.insert("end", f"{stamp}  ", ("timestamp",))
+            self.log.insert("end", f"[{level}] ", (tag,))
+            message_lines = message.split("\n")
+            self.log.insert("end", (message_lines[0] if message_lines else "") + "\n")
+            continuation_indent = " " * (len(stamp) + len(level) + 5)
+            for line in message_lines[1:]:
+                self.log.insert("end", continuation_indent + line + "\n")
+        line_count = int(self.log.index("end-1c").split(".")[0])
+        if line_count > MAX_LOG_LINES:
+            remove_count = line_count - MAX_LOG_LINES
+            self.log.delete("1.0", f"{remove_count + 1}.0")
+            if not self._log_trimmed:
+                self.log.insert("1.0", "[Earlier log lines trimmed to keep the viewer responsive.]\n")
+                self._log_trimmed = True
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _log(self, text: str) -> None:
+        self._append_log_records([str(text)])
+
+    def _save_log(self) -> None:
+        initial_name = f"Riri-activity-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+        destination = filedialog.asksaveasfilename(
+            title="Save Riri activity log",
+            defaultextension=".log",
+            initialfile=initial_name,
+            filetypes=[("Log files", "*.log"), ("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not destination:
+            return
+        try:
+            with open(destination, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(self.log.get("1.0", "end-1c"))
+        except OSError as exc:
+            messagebox.showerror("Save Log", str(exc))
+            return
+        self.status.set(f"Log saved: {destination}")
+
+    def _load_profile(self, index: int) -> None:
+        self.loading_profile = True
+        profile = self.profiles[index]
+        self.active_profile = index
+        self.profile_name.set(profile["name"])
+        self.source.set(profile["source"])
+        self.output.set(profile["output"])
+        self.output_is_auto = bool(profile["output_is_auto"])
+        self.output_subfolder.set(profile["output_subfolder"])
+        self.output_subfolder_enabled.set(profile["output_subfolder_enabled"])
+        self.include_subfolders.set(profile["include_subfolders"])
+        self.filter_extensions.set(profile["filter_extensions"])
+        self.extended_context.set(profile["extended_context"])
+        self.group_multi_file_parts.set(profile["group_multi_file_parts"])
+        self.create_gitignore.set(profile["create_gitignore"])
+        self.strategy.set(profile["strategy"])
+        self.target_parts.set(str(profile["target_parts"]))
+        self.max_lines.set(str(profile["max_lines"]))
+        self.max_bytes_kb.set(str(profile["max_bytes_kb"]))
+        self.max_tokens.set(str(profile["max_tokens"]))
+        self.threshold_lines.set(str(profile["threshold_lines"]))
+        self.threshold_bytes_kb.set(str(profile["threshold_bytes_kb"]))
+        self.context_lines.set(str(profile["context_lines"]))
+        self.max_file_mb.set(str(profile["max_file_mb"]))
+        self.encoding.set(profile["encoding"])
+        extension_text = str(profile.get("extensions", "")).strip()
+        if not extension_text:
+            extension_text = DEFAULT_EXTENSIONS_TEXT
+            profile["extensions"] = extension_text
+        self.extensions.set(extension_text)
+        self.extensions_entry.xview_moveto(0)
+        self.ignore_patterns.set(profile["ignore_patterns"])
+        self.include_sensitive.set(profile["include_sensitive"])
+        self.force.set(profile["force"])
+        if self.source.get() and not self.output.get():
+            self._update_default_output()
+        self.loading_profile = False
+        if self.output_is_auto and self.source.get():
+            self._update_default_output()
+        self._update_strategy()
+        self._update_profile_buttons()
+        self._clear_metrics()
+        self._update_source_indicator()
+        self._update_source_controls()
+        self._update_output_subfolder_state()
+
+    def _capture_profile(self) -> dict[str, Any]:
+        return {
+            "name": self.profile_name.get().strip() or f"Project {self.active_profile + 1}",
+            "source": normalize_path_text(self.source.get()),
+            "output": normalize_path_text(self.output.get()),
+            "output_is_auto": bool(self.output_is_auto),
+            "output_subfolder": self.output_subfolder.get().strip(),
+            "output_subfolder_enabled": bool(self.output_subfolder_enabled.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
+            "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
+            "strategy": self.strategy.get() or "max_budget",
+            "target_parts": self.target_parts.get(),
+            "max_lines": self.max_lines.get(),
+            "max_bytes_kb": self.max_bytes_kb.get(),
+            "max_tokens": self.max_tokens.get(),
+            "threshold_lines": self.threshold_lines.get(),
+            "threshold_bytes_kb": self.threshold_bytes_kb.get(),
+            "context_lines": self.context_lines.get(),
+            "max_file_mb": self.max_file_mb.get(),
+            "encoding": self.encoding.get().strip() or "auto",
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
+            "ignore_patterns": self.ignore_patterns.get().strip(),
+            "include_sensitive": bool(self.include_sensitive.get()),
+            "force": bool(self.force.get()),
+        }
+
+    def _update_profile_buttons(self) -> None:
+        for index, button in enumerate(self.profile_buttons):
+            name = str(self.profiles[index].get("name", f"Project {index + 1}"))
+            active = "  *" if index == self.active_profile else ""
+            button.configure(text=f"{index + 1} · {name[:10]}{active}")
+
+    def _save_profile(self) -> None:
+        if not self.profile_store_writable:
+            messagebox.showerror(
+                "Profile Store Protected",
+                self.profile_store_error + "\n\nRestore or repair the original profile file before saving.",
+            )
+            return
+        self.profiles[self.active_profile] = self._capture_profile()
+        self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
+        try:
+            path = save_store(self.store)
+        except OSError as exc:
+            messagebox.showerror("Profile Save Error", str(exc))
+            return
+        self._update_profile_buttons()
+        self.status.set(f"Saved {self.profiles[self.active_profile]['name']} to {path}.")
+        self._log(f"[PROFILE] Saved slot {self.active_profile + 1}: {path}")
+
+    def _switch_profile(self, index: int) -> None:
+        if index == self.active_profile:
+            return
+        self.profiles[self.active_profile] = self._capture_profile()
+        if self.profile_store_writable:
+            try:
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                messagebox.showerror("Profile Save Error", str(exc))
+                return
+        self._load_profile(index)
+        self.store = {"active_profile": index, "profiles": self.profiles}
+        if self.profile_store_writable:
+            try:
+                save_store(self.store)
+            except OSError as exc:
+                self._log(f"[WARN] Could not persist active profile selection: {exc}")
+        self.status.set(f"Loaded {self.profiles[index]['name']}.")
+
+    def _source_changed(self, *_args: Any) -> None:
+        # Do not touch the filesystem on Tk's event thread. In particular, a
+        # saved UNC/network path must not delay the first window paint.
+        self._schedule_source_probe()
+        if not self.loading_profile and self.output_is_auto:
+            self._update_default_output()
+
+    def _schedule_source_probe(self) -> None:
+        self._source_probe_token += 1
+        token = self._source_probe_token
+        raw = self.source.get().strip().strip('"')
+        if self._source_probe_after is not None:
+            try:
+                self.root.after_cancel(self._source_probe_after)
+            except tk.TclError:
+                pass
+            self._source_probe_after = None
+        if not raw:
+            self._source_kind = "missing"
+            self._update_source_indicator()
+            self._update_source_controls()
+            return
+        self._source_kind = "checking"
+        self._update_source_indicator()
+        self._update_source_controls()
+        self._source_probe_after = self.root.after(180, self._start_source_probe, raw, token)
+
+    def _start_source_probe(self, raw: str, token: int) -> None:
+        self._source_probe_after = None
+
+        def worker() -> None:
+            try:
+                kind = source_kind(raw)
+            except OSError:
+                kind = "missing"
+            self.messages.put(("source_probe_done", (token, raw, kind)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ensure_extensions_default(self, _event: Any = None) -> None:
+        if not self.extensions.get().strip():
+            self.extensions.set(DEFAULT_EXTENSIONS_TEXT)
+
+    def _normalize_path_field(self, variable: tk.StringVar) -> None:
+        raw = variable.get()
+        normalized = normalize_path_text(raw)
+        if raw != normalized:
+            variable.set(normalized)
+
+    def _update_source_controls(self) -> None:
+        enabled = self._source_kind == "folder"
+        state = "normal" if enabled else "disabled"
+        self.include_subfolders_check.configure(state=state)
+        self.filter_extensions_check.configure(state=state)
+        self.extensions_entry.configure(
+            state="normal" if enabled and self.filter_extensions.get() else "disabled"
+        )
+
+    def _source_options_changed(self) -> None:
+        self._update_source_controls()
+        self._update_source_indicator()
+        self._clear_metrics()
+
+    def _update_output_subfolder_state(self) -> None:
+        self.output_subfolder_entry.configure(
+            state="normal" if self.output_subfolder_enabled.get() else "disabled"
+        )
+
+    def _update_source_indicator(self) -> None:
+        raw = self.source.get().strip().strip('"')
+        if not raw:
+            color, label = "#8A8F98", "NO SOURCE"
+        else:
+            if self._source_kind == "checking":
+                color, label = "#9A8B45", "CHECKING"
+            elif self._source_kind == "file":
+                color, label = "#28A45B", "FILE · 1"
+            elif self._source_kind == "folder":
+                color, label = "#2788D8", "FOLDER · 1"
+            else:
+                color, label = "#D9534F", "NOT FOUND"
+        self.source_lamp.itemconfigure(self.source_lamp_dot, fill=color)
+        self.source_mode.set(label)
+
+    def _handle_drop(self, items: list[str]) -> None:
+        try:
+            source = resolve_single_drop(items)
+        except (ValueError, OSError) as exc:
+            self.status.set("Drag-and-drop was not accepted.")
+            messagebox.showwarning("Drag-and-Drop", str(exc))
+            return
+
+        self.output_is_auto = True
+        self.source.set(normalize_path_text(source))
+        self._update_default_output()
+        self._update_source_indicator()
+        self._clear_metrics()
+        kind = source_kind(source)
+        self._source_kind = kind
+        self._update_source_indicator()
+        self._update_source_controls()
+        if kind == "file":
+            self.status.set(f"Loaded one source file: {source.name}")
+            self._log(f"[DROP] FILE MODE — 1 file: {source}")
+        else:
+            scan_note = "recursive scan" if self.include_subfolders.get() else "top-level scan"
+            extension_note = "filtered extensions" if self.filter_extensions.get() else "all extensions"
+            self.status.set(f"Loaded one source folder: {source.name} ({scan_note})")
+            self._log(f"[DROP] FOLDER MODE — 1 folder, {scan_note}, {extension_note}: {source}")
+        self._update_profile_buttons()
+
+    def _output_changed(self, *_args: Any) -> None:
+        if not self.loading_profile and not self.updating_output:
+            self.output_is_auto = False
+
+    def _browse_file(self) -> None:
+        chosen = filedialog.askopenfilename(title="Choose a source file")
+        if chosen:
+            self.source.set(normalize_path_text(chosen))
+            self.output_is_auto = True
+            self._update_default_output()
+
+    def _browse_folder(self) -> None:
+        chosen = filedialog.askdirectory(title="Choose a source folder", mustexist=True)
+        if chosen:
+            self.source.set(normalize_path_text(chosen))
+            self.output_is_auto = True
+            self._update_default_output()
+
+    def _browse_output(self) -> None:
+        chosen = filedialog.askdirectory(title="Choose an output folder", mustexist=False)
+        if chosen:
+            self.output.set(normalize_path_text(chosen))
+            self.output_is_auto = False
+
+    def _open_output_folder(self) -> None:
+        try:
+            base_text = normalize_path_text(self.output.get())
+            if not base_text:
+                raise ValueError("Choose an output folder first.")
+            base = Path(base_text).expanduser()
+            selected = resolve_output_path(
+                base,
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
+            if selected.is_dir():
+                folder = selected
+            elif base.is_dir():
+                folder = base
+            else:
+                folder = base.parent
+            if not folder.is_dir():
+                raise ValueError(f"No existing folder is available to open: {folder}")
+            folder = folder.resolve()
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Open Output Folder", str(exc))
+
+    def _update_default_output(self) -> None:
+        raw = self.source.get().strip().strip('"')
+        if not raw:
+            return
+        path = Path(normalize_path_text(raw)).expanduser()
+        base = path.parent
+        self.updating_output = True
+        self.output.set(normalize_path_text(base))
+        self.updating_output = False
+
+    def _update_strategy(self) -> None:
+        state = "normal" if self.strategy.get() == "exact_parts" else "disabled"
+        self.parts_label.configure(state=state)
+        self.parts_entry.configure(state=state)
+
+    def _clear_metrics(self) -> None:
+        for value in self.metrics.values():
+            value.set("—")
+        self.estimate_note.set("No estimate yet. Per-part values are balanced planning estimates.")
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+
+    def _read_settings(self) -> dict[str, Any]:
+        source_text = normalize_path_text(self.source.get())
+        output_text = normalize_path_text(self.output.get())
+        if not source_text:
+            raise ValueError("Choose a source file or folder.")
+        source = Path(source_text).expanduser()
+        if not source.is_file() and not source.is_dir():
+            raise ValueError(f"Source path does not exist: {source}")
+        if not output_text:
+            raise ValueError("Choose an output folder.")
+        output_base = Path(output_text).expanduser()
+        if output_base.exists() and not output_base.is_dir():
+            raise ValueError("The output path exists but is not a folder.")
+        source = source.resolve()
+        output_base = output_base.resolve()
+        output = resolve_output_path(
+            output_base,
+            bool(self.output_subfolder_enabled.get()),
+            self.output_subfolder.get(),
+        ).resolve()
+        if output.exists() and not output.is_dir():
+            raise ValueError("The effective output path exists but is not a folder.")
+        def integer(label: str, raw: str, minimum: int) -> int:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{label} must be a whole number.") from None
+            if value < minimum:
+                raise ValueError(f"{label} must be at least {minimum}.")
+            return value
+
+        try:
+            max_mb = float(self.max_file_mb.get())
+        except (TypeError, ValueError):
+            raise ValueError("Maximum source file size must be a number.") from None
+        if not math.isfinite(max_mb) or max_mb < 0:
+            raise ValueError("Maximum source file size must be a finite, non-negative number.")
+        if 0 < max_mb < 0.01:
+            raise ValueError("Maximum source file size must be 0 or at least 0.01 MB.")
+
+        strategy = self.strategy.get()
+        if strategy not in {"max_budget", "exact_parts"}:
+            raise ValueError("Choose a valid split strategy.")
+        return {
+            "source": source,
+            "output": output,
+            "output_base": output_base,
+            "strategy": strategy,
+            "target_parts": integer("Exact part count", self.target_parts.get(), 2),
+            "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),
+            "max_bytes": integer("Maximum part size (KB)", self.max_bytes_kb.get(), 1) * 1024,
+            "max_tokens": integer("Maximum estimated tokens", self.max_tokens.get(), 1),
+            "threshold_lines": integer("Split threshold (lines)", self.threshold_lines.get(), 0),
+            "threshold_bytes": integer("Split threshold (KB)", self.threshold_bytes_kb.get(), 0) * 1024,
+            "context_lines": integer("Context lines", self.context_lines.get(), 0),
+            "max_file_mb": max_mb,
+            "encoding": self.encoding.get().strip() or "auto",
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
+            "ignore_patterns": self.ignore_patterns.get().strip(),
+            "include_sensitive": bool(self.include_sensitive.get()),
+            "force": bool(self.force.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
+            "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
+        }
+
+    def _engine_args(self, config: dict[str, Any], dry_run: bool = False) -> list[str]:
+        args = [
+            "split", str(config["source"]), "--output", str(config["output"]),
+            "--max-lines", str(config["max_lines"]),
+            "--max-bytes", str(config["max_bytes"]),
+            "--max-tokens", str(config["max_tokens"]),
+            "--threshold-lines", str(config["threshold_lines"]),
+            "--threshold-bytes", str(config["threshold_bytes"]),
+            "--context-lines", str(config["context_lines"]),
+            "--max-file-mb", str(config["max_file_mb"]),
+            "--encoding", str(config["encoding"]),
+        ]
+        if config["strategy"] == "exact_parts":
+            args.extend(["--parts", str(config["target_parts"])])
+        if not config["extended_context"]:
+            args.append("--compact-output")
+        if Path(config["source"]).is_dir() and not config["group_multi_file_parts"]:
+            args.append("--no-subpart")
+        if config["create_gitignore"]:
+            args.append("--create-gitignore")
+        if Path(config["source"]).is_dir():
+            if not config["include_subfolders"]:
+                args.append("--no-recursive")
+            if not config["filter_extensions"]:
+                args.append("--all-extensions")
+        if config["extensions"]:
+            args.extend(["--extensions", config["extensions"]])
+        for pattern in (item.strip() for item in config["ignore_patterns"].split(",") if item.strip()):
+            args.extend(["--ignore", pattern])
+        if config["include_sensitive"]:
+            args.append("--include-sensitive")
+        if config["force"]:
+            args.append("--force")
+        if dry_run:
+            args.append("--dry-run")
+        return args
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        for button in self.action_buttons:
+            button.configure(state="disabled" if busy else "normal")
+
+    def _estimate(self) -> None:
+        if self.busy:
+            return
+        self._select_main_tab("estimate")
+        try:
+            config = self._read_settings()
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Check Settings", str(exc))
+            return
+        estimate_config = {
+            **config,
+            "max_bytes_kb": config["max_bytes"] // 1024,
+            "threshold_bytes_kb": config["threshold_bytes"] // 1024,
+        }
+        self._set_busy(True)
+        self.status.set("Estimating file and per-part budgets in the background...")
+        self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
+
+        def worker() -> None:
+            try:
+                from .estimator import estimate_source
+                result = estimate_source(config["source"], config["output"], estimate_config)
+                self.messages.put(("estimate_done", result))
+            except Exception as exc:
+                self.messages.put(("estimate_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _format_time(self, low: float, high: float) -> str:
+        def format_value(seconds: float) -> str:
+            if seconds < 60:
+                return f"{max(1, round(seconds))} s"
+            return f"{seconds / 60:.1f} min"
+        return f"~{format_value(low)} – {format_value(high)}"
+
+    def _show_estimate(self, result: dict[str, Any]) -> None:
+        self.metrics["files"].set(f"{result['files']:,}")
+        self.metrics["split"].set(f"{result['split_candidates']:,}")
+        parts_low = int(result.get("parts_min", result["parts"]))
+        parts_high = int(result.get("parts_max", result["parts"]))
+        if parts_low == parts_high:
+            parts_label = f"~{parts_high:,}"
+        else:
+            parts_delta = int(result.get("parts_delta", (parts_high - parts_low + 1) // 2))
+            parts_label = f"~{parts_low:,}–{parts_high:,} (±{parts_delta:,})"
+        self.metrics["parts"].set(parts_label)
+        self.metrics["tokens"].set(f"~{result['tokens']:,}")
+        self.metrics["output"].set(f"~{result['output_mb']:.2f} MB")
+        self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
+
+        infeasible = result.get("infeasible_files", 0)
+        skipped = (
+            result["skipped_sensitive"] + result["skipped_binary"]
+            + result["skipped_large"] + result.get("skipped_unreadable", 0)
+        )
+        scan_errors = result.get("scan_errors", [])
+        if result.get("exact_parts_mode"):
+            line_policy_note = "Exact parts mode is strict; no line overshoot allowance is applied."
+        else:
+            line_policy_note = (
+                f"Line target {int(result.get('max_lines', 0)):,}; structural ceiling "
+                f"{int(result.get('soft_max_lines', 0)):,} (+{int(result.get('line_overshoot_lines', 0)):,}). "
+                f"Lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit; "
+                "upper end enforces the strict line target."
+            )
+        sampled_files = sum(1 for item in result.get("files_detail", []) if item.get("sampled"))
+        sample_note = (
+            f"Samples: {sampled_files} file(s), up to 64 KiB each; Lines/Tokens are scaled estimates."
+            if sampled_files else "Samples: complete file reads; no prefix scaling."
+        )
+        range_note = (
+            "Exact-parts mode is strict; no structural line allowance."
+            if result.get("exact_parts_mode") else
+            "Lower bound allows +10% only at complete structural boundaries; upper bound is strict."
+        )
+        self.estimate_note.set(
+            f"{sample_note} Parts: {parts_low:,}–{parts_high:,} "
+            f"(±{int(result.get('parts_delta', 0)):,}). {range_note} "
+            f"Size/Token limits are always hard. Conflicts: {infeasible}; skipped: {skipped}; "
+            f"scan errors: {len(scan_errors)}"
+            + (" — scan incomplete." if scan_errors else ".")
+        )
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+            shown = 0
+            row_limit = 500
+            for file_item in result.get("files_detail", []):
+                if shown >= row_limit:
+                    break
+                required = file_item.get("parts_by_budget", {})
+                tolerant = file_item.get("parts_by_tolerance", {})
+                file_parts_min = int(file_item.get("estimated_parts_min", 0))
+                file_parts_max = int(file_item.get("estimated_parts_max", 0))
+                state_text = file_item.get("status", "").upper()
+                if file_parts_max:
+                    state_text += f" {file_parts_min}-{file_parts_max}"
+                drivers = {
+                    "lines": "L", "size": "S", "tokens": "T",
+                }
+                driver_text = ",".join(
+                    drivers[name] for name in file_item.get("part_count_drivers", [])
+                    if name in drivers
+                )
+                parent = self.estimate_tree.insert(
+                    "",
+                    "end",
+                    text=file_item.get("source", ""),
+                    values=(
+                        state_text,
+                        f"{file_item.get('lines', 0):,}",
+                        f"{file_item.get('bytes', 0):,}",
+                        f"~{file_item.get('tokens', 0):,}",
+                        f"L{required.get('lines', 1)}/{tolerant.get('lines', 1)} "
+                        f"S{required.get('size', 1)} T{required.get('tokens', 1)} [{driver_text}]",
+                        "Sample" if file_item.get("sampled") else "Full",
+                    ),
+                    tags=("infeasible",) if file_item.get("status") == "infeasible" else (("kept",) if file_item.get("status") == "kept" else ("file",)),
+                )
+                shown += 1
+                for part in file_item.get("parts", []):
+                    if shown >= row_limit:
+                        break
+                    self.estimate_tree.insert(
+                        parent,
+                        "end",
+                        text=f"Part {part['number']:03d} · L{part['start_line']}–L{part['end_line']}",
+                        values=(
+                            "PROJECTED",
+                            f"{part['lines']:,}",
+                            f"{part['bytes']:,}",
+                            f"~{part['tokens']:,}",
+                            f"{part['utilization']:.0%} · {part['limiting_budget']}",
+                            "Conservative upper projection",
+                        ),
+                        tags=("part",),
+                    )
+                    shown += 1
+                if file_item.get("reason"):
+                    self.estimate_tree.item(parent, tags=("infeasible",) if file_item.get("status") == "infeasible" else self.estimate_tree.item(parent, "tags"))
+            total_rows = sum(1 + len(item.get("parts", [])) for item in result.get("files_detail", []))
+            if total_rows > shown:
+                self.estimate_note.set(self.estimate_note.get() + f" Detail table capped at {row_limit} rows; {total_rows - shown} additional rows were omitted.")
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.item(item, open=True)
+
+        self.status.set(
+            f"Estimate complete: {result['files']} files · "
+            f"{result['split_candidates']} to split · {infeasible} conflicts · {skipped} skipped."
+        )
+        self._log(
+            f"[ESTIMATE] {result['files']} files · {result['split_candidates']} to split · "
+            f"{parts_label} parts · ~{result['output_mb']:.2f} MB · ~{result['tokens']:,} source tokens."
+        )
+
+
+
+    def _python_executable(self) -> Path:
+        executable = Path(sys.executable)
+        if executable.name.lower() == "pythonw.exe":
+            console = executable.with_name("python.exe")
+            if console.exists():
+                return console
+        return executable
+
+    def _run_engine(self, args: list[str], label: str) -> None:
+        if self.busy:
+            return
+        self._set_busy(True)
+        self._select_main_tab("log")
+        self.status.set(f"{label.title()} running...")
+        self._log(f"[{label.upper()}] Starting.")
+        command = [str(self._python_executable()), "-u", "-m", "riri_splitter.engine", *args]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+        def worker() -> None:
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=flags,
+                )
+                assert process.stdout is not None
+                for line in process.stdout:
+                    self.messages.put(("log", line.rstrip("\r\n")))
+                self.messages.put(("process_done", (label, process.wait())))
+            except Exception as exc:
+                self.messages.put(("process_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _split(self, dry_run: bool = False) -> None:
+        self._select_main_tab("log")
+        try:
+            config = self._read_settings()
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Check Settings", str(exc))
+            return
+        self._run_engine(self._engine_args(config, dry_run=dry_run), "dry run" if dry_run else "split")
+
+    def _dry_run(self) -> None:
+        self._split(dry_run=True)
+
+    def _output_initial_dir(self) -> str:
+        try:
+            selected = resolve_output_path(
+                self.output.get(),
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
+            return str(selected if selected.is_dir() else selected.parent)
+        except (OSError, ValueError):
+            return self.output.get() or str(Path.home())
+
+    def _verify(self) -> None:
+        self._select_main_tab("log")
+        folder = filedialog.askdirectory(
+            title="Choose a generated _part folder to verify",
+            initialdir=self._output_initial_dir(),
+        )
+        if folder:
+            self._run_engine(["verify", folder], "verify")
+
+    def _join(self) -> None:
+        self._select_main_tab("log")
+        folder = filedialog.askdirectory(
+            title="Choose a generated _part folder to join",
+            initialdir=self._output_initial_dir(),
+        )
+        if not folder:
+            return
+        initial = Path(folder).name.removesuffix("_part").removesuffix(".parts")
+        destination = filedialog.asksaveasfilename(title="Save reconstructed source as", initialfile=initial)
+        if destination:
+            self._run_engine(["join", folder, "--output", destination], "join")
+
+    def _clean(self) -> None:
+        self._select_main_tab("log")
+        try:
+            folder = resolve_output_path(
+                self.output.get(),
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            ).expanduser()
+        except ValueError as exc:
+            messagebox.showerror("Check Settings", str(exc))
+            return
+        if not folder.is_dir():
+            messagebox.showerror("Output Not Found", f"The output folder does not exist:\n{folder}")
+            return
+        approved = messagebox.askyesno(
+            "Clean Riri Output",
+            f"Remove unchanged Riri-generated part folders under:\n\n{folder}\n\n"
+            "Manually edited part folders will be preserved.",
+        )
+        if approved:
+            self._run_engine(["clean", str(folder), "--yes"], "clean")
+
+    def _drain_messages(self) -> None:
+        log_batch: list[str] = []
+        completion_events: list[str] = []
+        for _ in range(500):
+            try:
+                kind, payload = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                if payload:
+                    log_batch.append(str(payload))
+            elif kind == "source_probe_done":
+                token, raw, probed_kind = payload
+                if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
+                    self._source_kind = probed_kind
+                    self._update_source_indicator()
+                    self._update_source_controls()
+            elif kind == "estimate_done":
+                self._set_busy(False)
+                self._show_estimate(payload)
+            elif kind == "estimate_error":
+                self._set_busy(False)
+                self.status.set("Estimate failed.")
+                self._log(f"[ERROR] Estimate failed: {payload}")
+                messagebox.showerror("Estimate Error", str(payload))
+            elif kind == "process_done":
+                label, code = payload
+                self._set_busy(False)
+                self.status.set(
+                    f"{label.title()} finished." if code == 0
+                    else f"{label.title()} returned exit code {code}."
+                )
+                completion_events.append(f"[{label.upper()}] Exit code: {code}")
+            elif kind == "process_error":
+                self._set_busy(False)
+                self.status.set("The operation could not be started.")
+                self._log(f"[ERROR] Could not start operation: {payload}")
+                messagebox.showerror("Riri Splitter", str(payload))
+        self._append_log_records(log_batch)
+        self._append_log_records(completion_events)
+        self.root.after(100, self._drain_messages)
+
+    def _close(self) -> None:
+        if self.busy:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A Riri operation is still running. Wait for it to finish before closing the application.",
+            )
+            return
+        if self.profile_ready and self.profile_store_writable:
+            try:
+                self.profiles[self.active_profile] = self._capture_profile()
+                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+            except OSError as exc:
+                if not messagebox.askyesno(
+                    "Profile Save Error",
+                    f"Could not save the current profile:\n{exc}\n\nExit without saving?",
+                ):
+                    return
+        # Never replace an unreadable/unsupported existing profile store on exit.
+        if self.drop_target is not None:
+            try:
+                self.drop_target.close()
+            except Exception as exc:
+                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        self.root.destroy()
+
+
+def main() -> None:
+    startup_paths = sys.argv[1:]
+    root = tk.Tk()
+    RiriDashboard(root, startup_paths)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

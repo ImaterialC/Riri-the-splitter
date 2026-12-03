@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from riri_paths import normalize_path_text, resolve_output_path, validate_subfolder_name
+from riri_splitter.paths import normalize_path_text, resolve_output_path, validate_subfolder_name
 
 
 class PathHandlingTests(unittest.TestCase):

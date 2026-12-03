@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import riri_engine
-from riri_estimator import estimate_source
+from riri_splitter import engine as riri_engine
+from riri_splitter.estimator import estimate_source
 
 
 def estimate_settings(**overrides):

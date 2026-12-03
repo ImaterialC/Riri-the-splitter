@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime
 
-from riri_log import format_log_record, timestamp_now
+from riri_splitter.log import format_log_record, timestamp_now
 
 
 class RiriLogFormatTests(unittest.TestCase):

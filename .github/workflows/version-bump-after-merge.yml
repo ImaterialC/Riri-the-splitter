@@ -41,15 +41,15 @@ jobs:
               exit 0
             fi
 
-            old_version=$(python -c "from riri_version import VERSION; print(VERSION)")
-            new_version=$(python -c "from riri_version import VERSION, bump_patch; print(bump_patch(VERSION))")
+            old_version=$(PYTHONPATH=src python -c "from riri_splitter.version import VERSION; print(VERSION)")
+            new_version=$(PYTHONPATH=src python -c "from riri_splitter.version import VERSION, bump_patch; print(bump_patch(VERSION))")
 
             OLD_VERSION="$old_version" NEW_VERSION="$new_version" python - <<'PY'
           import os
           import re
           from pathlib import Path
 
-          path = Path("riri_version.py")
+          path = Path("src/riri_splitter/version.py")
           source = path.read_text(encoding="utf-8")
           replacement = f'VERSION = "{os.environ["NEW_VERSION"]}"'
           updated, count = re.subn(
@@ -65,7 +65,7 @@ jobs:
           PY
 
             printf '%s %s %s %s\n' "$PR_NUMBER" "$old_version" "$new_version" "$MERGE_SHA" >> .github/version-bumps.log
-            git add riri_version.py .github/version-bumps.log
+            git add src/riri_splitter/version.py .github/version-bumps.log
             git commit -m "chore(release): bump patch to $new_version after PR #$PR_NUMBER"
 
             if git push origin HEAD:main; then
