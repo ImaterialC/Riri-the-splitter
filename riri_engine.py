@@ -2540,11 +2540,19 @@ def collect_targets(
     # Keep the caller's absolute path spelling; resolving a Windows long path
     # can replace it with an 8.3 alias and break source-relative output paths.
     target = target.expanduser().absolute()
+    raw_extensions = getattr(args, "extensions", set())
+    if isinstance(raw_extensions, str):
+        extensions = {
+            ("." + item.strip().lstrip(".")).lower()
+            for item in raw_extensions.split(",") if item.strip()
+        }
+    else:
+        extensions = {str(item).lower() for item in raw_extensions}
     files, report = scan_source_files(
         target,
         output_root,
         recursive=not getattr(args, "no_recursive", False),
-        extensions=set(getattr(args, "extensions", set())),
+        extensions=extensions,
         filter_extensions=not getattr(args, "all_extensions", False),
         ignored_patterns=getattr(args, "ignore", None),
         progress=progress,
