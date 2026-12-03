@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from io import StringIO
 
-from riri_splitter.log import format_log_record, timestamp_now
+from riri_splitter.log import SessionLog, format_log_record, timestamp_now
 
 
 class RiriLogFormatTests(unittest.TestCase):
@@ -35,6 +37,66 @@ class RiriLogFormatTests(unittest.TestCase):
             r"[03:20:38.311] [INFO] \x1b[32mOutput ready\x1b[0m"
         )
         self.assertEqual(message, "Output ready")
+
+
+    def test_session_log_exports_all_records_after_incremental_viewer_reads(self) -> None:
+        history = SessionLog(max_memory_bytes=128)
+        expected = 10_500
+        try:
+            for index in range(expected):
+                history.append(f"[INFO] record-{index:05d}")
+
+            displayed = []
+            while True:
+                batch = history.read_new(limit=500)
+                if not batch:
+                    break
+                displayed.extend(batch)
+
+            self.assertEqual(len(displayed), expected)
+            exported = StringIO()
+            count = history.write_to(exported)
+            content = exported.getvalue()
+            self.assertEqual(count, expected)
+            self.assertIn("record-00000", content)
+            self.assertIn("record-10499", content)
+            self.assertEqual(content.count("[INFO] record-"), expected)
+        finally:
+            history.close()
+
+    def test_session_log_spool_is_safe_for_concurrent_writers(self) -> None:
+        history = SessionLog(max_memory_bytes=64)
+        try:
+            def append_batch(worker: int) -> None:
+                for index in range(200):
+                    history.append(f"[INFO] worker-{worker}-record-{index}")
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                list(executor.map(append_batch, range(8)))
+
+            records = history.read_new(limit=5000)
+            self.assertEqual(len(records), 1600)
+            exported = StringIO()
+            self.assertEqual(history.write_to(exported), 1600)
+            content = exported.getvalue()
+            for worker in range(8):
+                self.assertIn(f"worker-{worker}-record-0", content)
+                self.assertIn(f"worker-{worker}-record-199", content)
+        finally:
+            history.close()
+
+    def test_spooled_multiline_record_is_not_indented_twice(self) -> None:
+        history = SessionLog(max_memory_bytes=64)
+        try:
+            history.append(r"[INFO] first line.\x0asecond line.")
+            record = history.read_new(limit=1)[0]
+            self.assertEqual(record[2], "first line.\n        second line.")
+            exported = StringIO()
+            history.write_to(exported)
+            self.assertIn("first line.\n" + " " * 13 + "second line.", exported.getvalue())
+            self.assertNotIn(" " * 21 + "second line.", exported.getvalue())
+        finally:
+            history.close()
 
 
 if __name__ == "__main__":
