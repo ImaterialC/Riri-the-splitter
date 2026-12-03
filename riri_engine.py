@@ -115,14 +115,8 @@ def _format_size(byte_count: int) -> str:
         value /= 1024
     return f"{value:,.2f} GB"
 
-SUPPORTED_EXTENSIONS = {
-    ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
-    ".go", ".rs", ".java", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp",
-    ".php", ".swift", ".kt", ".kts", ".scala", ".rb", ".lua", ".sh",
-    ".bash", ".zsh", ".ps1", ".sql", ".html", ".htm", ".css", ".scss",
-    ".less", ".vue", ".svelte", ".astro", ".md", ".markdown", ".rst",
-    ".txt", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg",
-}
+# Kept in a lightweight module so the GUI does not import the engine at startup.
+from riri_extensions import SUPPORTED_EXTENSIONS
 
 DEFAULT_IGNORED_DIRS = {
     ".git", ".hg", ".svn", ".bzr", "__pycache__", ".venv", "venv", "env",
