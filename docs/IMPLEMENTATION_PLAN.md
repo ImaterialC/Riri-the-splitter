@@ -159,6 +159,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Make the project/profile and source/output folder controls the visual priority and tighten spacing/secondary labels.
 - [x] Separate configuration into dedicated Split and Options tabs; keep scan, safety, and output preferences out of the Split workspace.
 - [x] Keep all six primary action buttons text-labeled; do not replace them with icons.
+- [x] Use compact Unicode/emoji icons for secondary file, folder, output, open, and save controls; retain descriptive tooltips for icon-only buttons.
 - [x] Combine Quick Estimate and Activity into one optional collapsible Details area with mutually exclusive tabs.
 - [x] Automatically reveal the relevant tab when Estimate or an engine operation starts.
 - [x] Document the interaction contract and preserve the no-third-party-runtime-dependency requirement.
