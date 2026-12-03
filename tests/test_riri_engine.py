@@ -35,6 +35,28 @@ class EngineWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(restored.read_bytes(), source_bytes)
 
+    def test_exact_parts_mode_creates_the_requested_count(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "exact.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(20)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--parts", "3", "--max-lines", "100",
+                "--max-bytes", "65536", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dirs = list(output.glob("*.parts"))
+            self.assertEqual(len(part_dirs), 1)
+            manifest = riri_engine.load_part_manifest(part_dirs[0])
+            self.assertEqual(len(manifest["parts"]), 3)
+
     def test_cli_rejects_invalid_budgets_before_processing(self) -> None:
         with self.assertRaises(SystemExit):
             riri_engine.build_parser().parse_args([
