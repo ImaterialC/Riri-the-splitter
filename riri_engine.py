@@ -288,8 +288,10 @@ def physical_lines(text: str) -> list[str]:
     return out
 
 
-def make_atoms(text: str, codec: str, bom: bytes, max_bytes: int, max_tokens: int) -> list[Atom]:
-    lines = physical_lines(text)
+def make_atoms(text: str, codec: str, bom: bytes, max_bytes: int, max_tokens: int,
+               lines: Optional[list[str]] = None) -> list[Atom]:
+    if lines is None:
+        lines = physical_lines(text)
     atoms: list[Atom] = []
     byte_cursor = 0
     for line_no, line in enumerate(lines, 1):
@@ -1572,7 +1574,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     report("Parsing source structure.")
     analysis = analyse_source(text, source)
     report("Building split atoms.")
-    atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens)
+    atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens, lines=lines)
     report(f"Planning parts from {len(atoms):,} atoms.")
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
                             target_parts=getattr(args, "target_parts", None), progress=progress)
