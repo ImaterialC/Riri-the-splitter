@@ -1326,9 +1326,14 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
     except (OSError, ValueError, RuntimeError):
         return True, ["missing or invalid ownership metadata"]
     extended = manifest.get("extended_output", True) is True
+    legacy_compact = manifest.get("_legacy_embedded_metadata") is True
     expected = {INDEX_MD}
     if extended:
         expected.update({SOURCE_MANIFEST, README_AI})
+    elif not legacy_compact:
+        expected.add(COMPACT_METADATA)
+    if _has_symbol_index(manifest):
+        expected.add(SYMBOL_INDEX)
     changed: list[str] = []
     for item in manifest.get("parts", []):
         try:
@@ -1346,101 +1351,20 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
         except (RuntimeError, OSError):
             return True, ["unsafe manifest path or unreadable generated file"]
     try:
-        index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(dest / INDEX_MD) != index_renderer(manifest):
+        if _read_text_limited(dest / INDEX_MD) != _render_index_for_manifest(manifest):
             changed.append(INDEX_MD)
+        if not _verify_symbol_index(dest, manifest):
+            changed.append(SYMBOL_INDEX)
+        if not extended and not legacy_compact:
+            if _read_text_limited(dest / COMPACT_METADATA) != _compact_metadata_text(manifest):
+                changed.append(COMPACT_METADATA)
         if extended and _read_text_limited(dest / README_AI) != render_ai_readme(manifest):
             changed.append(README_AI)
     except (OSError, UnicodeError, RuntimeError):
-        changed.append("generated-index-or-readme-missing")
+        changed.append("generated-index-or-metadata-missing")
     extras = sorted({p.name for p in dest.iterdir()} - expected)
     changed.extend(f"extra:{x}" for x in extras)
     return bool(changed), changed
-
-
-def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
-    backup: Optional[Path] = None
-    if dest.exists():
-        if not dest.is_dir() or not _owned_part_dir(dest):
-            raise RuntimeError(f"Refusing to replace directory not verifiably owned by this tool: {dest}")
-        if not force:
-            raise RuntimeError(f"Output already exists: {dest}. Use --force to refresh an owned output directory.")
-        backup = dest.with_name(dest.name + f".backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
-        os.replace(dest, backup)
-    try:
-        os.replace(stage, dest)
-    except Exception:
-        if backup and backup.exists() and not dest.exists():
-            os.replace(backup, dest)
-        raise
-    if backup:
-        changed, details = _owned_directory_has_manual_changes(backup)
-        if changed:
-            print(f"[BACKUP] Previous output had manual edits/extra files and was preserved: {backup}")
-            for detail in details[:10]:
-                print(f"  - {detail}")
-        else:
-            try:
-                _rmtree_writable(backup)
-            except OSError as exc:
-                print(f"[WARN] New output is ready, but owned backup could not be removed: {backup} ({exc})")
-
-
-def _source_part_dir_name(source: Path, disambiguate: bool = False) -> str:
-    """Return a readable, extension-free directory name for one source file."""
-    stem = source.stem.replace(".", "_").strip("._") or "source"
-    if disambiguate:
-        extension = source.suffix.lstrip(".").replace(".", "_") or "noext"
-        identity = sha256_bytes(source.name.encode("utf-8"))[:6]
-        stem = f"{stem}_{extension}_{identity}"
-    return f"{_safe_filename(stem, 88)}_part"
-
-
-def _source_part_dir(
-    output_root: Path,
-    source: Path,
-    input_root: Path,
-    group_parts: bool = False,
-    duplicate_part_sources: set[Path] | None = None,
-) -> Path:
-    try:
-        rel = source.resolve().relative_to(input_root.resolve())
-    except ValueError:
-        rel = Path(source.name)
-    container = output_root / "subpart" if group_parts else output_root
-    parent = container / rel.parent
-    duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
-    return parent / _source_part_dir_name(source, disambiguate=duplicate)
-
-
-def _looks_sensitive(path: Path) -> bool:
-    """Recognize well-known credential files and credential-store directories."""
-    name = path.name.casefold()
-    parts = {part.casefold() for part in path.parts}
-    if name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.casefold() in SENSITIVE_SUFFIXES:
-        return True
-    if parts.intersection(SENSITIVE_DIR_NAMES):
-        return True
-    normalized = "/".join(part.casefold() for part in path.parts)
-    return normalized.endswith(".config/gcloud/application_default_credentials.json")
-
-
-def _secret_warning_count(text: str) -> int:
-    return sum(len(pattern.findall(text)) for pattern in SECRET_PATTERNS)
-
-
-def _is_binary(raw: bytes) -> bool:
-    sample = raw[:8192]
-    if b"\x00" in sample:
-        # UTF-16/32 have NUL bytes by design; BOM handled by encoding detector.
-        if sample.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
-            return False
-        return True
-    if not sample:
-        return False
-    controls = sum(1 for b in sample if b < 9 or 13 < b < 32)
-    return controls / len(sample) > 0.08
-
 
 def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> bool:
     try:
@@ -1453,6 +1377,7 @@ def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> b
     if not isinstance(parts, list) or not parts:
         return False
     extended = manifest.get("extended_output", True) is True
+    legacy_compact = manifest.get("_legacy_embedded_metadata") is True
     for item in parts:
         if not isinstance(item, dict):
             return False
@@ -1467,19 +1392,19 @@ def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> b
         except (RuntimeError, OSError):
             return False
     try:
-        index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
+        if _read_text_limited(part_dir / INDEX_MD) != _render_index_for_manifest(manifest):
             return False
-        if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
+        if not _verify_symbol_index(part_dir, manifest):
             return False
-        if not extended and any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
-            return False
+        if extended:
+            if _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
+                return False
+        elif not legacy_compact:
+            if _read_text_limited(part_dir / COMPACT_METADATA) != _compact_metadata_text(manifest):
+                return False
     except (OSError, UnicodeError, RuntimeError):
         return False
     return True
-
-
-
 
 def _remove_stale_owned_parts(part_dir: Path) -> str:
     """Remove stale generated output only when all contents are recognizably ours and unchanged."""
@@ -1492,9 +1417,14 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
     except (OSError, ValueError, RuntimeError):
         return "Existing output metadata is invalid; output left untouched."
     extended = manifest.get("extended_output", True) is True
+    legacy_compact = manifest.get("_legacy_embedded_metadata") is True
     expected = {INDEX_MD}
     if extended:
         expected.update({SOURCE_MANIFEST, README_AI})
+    elif not legacy_compact:
+        expected.add(COMPACT_METADATA)
+    if _has_symbol_index(manifest):
+        expected.add(SYMBOL_INDEX)
     for item in manifest.get("parts", []):
         try:
             fname = _safe_manifest_filename(item.get("filename"))
@@ -1511,13 +1441,17 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         except (RuntimeError, OSError):
             return "Manifest contains unsafe names or unreadable files; output left untouched."
     try:
-        index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
+        if _read_text_limited(part_dir / INDEX_MD) != _render_index_for_manifest(manifest):
             return "Generated index was manually changed; stale output left untouched."
+        if not _verify_symbol_index(part_dir, manifest):
+            return "Generated symbol map was manually changed; stale output left untouched."
+        if not extended and not legacy_compact:
+            if _read_text_limited(part_dir / COMPACT_METADATA) != _compact_metadata_text(manifest):
+                return "Compact machine metadata was manually changed; stale output left untouched."
         if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
     except (OSError, UnicodeError, RuntimeError):
-        return "Generated index/readme is missing or unreadable; stale output left untouched."
+        return "Generated index/metadata is missing or unreadable; stale output left untouched."
     actual = {p.name for p in part_dir.iterdir()}
     if actual != expected:
         return "Output directory contains additional user files; stale output left untouched."
@@ -1526,7 +1460,6 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         return "Removed unchanged stale tool-generated parts."
     except OSError as exc:
         return f"Could not remove stale output: {exc}"
-
 
 def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
               progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
@@ -2409,25 +2342,28 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
     if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
         raise FileNotFoundError(f"Part directory not found or is a reparse point: {part_dir}")
     manifest_path = part_dir / SOURCE_MANIFEST
+    compact_path = part_dir / COMPACT_METADATA
     if manifest_path.is_file():
         if manifest_path.is_symlink() or _is_junction(manifest_path):
             raise RuntimeError(f"Refusing reparse-point manifest: {manifest_path}")
-        try:
-            if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
-                raise RuntimeError(f"{SOURCE_MANIFEST} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
-        except OSError as exc:
-            raise RuntimeError(f"Could not inspect {SOURCE_MANIFEST}: {exc}") from exc
+        if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+            raise RuntimeError(f"{SOURCE_MANIFEST} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
         manifest = _load_json(manifest_path)
         if not manifest:
             raise RuntimeError(f"Invalid or oversized {SOURCE_MANIFEST}: {manifest_path}")
+    elif compact_path.is_file():
+        if compact_path.is_symlink() or _is_junction(compact_path):
+            raise RuntimeError(f"Refusing reparse-point compact metadata: {compact_path}")
+        if compact_path.stat().st_size > MAX_MANIFEST_BYTES:
+            raise RuntimeError(f"{COMPACT_METADATA} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+        manifest = _load_json(compact_path)
+        if not manifest or manifest.get("extended_output") is not False:
+            raise RuntimeError(f"Invalid compact machine metadata: {compact_path}")
     else:
         index_path = part_dir / INDEX_MD
         try:
             if index_path.is_symlink() or _is_junction(index_path):
                 raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
-            index_size = index_path.stat().st_size
-            if index_size > MAX_MANIFEST_BYTES:
-                raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
             index = _read_text_limited(index_path)
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
@@ -2444,8 +2380,8 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
             raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
         if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
             raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
+        manifest["_legacy_embedded_metadata"] = True
     return _validate_part_manifest(manifest, part_dir)
-
 
 def _safe_manifest_filename(value: Any) -> str:
     if not isinstance(value, str) or not value or Path(value).name != value or "/" in value or "\\" in value:
@@ -2458,10 +2394,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
     try:
         manifest = load_part_manifest(part_dir)
         extended = manifest.get("extended_output", True) is True
+        legacy_compact = manifest.get("_legacy_embedded_metadata") is True
         problems: list[str] = []
         expected_files = {INDEX_MD}
         if extended:
             expected_files.update({SOURCE_MANIFEST, README_AI})
+        elif not legacy_compact:
+            expected_files.add(COMPACT_METADATA)
+        if _has_symbol_index(manifest):
+            expected_files.add(SYMBOL_INDEX)
         reconstruction_hash = hashlib.sha256()
         total_verified_bytes = 0
         for item in manifest["parts"]:
@@ -2477,9 +2418,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 continue
             total_verified_bytes += actual_size
             if total_verified_bytes > MAX_RECONSTRUCTION_BYTES:
-                problems.append(
-                    f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
-                )
+                problems.append(f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit.")
                 break
             if actual_size != item["raw_bytes"]:
                 problems.append(f"Byte-count mismatch: {path.name}")
@@ -2509,18 +2448,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
             index_path = part_dir / INDEX_MD
             if index_path.is_symlink() or _is_junction(index_path):
                 problems.append("INDEX.md is a symbolic link or junction")
-            elif _read_text_limited(index_path) != (
-                render_source_index(manifest) if extended else render_compact_source_index(manifest)
-            ):
+            elif _read_text_limited(index_path) != _render_index_for_manifest(manifest):
                 problems.append("INDEX.md differs from generated content")
+            if not _verify_symbol_index(part_dir, manifest):
+                problems.append("SYMBOLS.md is missing or differs from generated content")
             if extended:
                 readme_path = part_dir / README_AI
                 if readme_path.is_symlink() or _is_junction(readme_path):
                     problems.append("README_AI.md is a symbolic link or junction")
                 elif _read_text_limited(readme_path) != render_ai_readme(manifest):
                     problems.append("README_AI.md differs from generated content")
+            elif not legacy_compact:
+                metadata_path = part_dir / COMPACT_METADATA
+                if metadata_path.is_symlink() or _is_junction(metadata_path):
+                    problems.append("Compact metadata is a symbolic link or junction")
+                elif _read_text_limited(metadata_path) != _compact_metadata_text(manifest):
+                    problems.append("Compact machine metadata differs from generated content")
         except (OSError, UnicodeError, RuntimeError):
-            problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
+            problems.append("Generated metadata/index files are missing or unreadable")
         actual_files = {p.name for p in part_dir.iterdir()}
         problems.extend(f"Unexpected file or directory in part directory: {name}" for name in sorted(actual_files - expected_files))
         problems.extend(f"Missing generated file: {name}" for name in sorted(expected_files - actual_files))
@@ -2532,7 +2477,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if problems:
             print("[FAIL] Verification failed:")
             for problem in problems:
-                print(f" - {problem}")
+                print(" - " + problem)
             return 1
         print(f"[OK] {len(manifest['parts'])} parts verified; reconstructed SHA-256 {digest}")
         print("[OK] Compact index mode." if not extended else "[OK] Extended AI context mode.")
@@ -2540,8 +2485,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"[ERROR] {exc}")
         return 2
-
-
 
 def cmd_join(args: argparse.Namespace) -> int:
     part_dir = Path(args.part_dir).expanduser().resolve()
@@ -2600,15 +2543,22 @@ def cmd_join(args: argparse.Namespace) -> int:
                 index_path = part_dir / INDEX_MD
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError("Join integrity check failed: INDEX.md is a symbolic link or junction.")
-                index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
-                if _read_text_limited(index_path) != index_renderer(manifest):
+                if _read_text_limited(index_path) != _render_index_for_manifest(manifest):
                     raise RuntimeError("Join integrity check failed: INDEX.md differs from the manifest.")
+                if not _verify_symbol_index(part_dir, manifest):
+                    raise RuntimeError("Join integrity check failed: SYMBOLS.md differs from the manifest.")
                 if manifest.get("extended_output", True):
                     readme_path = part_dir / README_AI
                     if readme_path.is_symlink() or _is_junction(readme_path):
                         raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
                     if _read_text_limited(readme_path) != render_ai_readme(manifest):
                         raise RuntimeError("Join integrity check failed: README_AI.md differs from the manifest.")
+                elif manifest.get("_legacy_embedded_metadata") is not True:
+                    metadata_path = part_dir / COMPACT_METADATA
+                    if metadata_path.is_symlink() or _is_junction(metadata_path):
+                        raise RuntimeError("Join integrity check failed: compact metadata is a link.")
+                    if _read_text_limited(metadata_path) != _compact_metadata_text(manifest):
+                        raise RuntimeError("Join integrity check failed: compact machine metadata differs from the manifest.")
             os.replace(temp_path, output)
             temp_path = None
         finally:
