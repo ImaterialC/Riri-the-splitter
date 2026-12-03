@@ -2,9 +2,9 @@
 setlocal
 chcp 65001 >nul
 set "PYTHONUTF8=1"
-set "RIRI_ROOT=%~dp0.."
-for %%I in ("%RIRI_ROOT%") do set "RIRI_ROOT=%%~fI"
-set "PYTHONPATH=%RIRI_ROOT%\src;%PYTHONPATH%"
+set "RIRI_ROOT=%~dp0"
+for %%I in ("%RIRI_ROOT%.") do set "RIRI_ROOT=%%~fI"
+set "PYTHONPATH=%RIRI_ROOT%src;%PYTHONPATH%"
 
 where py >nul 2>nul
 if not errorlevel 1 goto use_py

@@ -11,7 +11,7 @@ This file is for coding agents. It is not an end-user manual. Human setup instru
 ## Repository rules
 
 - Runtime Python modules belong in `src/riri_splitter/`; do not add application modules to the repository root.
-- Windows launchers belong in `launchers/`. Human documentation belongs in `docs/user/`; technical contracts belong in `docs/technical/`; AI-only contributor instructions belong in `docs/ai/`.
+- Keep the three Windows launchers (`run_gui.vbs`, `run_gui.bat`, `run_cli.bat`) at the repository root for immediate discoverability. Runtime Python modules belong in `src/riri_splitter/`. Human documentation belongs in `docs/user/`; technical contracts belong in `docs/technical/`; AI-only contributor instructions belong in `docs/ai/`.
 - Use package-relative imports inside `riri_splitter`. Keep `__init__.py` and the GUI bootstrap lightweight.
 - Preserve the GUI-first startup sequence: create and paint the initial window before importing the dashboard, then construct the workspace over separate Tk event-loop turns. Do not move scans, parsing, profile I/O, or engine imports back onto the initial paint path.
 - Preserve source-byte integrity, output ownership checks, profile compatibility, and documented CLI behavior. Treat the Technical Specification as the behavior contract; update it when an intentional contract change is made.
