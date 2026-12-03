@@ -85,11 +85,11 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
 
 
-**Latest automated verification:** the CI matrix completed successfully for Python 3.10, 3.12, and 3.13 on commit `004e4f597d639d5863b47edc418cc4997b151b7a`. It ran compile checks and the complete unittest suite. Windows 10/11 Tkinter rendering, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
+**Latest automated verification:** the CI matrix completed successfully for Python 3.10, 3.12, and 3.13 on commit `81d7ecdadae36b327184736f9129db3075f2a20f` (Actions runs #157 and #158 both succeeded). It ran compile checks and the complete unittest suite. Windows 10/11 Tkinter rendering, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
 ## Phase 6 — PR handoff
 
-- [ ] Update user documentation and PR body with behavior changes and limitations.
-- [ ] Record completed phases and test results in the handoff.
-- [ ] Confirm exact branch, head SHA, PR state, and latest CI result.
-- [ ] Confirm that `main` remains untouched and the PR is still unmerged.
-- [ ] Leave the PR draft unless the user expressly authorizes marking it ready or merging it.
+- [x] Update user documentation and PR body with behavior changes and limitations.
+- [x] Record completed phases and test results in the handoff.
+- [x] Confirm exact branch, head SHA, PR state, and latest CI result.
+- [x] Confirm that `main` remains untouched and the PR is still unmerged.
+- [x] Leave the PR draft; no authorization to mark ready or merge was given.
