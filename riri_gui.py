@@ -723,8 +723,6 @@ class RiriDashboard:
             if kind == "file":
                 color, label = "#28A45B", "FILE · 1"
             elif kind == "folder":
-                scan_mode = "RECURSIVE SCAN" if self.include_subfolders.get() else "TOP LEVEL ONLY"
-                extension_mode = "FILTERED" if self.filter_extensions.get() else "ALL EXTENSIONS"
                 color, label = "#2788D8", "FOLDER · 1"
             else:
                 color, label = "#D9534F", "NOT FOUND"
