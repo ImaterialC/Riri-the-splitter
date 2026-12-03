@@ -1,0 +1,108 @@
+# Implementation Plan and Acceptance Checklist
+
+Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an item only after its acceptance criteria and tests pass.
+
+## Phase 0 — Documentation baseline
+
+- [x] Create the mandatory AI handoff contract.
+- [x] Record the actual V1 source behavior and limitations.
+- [x] Record the current V4 output layout and define Compact vs Extended output.
+- [x] Link the handoff and research from the repository README.
+- [x] Keep this checklist current as implementation progresses.
+
+**Acceptance:** a new AI agent can start from the README, read the handoff and research, identify the current branch/PR, and execute this plan without relying on chat history.
+
+## Phase 1 — Versioning
+
+- [x] Add one canonical `x.y.z` version module initialized to `4.0.0`.
+- [x] Import the canonical version in the engine and GUI; remove hard-coded version strings.
+- [x] Display the full version in the GUI and CLI.
+- [x] Add a GitHub Actions workflow triggered only by a `pull_request: closed` event where `merged == true`.
+- [x] Workflow increments patch by one on current `main`, retries on a concurrent push race, and never increments for unmerged PRs.
+- [x] Add workflow-level safeguards and documentation for default-branch write permission / branch protection.
+- [x] Add tests for version parsing, increment behavior, and major/minor preservation.
+
+**Acceptance:** one merged PR event advances `4.0.0` to `4.0.1`; non-merged PR events do nothing. Concurrent merge handlers must not lose an increment. Normal commits and workflow pushes must not recursively bump the version.
+
+
+**Deployment note:** the post-merge workflow is committed. Before the policy is relied on, a repository administrator must allow Actions workflow write access and permit `github-actions[bot]` to push the version commit to `main`; see [AI_HANDOFF.md](AI_HANDOFF.md#version-workflow-deployment-checklist).
+
+## Phase 2 — Output format toggle
+
+- [x] Add profile setting `extended_context`, default `true`.
+- [x] Strictly normalize the value as a JSON boolean.
+- [x] Migrate legacy profiles missing the key to `true`.
+- [x] Add the GUI checkbox **Generate extended AI context (V4)**.
+- [x] Pass the setting to the engine as an explicit output-mode argument.
+- [x] Add each part's full SHA-256 to the human-readable index.
+- [x] Implement Compact index output without writing `manifest.json`, `README_AI.md`, or `*.context.md`.
+- [x] Embed a bounded, schema-validated machine-readable payload in Compact `INDEX.md` so maintenance operations still work.
+- [x] Update manifest loading to read either the V4 JSON sidecar or the Compact index payload.
+- [x] Keep Verify, Join, cache hits, stale-output cleanup, ownership checks, and force-refresh behavior valid in both modes.
+- [x] Do not generate a duplicate root-level project index for a single-file input.
+- [x] Make the estimator's output-size projection reflect the chosen output mode.
+
+**Acceptance:** a split run in either mode produces source parts with bytes identical to the original. Compact mode has only part files and one source index in the `.parts` directory; Extended mode includes the context package. Verify and Join succeed in both modes. Clean preserves manual edits/extra files in both modes. Old profiles still select Extended mode.
+
+## Phase 3 — Per-part Quick Estimate
+
+- [x] Preserve current total metrics while adding per-file details.
+- [x] Calculate per-file required parts independently for line, byte, and estimated-token budgets.
+- [x] Identify all dimensions tied for the highest part-count requirement.
+- [x] Generate a balanced projected row for each part, with line range, lines, bytes, tokens, utilization, and limiting budget.
+- [x] Report “kept whole” when thresholds are reached but all budgets still fit, matching engine behavior.
+- [x] For Exact parts, compare requested count with minimum budget-driven count and flag infeasibility.
+- [x] Label full-file versus sampled estimates and the token heuristic limitations.
+- [x] Add tests where lines are the only driver, bytes are the only driver, tokens are the only driver, and multiple drivers tie.
+- [x] Add tests for small full-file estimates, large sampled estimates, exact count feasible/infeasible cases, filtered files, and output-mode metadata sizing.
+- [x] Add a scrollable file/part estimate tree to the GUI, cap rendered rows, and report omitted rows.
+
+**Acceptance:** a user can see why the estimate expects a certain part count and, for each predicted part, whether line, size, or token utilization is closest to its configured limit. The estimate clearly states that it is approximate and may differ from semantic partitioning.
+
+## Phase 4 — Tooltips and UI polish
+
+- [x] Add a reusable tooltip helper with no third-party package.
+- [x] Attach tooltips to all profile controls, inputs, checkboxes, Browse buttons, strategy controls, and settings.
+- [x] Attach tooltips to Estimate, Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output.
+- [x] Explain every estimate metric and the per-part table columns.
+- [x] Explain output modes and retain visible warning text for Include Sensitive Files.
+- [ ] Test that tooltips do not block click/focus/keyboard operation.
+- [ ] Review the main window at normal 1080×760 and maximized 1240×900 layouts on Windows 10/11.
+
+**Acceptance:** no actionable control requires the user to infer its behavior from an undocumented label. Tooltip text is concise, specific, and accurate.
+
+## Phase 5 — Regression and platform verification
+
+- [x] Run all unittest tests.
+- [x] Run compile checks for every runtime module.
+- [x] Run GitHub Actions Python matrix (3.10, 3.12, 3.13).
+- [x] Test split/verify/join for Compact and Extended modes.
+- [x] Test directory mode and single-file mode for both modes.
+- [x] Test force refresh with unchanged output, edited parts, changed index, and extra user files.
+- [x] Verify current profile migration from the old profile schema.
+- [ ] On Windows 10/11, manually test Tkinter layout, tooltips, path display, `python.exe`/`pythonw.exe`, launchers, Explorer drag-and-drop, and output folder contents.
+
+**Acceptance:** all automated tests and CI pass. Windows-only claims are only marked complete after a real Windows run.
+
+
+**Latest automated verification:** push run [#171](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47095197650) completed successfully on commit `f76b0c80f6fd7fd068d3ec935ed642a67052f9a2`. Compile checks and the complete unittest suite passed on Python 3.10, 3.12, and 3.13. Windows 10/11 Tkinter rendering, Open Folder behavior, tooltip interaction, Windows launchers, and Explorer drag-and-drop remain unverified in this environment.
+## Phase 6 — PR handoff
+
+- [x] Update user documentation and PR body with behavior changes and limitations.
+- [x] Record completed phases and test results in the handoff.
+- [x] Confirm exact branch, head SHA, PR state, and latest CI result.
+- [x] Confirm that `main` remains untouched and the PR is still unmerged.
+- [x] Leave the PR draft; no authorization to mark ready or merge was given.
+
+## Phase 7 — Output folder behavior and index hierarchy
+
+- [x] Add **Open Folder** beside Browse Output; open the effective destination or its existing parent before creation.
+- [x] Change the default optional output folder from `.riri_output` to `part` and migrate existing default profiles.
+- [x] Make **Use subfolder** optional; direct single-file output beside the source is supported.
+- [x] Remove automatic `.gitignore` generation; retain the ownership marker used by safe Clean Output.
+- [x] Group multi-file folder-scan results beneath one `subpart/` directory.
+- [x] Keep exactly two index roles: per-source `.parts/INDEX.md` and output-root project overview for multi-file folder scans; do not create an index inside `subpart/`.
+- [x] Add tests for direct single-file output and grouped multi-file output.
+- [ ] Verify Open Folder, visual layout, and Explorer behavior in a real Windows 10/11 session.
+
+**Acceptance:** switching off Use subfolder writes directly to the selected output folder and does not block single-file splitting. The per-source index is always retained; the project index is created only for multi-file folder scans and lists paths beneath `subpart/`. No third index or automatic `.gitignore` appears.

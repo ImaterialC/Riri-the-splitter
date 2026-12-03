@@ -1,0 +1,167 @@
+"""Persistent storage for five independent Riri project profiles."""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+from riri_paths import normalize_path_text
+
+PROFILE_COUNT = 5
+STORE_VERSION = 1
+DEFAULT_PROFILE: dict[str, Any] = {
+    "name": "Project",
+    "source": "",
+    "output": "",
+    "output_is_auto": True,
+    "output_subfolder": "part",
+    "output_subfolder_enabled": True,
+    "include_subfolders": True,
+    "filter_extensions": True,
+    "strategy": "max_budget",
+    "target_parts": 4,
+    "max_lines": 600,
+    "max_bytes_kb": 64,
+    "max_tokens": 9000,
+    "threshold_lines": 300,
+    "threshold_bytes_kb": 32,
+    "context_lines": 24,
+    "extended_context": True,
+    "max_file_mb": 128.0,
+    "encoding": "auto",
+    "extensions": "",
+    "ignore_patterns": "",
+    "include_sensitive": False,
+    "force": False,
+}
+
+
+def config_path() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "RiriSplitter" / "profiles.json"
+
+
+def default_profiles() -> list[dict[str, Any]]:
+    return [
+        {**DEFAULT_PROFILE, "name": f"Project {index}"}
+        for index in range(1, PROFILE_COUNT + 1)
+    ]
+
+
+def normalize_profile(value: Any, index: int) -> dict[str, Any]:
+    profile = {**DEFAULT_PROFILE, "name": f"Project {index}"}
+    if isinstance(value, dict):
+        for key in DEFAULT_PROFILE:
+            if key in value:
+                profile[key] = value[key]
+    profile["name"] = str(profile["name"] or f"Project {index}")[:48]
+    minimums = {
+        "target_parts": 2,
+        "max_lines": 1,
+        "max_bytes_kb": 1,
+        "max_tokens": 1,
+        "threshold_lines": 0,
+        "threshold_bytes_kb": 0,
+        "context_lines": 0,
+    }
+    for key, minimum in minimums.items():
+        try:
+            profile[key] = max(minimum, int(profile[key]))
+        except (TypeError, ValueError, OverflowError):
+            profile[key] = DEFAULT_PROFILE[key]
+    try:
+        max_file_mb = float(profile["max_file_mb"])
+        profile["max_file_mb"] = (
+            max_file_mb
+            if math.isfinite(max_file_mb) and max_file_mb >= 0
+            else DEFAULT_PROFILE["max_file_mb"]
+        )
+    except (TypeError, ValueError, OverflowError):
+        profile["max_file_mb"] = DEFAULT_PROFILE["max_file_mb"]
+    profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
+    for key in ("source", "output"):
+        profile[key] = normalize_path_text(profile[key])
+    for key in ("encoding", "extensions", "ignore_patterns", "output_subfolder"):
+        profile[key] = str(profile[key] or "")
+    profile["encoding"] = profile["encoding"] or "auto"
+    profile["output_subfolder"] = profile["output_subfolder"] or "part"
+    if profile["output_subfolder"].lower() == ".riri_output":
+        profile["output_subfolder"] = "part"
+
+    # Migrate profiles created before output-root and output-subfolder were
+    # separate controls. Old ".riri_output" roots become parent + "part";
+    # manually selected roots remain direct output roots.
+    has_new_output_settings = (
+        isinstance(value, dict)
+        and "output_subfolder_enabled" in value
+    )
+    auto_flag = value.get("output_is_auto") if isinstance(value, dict) else None
+    profile["output_is_auto"] = (
+        auto_flag if isinstance(auto_flag, bool) else not bool(profile["output"])
+    )
+    if not has_new_output_settings:
+        old_output = Path(profile["output"]) if profile["output"] else None
+        if (
+            profile["output_is_auto"]
+            and old_output is not None
+            and old_output.name.lower() == ".riri_output"
+        ):
+            profile["output"] = normalize_path_text(old_output.parent)
+            profile["output_subfolder"] = "part"
+            profile["output_subfolder_enabled"] = True
+        elif old_output is not None:
+            profile["output_subfolder_enabled"] = False
+        else:
+            profile["output_subfolder_enabled"] = True
+    else:
+        profile["output_subfolder_enabled"] = value.get("output_subfolder_enabled") is True
+
+    # Preserve safe defaults when reading older profiles. Only JSON booleans
+    # enable controls; strings such as "false" must never be truthy.
+    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context"):
+        profile[key] = profile[key] is True
+    return profile
+
+
+def load_store(path: Path | None = None) -> dict[str, Any]:
+    target = path or config_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("store_version") != STORE_VERSION:
+            raise ValueError("Unsupported profile store.")
+        raw = data.get("profiles")
+        if not isinstance(raw, list):
+            raise ValueError("Invalid profile list.")
+        profiles = [
+            normalize_profile(raw[index] if index < len(raw) else {}, index + 1)
+            for index in range(PROFILE_COUNT)
+        ]
+        active = int(data.get("active_profile", 0))
+        if not 0 <= active < PROFILE_COUNT:
+            active = 0
+        return {"active_profile": active, "profiles": profiles}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"active_profile": 0, "profiles": default_profiles()}
+
+
+def save_store(data: dict[str, Any], path: Path | None = None) -> Path:
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = data.get("profiles", [])
+    profiles = [
+        normalize_profile(raw[index] if index < len(raw) else {}, index + 1)
+        for index in range(PROFILE_COUNT)
+    ]
+    active = int(data.get("active_profile", 0))
+    if not 0 <= active < PROFILE_COUNT:
+        active = 0
+    payload = {"store_version": STORE_VERSION, "active_profile": active, "profiles": profiles}
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(target)
+    return target

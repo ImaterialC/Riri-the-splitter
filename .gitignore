@@ -1,0 +1,5 @@
+.riri_output/
+.ai_code_splitter/
+__pycache__/
+*.py[cod]
+.pytest_cache/

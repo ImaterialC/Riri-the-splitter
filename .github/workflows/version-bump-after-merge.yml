@@ -1,0 +1,83 @@
+name: Increment patch version after merged PR
+
+on:
+  pull_request:
+    branches: ["main"]
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  bump-patch:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure release commit identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Increment patch exactly once for this PR
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 10); do
+            git fetch origin main
+            git checkout -B main origin/main
+
+            if grep -Eq "^$PR_NUMBER[[:space:]]" .github/version-bumps.log; then
+              echo "PR #$PR_NUMBER already has a recorded version increment."
+              exit 0
+            fi
+
+            old_version=$(python -c "from riri_version import VERSION; print(VERSION)")
+            new_version=$(python -c "from riri_version import VERSION, bump_patch; print(bump_patch(VERSION))")
+
+            OLD_VERSION="$old_version" NEW_VERSION="$new_version" python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("riri_version.py")
+          source = path.read_text(encoding="utf-8")
+          replacement = f'VERSION = "{os.environ["NEW_VERSION"]}"'
+          updated, count = re.subn(
+              r'^VERSION = "[0-9]+\.[0-9]+\.[0-9]+"$',
+              replacement,
+              source,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Could not find exactly one canonical VERSION assignment.")
+          path.write_text(updated, encoding="utf-8")
+          PY
+
+            printf '%s %s %s %s\n' "$PR_NUMBER" "$old_version" "$new_version" "$MERGE_SHA" >> .github/version-bumps.log
+            git add riri_version.py .github/version-bumps.log
+            git commit -m "chore(release): bump patch to $new_version after PR #$PR_NUMBER"
+
+            if git push origin HEAD:main; then
+              echo "PR #$PR_NUMBER advanced application version $old_version -> $new_version."
+              exit 0
+            fi
+
+            echo "Push race or protected-branch rejection on attempt $attempt; refreshing main."
+            git reset --hard
+            sleep "$attempt"
+          done
+
+          echo "Unable to push the patch-version update after 10 attempts."
+          echo "Check GitHub Actions write permission and main branch protection."
+          exit 1
