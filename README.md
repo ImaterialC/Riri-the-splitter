@@ -1,6 +1,6 @@
 # Riri Splitter v4
 
-> **For every AI contributor:** begin with [docs/AI_HANDOFF.md](docs/AI_HANDOFF.md). Then read [V1 vs V4 Output Research](docs/V1_V4_OUTPUT_RESEARCH.md) and execute the checked sequence in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md). These documents are the repository's handoff and source of truth; do not depend on chat history.
+> **For every AI contributor:** begin with [docs/AI_HANDOFF.md](docs/AI_HANDOFF.md). Then read [V1 vs V4 Output Research](docs/V1_V4_OUTPUT_RESEARCH.md), [Feedback_v4 Review](docs/FEEDBACK_V4_REVIEW.md), and execute the checked sequence in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md). These documents are the repository's handoff and source of truth; do not depend on chat history.
 
 Riri turns large source files and project folders into structure-aware parts for AI-assisted development. The application version uses `x.y.z` format. The initial v4 PR advanced `4.0.0` to `4.0.1`; each subsequent merged PR advances the patch once.
 
