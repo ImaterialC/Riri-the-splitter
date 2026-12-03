@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import ast
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import riri_engine
+from riri_estimator import estimate_source
+from riri_profiles import load_store
+
+
+class StartupAndFilesystemSafetyTests(unittest.TestCase):
+    def test_gui_does_not_eagerly_import_engine_or_estimator(self) -> None:
+        gui_path = Path(__file__).resolve().parents[1] / "riri_gui.py"
+        module = ast.parse(gui_path.read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        for node in module.body:
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+
+        self.assertNotIn("riri_engine", imported)
+        self.assertNotIn("riri_estimator", imported)
+        self.assertIn("riri_extensions", imported)
+
+    def test_missing_profile_store_is_first_run_and_writable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            store = load_store(Path(folder) / "profiles.json")
+        self.assertTrue(store["_store_writable"])
+        self.assertEqual(store["_store_error"], "")
+        self.assertEqual(len(store["profiles"]), 5)
+
+    def test_malformed_profile_store_is_read_only_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profiles.json"
+            original = b'{"store_version": 1, "profiles": [broken'
+            path.write_bytes(original)
+
+            store = load_store(path)
+
+            self.assertFalse(store["_store_writable"])
+            self.assertIn("invalid or unsupported", store["_store_error"])
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(len(store["profiles"]), 5)
+
+    def test_unsupported_profile_schema_is_read_only_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profiles.json"
+            original = b'{"store_version": 999, "profiles": []}'
+            path.write_bytes(original)
+
+            store = load_store(path)
+
+            self.assertFalse(store["_store_writable"])
+            self.assertIn("Unsupported profile store", store["_store_error"])
+            self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO special files are only available on Unix")
+    def test_scanner_excludes_fifo_even_when_extension_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            regular = root / "valid.py"
+            regular.write_text("value = 1\n", encoding="utf-8")
+            fifo = root / "named-pipe.py"
+            os.mkfifo(fifo)
+
+            files, _report = riri_engine.scan_source_files(
+                root, None, recursive=True, extensions={".py"}, filter_extensions=True,
+            )
+
+            self.assertEqual(files, [regular])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO special files are only available on Unix")
+    def test_direct_fifo_input_is_rejected_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            fifo = Path(folder) / "named-pipe.py"
+            os.mkfifo(fifo)
+
+            result = riri_engine.split_one(
+                fifo, Path(folder) / "output", Path(folder),
+                SimpleNamespace(max_file_mb=128),
+            )
+
+            self.assertEqual(result["status"], "skipped")
+            self.assertEqual(result["reason"], "not a regular file")
+
+    def test_explicit_utf16_without_bom_splits_and_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "utf16.txt"
+            output = root / "output"
+            original = "".join(f"line_{index} = {index}\n" for index in range(40)).encode("utf-16-le")
+            source.write_bytes(original)
+
+            self.assertFalse(riri_engine._is_binary(original, "utf-16-le"))
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--encoding", "utf-16-le",
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+
+            self.assertEqual(code, 0)
+            part_dir = output / "utf16_part"
+            self.assertTrue(part_dir.is_dir())
+            parts = sorted(part_dir.glob("*.txt"))
+            self.assertGreater(len(parts), 1)
+            self.assertEqual(b"".join(path.read_bytes() for path in parts), original)
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_estimator_accepts_explicit_utf16_without_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "utf16.txt"
+            source.write_bytes("".join(f"line_{index} = {index}\n" for index in range(20)).encode("utf-16-le"))
+            settings = {
+                "extensions": ".txt",
+                "filter_extensions": True,
+                "include_subfolders": True,
+                "extended_context": False,
+                "ignore_patterns": "",
+                "max_file_mb": 128,
+                "max_lines": 6,
+                "max_bytes_kb": 64,
+                "max_tokens": 9000,
+                "threshold_lines": 1,
+                "threshold_bytes_kb": 0,
+                "target_parts": 4,
+                "strategy": "max_budget",
+                "include_sensitive": False,
+                "encoding": "utf-16-le",
+                "context_lines": 0,
+            }
+
+            result = estimate_source(source, root / "output", settings)
+
+            self.assertEqual(result["files"], 1)
+            self.assertGreater(result["tokens"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
