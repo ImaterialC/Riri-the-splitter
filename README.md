@@ -22,11 +22,22 @@ Folder sources expose **Include subfolders** and **Target extensions** beside th
 
 ## Output destination
 
-The Output field selects the destination parent. **Use subfolder** appends the named folder (default `part`); when unchecked, Riri writes directly into the selected Output folder. Turning it off does not disable Split. For a single-file source, direct output beside that file is supported; folder scans still require an output folder separate from the source folder. **Open Folder** opens the effective output folder, or its selected parent before the subfolder has been created. Paths are normalized to the host operating system's native separator.
+The Output field selects the **parent directory** for generated results. For each eligible source file, Riri creates a separate folder named from the source stem plus `_part`, without copying the source extension into the folder name. For example:
 
-Two independent options control folder output:
-- **Group multi-file results in subpart** (default on): folder scans with more than one candidate file place each source's `.parts` directory beneath `subpart/`. Turn it off to place those directories directly beneath Output. This does not change the separate `part/` Use subfolder setting.
-- **Create optional .gitignore** (default off): create a `.gitignore` containing `*.parts/` so Git ignores generated part directories. This is only a Git convenience, not required by Riri. An existing `.gitignore` is always preserved and never overwritten.
+```text
+Source : D:\\Project\\Monolit.py
+Output : D:\\Project\\
+
+Result : D:\\Project\\Monolit_part\\
+```
+
+The source chunks inside that folder retain the original source extension (for example, `.py`); the directory itself has no extension-like suffix. **Use subfolder** optionally adds the named container (default `part`) before the per-source folders. When unchecked, per-source `*_part/` folders are written directly under the selected Output parent. Turning it off does not disable Split.
+
+The same Output-parent rule applies to a single file and a folder scan. The selected Output may be the source folder itself, its parent, or another existing directory. Riri skips its verified generated `*_part/` folders and its own root metadata during later scans, so output placement does not depend on whether the source is a file or folder. **Open Folder** opens the effective Output parent, or the selected parent before an optional container has been created. Paths are normalized to the host operating system's native separator.
+
+Two independent options control multi-file folder output:
+- **Group multi-file results in subpart** (default on): folder scans with more than one candidate file place each source's `*_part/` directory beneath `subpart/`. Turn it off to place those directories directly beneath the effective Output parent. This does not change the separate **Use subfolder** option.
+- **Create optional .gitignore** (default off): create a `.gitignore` containing `*_part/` and a legacy `*.parts/` rule so Git ignores current and older Riri result folders. This is only a Git convenience, not required by Riri. An existing `.gitignore` is always preserved and never overwritten.
 
 ## Choose the generated context level
 
@@ -34,32 +45,32 @@ The profile-persisted checkbox **Generate extended AI context (V4)** controls op
 
 ### Off — compact V1-style index
 
-For one source file, the output root contains its ownership marker and one per-source `.parts` directory. With **Use subfolder** enabled, this example is under `output/part/`; with it disabled, it is directly under `output/`:
+For one source file, the output parent contains its ownership marker and one per-source `<source-stem>_part/` directory. With **Use subfolder** enabled, this example is under `output/part/`; with it disabled, it is directly under `output/`:
 
 ~~~text
 output/
 ├── .ai-code-splitter-root.json
-└── misora.py.parts/
+└── misora_part/
     ├── misora_part_001_....py
     ├── misora_part_002_....py
     └── INDEX.md
 ~~~
 
-For a folder scan with more than one candidate source file, the per-source directories are grouped under `subpart/` when **Group multi-file results in subpart** is on. When it is off, the same directories are placed directly beneath the output root. In both cases, the project-level index stays at the output root and lists the actual relative paths:
+For a folder scan with more than one candidate source file, the per-source `*_part/` directories are grouped under `subpart/` when **Group multi-file results in subpart** is on. When it is off, the same directories are placed directly beneath the effective output parent. In both cases, the project-level index stays at the output parent and lists the actual relative paths:
 
 ~~~text
 output/
 ├── .ai-code-splitter-root.json
 ├── INDEX.md
 └── subpart/
-    ├── alpha.py.parts/
+    ├── alpha_part/
     │   └── INDEX.md
     └── nested/
-        └── beta.py.parts/
+        └── beta_part/
             └── INDEX.md
 ~~~
 
-There are only two index levels: each `.parts/INDEX.md` is the important source/part map; the output-root `INDEX.md` is a project overview for multi-file folder scans. The `subpart` container itself has no third index.
+There are only two index levels: each `*_part/INDEX.md` is the important source/part map; the output-root `INDEX.md` is a project overview for multi-file folder scans. The `subpart` container itself has no third index. Legacy `*.parts/` outputs remain recognizable to Verify/Join/Clean; new splits use `*_part/`.
 
 `INDEX.md` contains source and per-part full SHA-256 hashes, original line ranges, line counts, bytes, and estimated tokens. A bounded machine-readable integrity block is embedded inside the Markdown index so Verify, Join, caching, stale-output checks, force refresh, and safe Clean continue to work without a separate `manifest.json`.
 
