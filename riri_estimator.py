@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import fnmatch
+import io
 import math
 import os
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -12,20 +14,31 @@ import riri_engine as engine
 SAMPLE_BYTES = 64 * 1024
 
 
-def _decode_sample(raw: bytes, encoding: str) -> str:
-    if raw.startswith(b"\xef\xbb\xbf"):
-        codec = "utf-8-sig"
+def _decode_sample(raw: bytes, encoding: str, path: Path) -> str:
+    # Check UTF-32 before UTF-16 because the little-endian UTF-32 BOM starts
+    # with the UTF-16LE BOM bytes.
+    if raw.startswith(b"\xff\xfe\x00\x00"):
+        payload, codec = raw[4:], "utf-32-le"
+    elif raw.startswith(b"\x00\x00\xfe\xff"):
+        payload, codec = raw[4:], "utf-32-be"
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        payload, codec = raw[3:], "utf-8"
     elif raw.startswith(b"\xff\xfe"):
-        codec = "utf-16-le"
+        payload, codec = raw[2:], "utf-16-le"
     elif raw.startswith(b"\xfe\xff"):
-        codec = "utf-16-be"
+        payload, codec = raw[2:], "utf-16-be"
     else:
+        payload = raw
         codec = encoding if encoding.lower() != "auto" else "utf-8"
+        if encoding.lower() == "auto" and path.suffix.lower() in {".py", ".pyi"}:
+            try:
+                codec, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+            except (SyntaxError, UnicodeDecodeError):
+                codec = "utf-8"
     try:
-        return raw.decode(codec, errors="replace")
-    except LookupError:
-        return raw.decode("utf-8", errors="replace")
-
+        return payload.decode(codec, errors="replace")
+    except (LookupError, UnicodeError):
+        return payload.decode("utf-8", errors="replace")
 
 def estimate_source(source: str | Path, output: str | Path, settings: dict[str, Any]) -> dict[str, Any]:
     source_path = Path(source).expanduser().resolve()
@@ -37,6 +50,8 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     )
     patterns = [item.strip() for item in str(settings.get("ignore_patterns", "")).split(",") if item.strip()]
     max_file_mb = float(settings.get("max_file_mb", 128) or 0)
+    if not math.isfinite(max_file_mb) or max_file_mb < 0:
+        raise ValueError("Maximum file size must be a finite, non-negative number.")
     max_file_bytes = max_file_mb * 1024 * 1024 if max_file_mb > 0 else 0
     paths: list[Path] = []
 
@@ -47,19 +62,24 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             current_path = Path(current)
             kept = []
             for name in directories:
-                child = (current_path / name).resolve()
+                child = current_path / name
+                if child.is_symlink():
+                    continue
                 relative = str(child.relative_to(source_path))
+                child_resolved = child.resolve()
                 ignored = (
                     name in engine.DEFAULT_IGNORED_DIRS
                     or any(fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(relative, pattern) for pattern in patterns)
-                    or child == output_path
-                    or output_path in child.parents
+                    or child_resolved == output_path
+                    or output_path in child_resolved.parents
                 )
                 if not ignored:
                     kept.append(name)
             directories[:] = kept
             for filename in filenames:
                 candidate = current_path / filename
+                if candidate.is_symlink():
+                    continue
                 if candidate.suffix.lower() not in extensions:
                     continue
                 relative = str(candidate.relative_to(source_path))
@@ -109,7 +129,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             skipped_binary += 1
             continue
 
-        sample_text = _decode_sample(sample, str(settings.get("encoding", "auto")))
+        sample_text = _decode_sample(sample, str(settings.get("encoding", "auto")), path)
         files += 1
         total_bytes += size
         lines = max(1, len(engine.physical_lines(sample_text)))
@@ -121,27 +141,38 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
         total_lines += lines
         total_tokens += tokens
 
-        should_split = (
+        should_attempt_split = (
             lines >= threshold_lines
             or size >= threshold_bytes
             or tokens > max_tokens
         )
-        if not should_split:
+        if not should_attempt_split:
             continue
 
-        parts = max(
+        budget_parts = max(
             math.ceil(lines / max_lines),
             math.ceil(size / max_bytes),
             math.ceil(tokens / max_tokens),
         )
+        # The engine keeps a max-budget file intact when it triggers only the
+        # threshold but still fits all three per-part budgets.
         if exact_parts:
-            parts = max(parts, target_parts)
+            parts = target_parts
+        elif budget_parts <= 1:
+            continue
+        else:
+            parts = budget_parts
+
         split_candidates += 1
         split_source_bytes += size
-        total_parts += max(2, parts)
+        total_parts += parts
 
     source_mb = total_bytes / (1024 * 1024)
-    metadata_bytes = total_parts * max(1024, int(settings["context_lines"]) * 160) + files * 12 * 1024
+    metadata_bytes = (
+        total_parts * max(1024, int(settings["context_lines"]) * 160)
+        + split_candidates * 12 * 1024
+        + 4 * 1024
+    )
     output_mb = (split_source_bytes + metadata_bytes) / (1024 * 1024)
     time_min = 0.25 + source_mb * 0.12 + files * 0.002 + total_parts * 0.008
     time_max = max(time_min + 0.4, 0.60 + source_mb * 0.42 + files * 0.008 + total_parts * 0.025)
