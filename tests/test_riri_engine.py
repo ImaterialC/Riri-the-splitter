@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -491,8 +492,14 @@ class EngineWorkflowTests(unittest.TestCase):
                 ])
             self.assertEqual(code, 0)
             contents = log.getvalue()
-            self.assertRegex(contents, r"\[20\d{2}-\d{2}-\d{2}T.*\] \[SPLIT\]")
+            self.assertRegex(contents, r"\[\d{2}:\d{2}:\d{2}\.\d{3}\] \[SPLIT\]")
             self.assertIn("Split run finished in", contents)
+            self.assertIn("Threshold trigger(s):", contents)
+            self.assertIn("Budget lower bounds:", contents)
+            self.assertIn("Main driver:", contents)
+            self.assertIn("Run summary:", contents)
+            self.assertIn("Generated output:", contents)
+            self.assertIn("AI-readable token estimate:", contents)
             self.assertIn("Output inventory:", contents)
             self.assertIn("AI route for large.py", contents)
             self.assertIn("Compare unsplit source", contents)
@@ -673,6 +680,20 @@ class EngineWorkflowTests(unittest.TestCase):
             class_row = next(line for line in index.splitlines() if "`WideClass`" in line)
             self.assertGreater(class_row.count("[P"), 1)
             self.assertIn("Cross-part symbols", index)
+
+    def test_split_diagnostics_distinguish_thresholds_from_budget_drivers(self) -> None:
+        args = argparse.Namespace(
+            threshold_lines=300, threshold_bytes=32 * 1024,
+            max_lines=600, max_bytes=64 * 1024, max_tokens=9000,
+            target_parts=None,
+        )
+        result = riri_engine._split_diagnostics(1800, 192 * 1024, 27000, args)
+        self.assertEqual(len(result["trigger_rules"]), 3)
+        self.assertEqual(result["budget_minimums"]["lines_strict"], 3)
+        self.assertEqual(result["budget_minimums"]["lines_structural"], 3)
+        self.assertEqual(result["budget_minimums"]["size"], 3)
+        self.assertEqual(result["budget_minimums"]["tokens"], 3)
+        self.assertEqual(result["budget_drivers"], ["Lines", "Size", "Tokens"])
 
     def test_log_messages_escape_control_characters(self) -> None:
         output = io.StringIO()

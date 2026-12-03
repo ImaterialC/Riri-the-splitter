@@ -199,3 +199,50 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 - [x] Run compile checks and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15 on Ubuntu and Windows; [PR workflow run #399 passed 8/8 jobs](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47189531658).
 
 **Acceptance:** Estimate and Split enumerate the same source candidates under identical scan settings; a nested output folder cannot hide sibling source folders; incomplete scans are visibly reported; Exact Parts never claims atom feasibility it has not established; project indexes are not overwritten or removed after manual edits; AI token reports accurately label symbol and fallback routes.
+
+
+## Phase 14 — Utility-first compact GUI footprint
+
+- [x] Reduce the default window to `900×460` and the minimum to `820×430`; do not maximize on startup.
+- [x] Remove the repeated in-window brand/version banner; the title bar already identifies Riri.
+- [x] Combine the five profile slots, profile name, and Save action into one toolbar row.
+- [x] Tighten outer and settings spacing while preserving readable labels and the six text-labeled primary actions.
+- [x] Keep Estimate and Log as separate main tabs and retain the dedicated Split / Options configuration tabs.
+- [x] Update README and AI handoff with the compact utility-first layout contract.
+- [ ] Physically inspect the normal and minimum window sizes, profile toolbar, path fields, and tab resizing on Windows 10/11.
+
+**Acceptance:** Riri opens as a compact secondary utility with no oversized blank banner or duplicate branding. All project/profile, path, scan, configuration, estimate, log, and action features remain reachable. Python CI is required; Windows visual verification remains explicitly pending until performed on a real Windows desktop.
+
+
+## Phase 15 — Narrower Options layout and persistent action dock
+
+- [x] Reduce the default window width from 900 px to 760 px and the minimum width from 820 px to 700 px.
+- [x] Bound source/output path, Extensions, Encoding, Ignore Patterns, and output-subfolder entry widths.
+- [x] Remove horizontal expansion weights from Scanning/Safety and Output option groups.
+- [x] Left-align the Output preferences rather than spreading them across equal-width columns.
+- [x] Move the six primary actions out of the Project tab into a root-level dock.
+- [x] Enclose the action row, separator, and Ready/status line in one bottom frame so tab content cannot push buttons below the viewport.
+- [x] Update README and AI handoff with the new width and bottom-dock contract.
+- [ ] Run the full CI matrix on the revised implementation.
+- [ ] Physically inspect normal and minimum widths on Windows 10/11, including Options, path fields, tab changes, and the always-visible action dock.
+
+**Acceptance:** a 760 px utility window has no oversized text inputs or evenly distributed empty space in Options. The six primary actions remain visible and visually grouped with the status line on every main tab. Automated tests and a real Windows visual check are required before merge.
+
+
+## Phase 16 — Compact Estimate and readable operation log
+
+- [x] Keep the screenshot-12 reference default width at 760 px; size fields and table columns to content, not unused space.
+- [x] Align Encoding and Ignore Patterns to identical entry widths.
+- [x] Shorten option and Estimate explanations without dropping their behavior/safety meaning.
+- [x] Make Estimate summary responsive and left-aligned; narrow the default table columns to fit the workspace.
+- [x] Use local `HH:MM:SS.sss` log timestamps with no timezone suffix or GUI source label.
+- [x] Render log line breaks/continuations and remove escaped ANSI sequences.
+- [x] Add Save Log export as UTF-8 text.
+- [x] Report per-file threshold triggers, budget lower bounds/driver, actual part count, source size and estimated tokens.
+- [x] Expand run summary with file counts, parts, source size/tokens, generated output size, AI-readable token total, and machine-only metadata.
+- [x] Launch through `pyw.exe`/`pythonw.exe` and detach the batch wrapper to avoid a persistent console.
+- [x] Add `run_gui.vbs` as a fully hidden entry point so the command window does not flash on GUI launch.
+- [x] Run the full CI matrix: [run #47199863540 passed 8/8 Ubuntu/Windows jobs on Python 3.10, 3.12, 3.13, and 3.15](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47199863540).
+- [ ] Physically verify the Windows GUI/log/launcher.
+
+**Acceptance:** Estimate fits the 760 px reference width with concise aligned information. Logs are readable/exportable and explain every split plus total size/token cost. Launching the GUI leaves only the GUI window open apart from transient launcher startup.

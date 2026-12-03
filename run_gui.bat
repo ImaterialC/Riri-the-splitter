@@ -3,36 +3,22 @@ setlocal
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 
-REM Explorer appends dropped paths as quoted arguments; forward them unchanged to the GUI.
+REM Use a windowed interpreter and detach immediately so Explorer's cmd host closes.
+REM Explorer-dropped paths are forwarded unchanged.
 
 where pyw >nul 2>nul
 if not errorlevel 1 goto use_pyw
 where pythonw >nul 2>nul
 if not errorlevel 1 goto use_pythonw
-echo [INFO] A windowed Python interpreter was not found. Starting with console output.
-where py >nul 2>nul
-if not errorlevel 1 goto use_py_console
-goto use_python_console
+
+REM Never fall back to console python.exe; keep the app single-window.
+powershell -NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('Riri needs pyw.exe or pythonw.exe to launch without a console. Repair or reinstall Python with the windowed interpreter.', 'Riri Splitter') | Out-Null" >nul 2>nul
+exit /b 1
 
 :use_pyw
-pyw -3 "%~dp0riri_gui.py" %*
-set "RC=%ERRORLEVEL%"
-goto finished
+start "" /b pyw -3 "%~dp0riri_gui.py" %*
+exit /b 0
 
 :use_pythonw
-pythonw "%~dp0riri_gui.py" %*
-set "RC=%ERRORLEVEL%"
-goto finished
-
-:use_py_console
-py -3 "%~dp0riri_gui.py" %*
-set "RC=%ERRORLEVEL%"
-goto finished
-
-:use_python_console
-python "%~dp0riri_gui.py" %*
-set "RC=%ERRORLEVEL%"
-
-:finished
-if not "%RC%"=="0" pause
-exit /b %RC%
+start "" /b pythonw "%~dp0riri_gui.py" %*
+exit /b 0

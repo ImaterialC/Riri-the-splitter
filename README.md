@@ -6,13 +6,13 @@ Riri turns large source files and project folders into structure-aware parts for
 
 ## Launch and navigation
 
-- GUI: double-click `run_gui.bat`.
+- GUI: double-click `run_gui.vbs` for a fully hidden launcher (no command window), or `run_gui.bat` for a brief batch startup. Both forward dropped file/folder paths and start through `pyw.exe`/`pythonw.exe`; engine workers use a hidden process window.
 - CLI: double-click `run_cli.bat` for the interactive workflow, or pass command-line options.
 - GUI startup: drag exactly one source file or one project folder onto `run_gui.bat`. While the GUI is open, drop exactly one file or folder anywhere inside its window.
 - The source mode and file/folder count are shown inline beside **Source**. **Subfolders** and **Extensions** remain explicit scan controls, with full explanations in tooltips. Multiple simultaneous drop items are rejected.
 - Every actionable GUI control and primary action button has a tooltip describing its effect and relevant safety considerations. Secondary path/profile controls use compact Unicode/emoji icons (file, folder, output, open, save); the six primary actions remain text-only.
-- The GUI opens as a compact `940×600` window (minimum `820×540`) rather than maximizing. Its main tabs are **Project**, **Estimate**, and **Log**. All project/profile, folder, Split/Options, and action controls live in Project. Clicking **Estimate** opens the Estimate tab; Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output open Log when they start. Projects uses two rows; Project Folders shows source mode/count inline, with shorter **Subfolders** and **Extensions** labels. Exact part count sits beside its strategy. Numeric fields use compact fixed widths rather than stretching across the workspace.
-- Configuration is separated into **Split** and **Options** tabs. Split keeps the strategy, part budgets, thresholds, and context-line settings together; Options has its own full-width workspace for scanning, safety, and output preferences.
+- The GUI opens at `760×460` (minimum `700×430`). Project, Estimate, and Log are the main workspace tabs. Five profile slots, profile name, and Save share one row. Options inputs are bounded and aligned. Estimate uses compact columns sized for the reference width. The six primary actions and Ready/status line share a persistent root-level dock below the tabs.
+- Configuration is separated into **Split** and **Options** tabs. Encoding and Ignore Patterns use matching field widths. Scanning/Safety groups and Output options remain content-sized and left-aligned.
 
 ## Source scan options
 

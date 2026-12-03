@@ -8,8 +8,8 @@
 - Default branch: `main`.
 - **Resolve live GitHub state before every task.** Fetch the current `main` head, inspect open pull requests, and read `riri_version.VERSION`. The branch, PR number, commit, and version recorded in an earlier handoff are historical context, not live instructions.
 - Do not push implementation changes directly to `main`. Keep each change set on a dedicated branch and deliver it through a pull request.
-- Last independently reviewed baseline before the audit-consistency follow-up: `2d9c390bee57a5bdebe72ee6c68cf9c1f3d1789b`, application version `4.0.7` (December 4, 2026). Later merges and the automatic post-merge version workflow supersede this historical baseline.
-- Latest verified baseline CI: [run #396](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47186766531), 8/8 Ubuntu/Windows jobs passed on Python 3.10, 3.12, 3.13, and 3.15. Re-check the current head before relying on this result.
+- Last independently reviewed baseline before the utility-first GUI reduction: `82e1c26300c2ea20fd5f7e922f4535723d1ffb9f`, application version `4.0.8` (December 4, 2026). The compact-window change is being developed on a dedicated branch; re-check live PR and branch state before continuing.
+- Latest verified baseline CI: [push workflow run #47190250737](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47190250737) completed successfully. Windows interactive Tkinter behavior still requires a real desktop check.
 - Windows 10/11 interactive UI verification (Tkinter layout, tooltip focus/click/keyboard behavior, launchers, and Explorer drag-and-drop) still requires a real interactive check; CI compile/tests are not substitutes.
 - Keep code, UI labels, tooltips, tests, and repository documentation in English. User-facing conversation may be Indonesian.
 - Runtime target: Windows 10/11, Python 3.10+, standard library only.
@@ -185,32 +185,35 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Avoid an unbounded estimate table; cap rendered rows and state how many rows are omitted.
 - Tests running on Linux do not prove Tkinter layout, Windows path, `pyw/pythonw`, Explorer drag-and-drop, or Windows filesystem behavior. Do not claim those were physically tested unless they were.
 
-## 7.1 — Compact project-first dashboard
+## 7.1 — Compact utility-first dashboard
 
-The GUI now opens at a compact `940x600` window size with an `820x540` minimum; it no longer requests the Windows `zoomed` state. The main notebook has three pages: **Project**, **Estimate**, and **Log**. Project contains the five project profiles, Project Folders, nested Split / Options settings, and the six primary actions. Clicking Estimate switches to Estimate; Dry Run, Split Now, Verify Parts, Join Parts, and Clean Output switch to Log when their workflows begin. The Projects panel uses two rows: five preset slots on top, then profile name and Save. Project Folders shows source mode/count inline beside Source, removing the dedicated status row; scan scope remains explicit through the shorter Subfolders and Extensions labels. Exact part count sits beside Exact parts per file and is enabled only for that strategy. Numeric settings use compact fixed-width fields (8 characters for budget/threshold values and file-size safety limit; 6 for exact part count), not stretched columns. The nested Split / Options tab container still resizes to the active page's requested height. When a saved profile has an empty extension list, the GUI fills it from `riri_engine.SUPPORTED_EXTENSIONS`; custom lists are preserved per profile.
+Riri is a secondary toolkit, not the user's primary workspace. The reference default width is approximately 760 px (minimum 700 px). Keep text inputs and data columns content-sized; never stretch them merely to fill the window.
 
-The six primary actions (**Estimate**, **Dry Run**, **Split Now**, **Verify Parts**, **Join Parts**, **Clean Output**) remain text-only. Do not replace their labels with icons; immediate recognition is more important than saving a few pixels. Secondary path/profile controls use compact Unicode/emoji icon-only buttons: 📄 selects a source file, 📁 selects a source folder, 📂 selects the output folder, ↗ opens the output folder, and 💾 saves the active profile. Each has a descriptive tooltip; do not remove those tooltips. The icons use Windows' built-in Segoe UI Emoji font and add no third-party assets or runtime dependencies.
+The Project / Estimate / Log notebook occupies the flexible upper region. The six primary actions remain in a persistent root-level bottom dock, outside notebook pages, framed together with the status line. This keeps them visible on every main tab. The dock buttons remain text-labelled; action callbacks and busy-state disabling are unchanged.
 
-Estimate and Log are now independent main tabs. Estimate displays the metrics and per-file projection table. Log contains the read-only process/activity stream. Keep the Estimate and Log pages separate; do not reintroduce the collapsible Details area.
-Configuration now uses a dedicated **Split / Options** tab bar. The Split tab contains strategy, per-part budgets, split thresholds, and context-line settings. The Options tab has its own stable, full-width workspace with separate Scanning, Safety, and Output groups; it does not share horizontal space with Split or resize the Split layout when selected. Keep future non-splitting controls in Options. Do not move required source/output path controls or the six primary actions into either tab.
+In Options, Encoding and Ignore Patterns use the same entry width and align at both edges. Explanations stay concise while retaining effects and safety implications. Keep Scanning/Safety groups at natural width; do not spread checkboxes across empty columns.
 
-The initial dimensions and compact paddings are design defaults, not verified Windows measurements. Physical Windows 10/11 visual checks remain required, especially main-tab switching, nested Split / Options height, the minimum width, and the long prefilled Extensions entry.
+Estimate uses compact headings and responsive, left-aligned summary text. Default table columns fit the 760 px workspace: Source/part 170 px (minimum 125), State 82, Lines 52, Size 65, Tokens 68, Budget 112, Basis 68. The Budget column abbreviates Lines/Size/Tokens; tooltips retain the explanation. The estimate note distinguishes sampled vs full reads, explains the structural part-range allowance, and states that Size/Token caps remain hard.
 
-## 8. Last verified handoff snapshot
+Activity Log uses local clock timestamps only (`HH:MM:SS.sss`), without timezone suffix or GUI source labels. Engine output is rendered as separate readable lines; escaped linebreaks become indented continuations and escaped ANSI sequences are removed. Do not flatten output into a single line. Keep **Save Log** to export the visible stream as UTF-8. Omit routine startup chatter; keep operational warnings and results.
 
-- Snapshot date: December 3, 2026.
-- PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`.
-- PR #2 merged into `main` at merge commit `1a4eedf7d7542bd099c55a53b843f435f5a13a8a`; the post-merge version workflow advanced the app to `4.0.2`.
-- Current `main` baseline: `3541b19d3c339ba2be0661a6493e61dc40230a19`. No follow-up layout changes have been pushed to `main`.
-- Active follow-up PR #3: [Riri Splitter v4: adaptive compact workspace follow-up](https://github.com/ImaterialC/Riri-the-splitter/pull/3), draft, targeting `main`.
-- Current branch: `v4/compact-layout-followup`; PR #3 tracks the live branch head.
-- Current follow-up includes the Project / Estimate / Log UI, compact numeric fields, automatic Extensions defaults, and a CLI help formatting fix: the literal percent in --max-lines help is escaped as %% in source. Regression coverage requests split --help and checks the rendered +10% lines text independent of terminal wrapping. CI matrix includes Python 3.15 to cover the user's runtime.
-- The current head passed compile and the full unittest matrix on Python 3.10, 3.12, 3.13, and 3.15 in [push CI run #365](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153311278) and [PR CI run #366](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47153333701). Windows 10/11 visual inspection remains outstanding.
-- New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
-- Per-source INDEX.md carries a class/function jump map and explicit cross-part mapping in both output modes. Extended context is slimmer: imports and the most informative constructor hints appear once in README_AI.md; function-local assignments are not indexed. New profiles default to 12 neighboring context lines; saved existing values are preserved.
-- docs/FEEDBACK_V4_REVIEW.md records the AI feedback synthesis and the Git line-ending integrity caveat measured in the supplied Misora reference artifacts.
-- Windows 10/11 GUI layout, tooltip focus/click/keyboard behavior, launchers, native paths, and Explorer drag-and-drop have not been physically tested. Do not claim those tests passed.
-- Whether Actions workflow-write settings and main branch protection permit the post-merge bot push remains an administrator verification item.
+Split results identify each file's source lines/bytes/heuristic tokens, threshold rules that triggered splitting, aggregate Lines/Size/Tokens budget lower bounds, the main budget driver, and actual part count. The run summary reports processed/split/cached/kept/skipped/error counts, total parts, source size/lines/tokens, generated output size, AI-readable token estimate (parts + indexes/context), and machine-only metadata separately. Tokens remain heuristic estimates, not exact model tokenizer counts.
+
+The Windows GUI launch path is `run_gui.vbs` → hidden `run_gui.bat` → detached `pyw.exe`/`pythonw.exe`; it forwards Explorer-dropped paths and does not leave a command window open. The `.bat` remains available as a compatibility entry point and detaches its windowed Python process. Neither launcher falls back to console `python.exe`. Engine subprocesses keep using `CREATE_NO_WINDOW` with redirected stdout/stderr. CLI launch remains console-based.
+
+The dimensions and layout defaults are not a substitute for physical Windows verification. Confirm default/minimum widths, Estimate table fit, Options alignment, saved log readability, and the absence of a persistent console window on Windows 10/11.
+
+## 8. Live handoff snapshot — December 4, 2026
+
+- Repository: `ImaterialC/Riri-the-splitter`.
+- Pre-change `main` baseline: `82e1c26300c2ea20fd5f7e922f4535723d1ffb9f`; application version at that baseline: `4.0.8`.
+- Current task branch: `ux/utility-first-compact-window`.
+- Pull request: [#9 — Compact Riri utility, Estimate & Log UX](https://github.com/ImaterialC/Riri-the-splitter/pull/9), open and ready for review, targeting `main`.
+- The implementation tree was consolidated into one review commit; the final handoff snapshot may be a separate documentation-only commit. Resolve the live PR head from GitHub before continuing.
+- PR #9 changes the GUI/engine, log formatter, tests, launcher, and documentation. The UI remains `760×460` (minimum `700×430`), with bounded inputs, compact Estimate columns, a root-level action/status dock, readable/exportable logs, and a no-console VBS launcher.
+- The current compact Estimate/log/launcher revision passed **8/8 jobs** in [run #47200204002](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47200204002): compile and full unittest suite succeeded on Ubuntu and Windows with Python 3.10, 3.12, 3.13, and 3.15. Subsequent changes were documentation/history-only; executable source and tests are unchanged. Interactive Windows visual checks remain outstanding.
+- Latest CI run [#47200204002](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47200204002) passed **8/8 jobs** for the final executable source and tests (Ubuntu/Windows, Python 3.10/3.12/3.13/3.15). Only handoff documentation and commit history changed afterward. Windows 10/11 interactive Tkinter verification remains outstanding: confirm normal/minimum dimensions, profile/path fit, Options alignment, persistent action-dock visibility, tab switching, tooltip interaction, VBS/batch launch, and Explorer drag-and-drop. Do not claim physical verification from CI.
+- `main` has not been modified by this task. No merge has been performed.
 
 ## 9. Required final report
 

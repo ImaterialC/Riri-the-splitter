@@ -41,6 +41,7 @@ from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Optional
 
 from riri_version import VERSION
+from riri_log import timestamp_now
 
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
@@ -92,9 +93,8 @@ def _markdown_cell(value: Any) -> str:
 
 
 def _emit(message: str, level: str = "INFO") -> None:
-    """Write one flushed, timezone-aware log event."""
-    stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-    print(f"[{stamp}] [{level}] {_sanitize_log_text(message)}", flush=True)
+    """Write one flushed local-clock event without redundant timezone metadata."""
+    print(f"[{timestamp_now()}] [{level}] {_sanitize_log_text(message)}", flush=True)
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -1610,6 +1610,50 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         return f"Could not remove stale output: {exc}"
 
 
+def _split_diagnostics(
+    total_lines: int,
+    total_bytes: int,
+    total_tokens: int,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Explain which threshold triggered splitting and which budgets drive its part count."""
+    trigger_rules: list[str] = []
+    if total_lines >= args.threshold_lines:
+        trigger_rules.append(f"Lines {total_lines:,} >= threshold {args.threshold_lines:,}")
+    if total_bytes >= args.threshold_bytes:
+        trigger_rules.append(
+            f"Size {_format_size(total_bytes)} >= threshold {_format_size(args.threshold_bytes)}"
+        )
+    if total_tokens > args.max_tokens:
+        trigger_rules.append(f"Tokens ~{total_tokens:,} > limit {args.max_tokens:,}")
+
+    def minimum_parts(value: int, budget: int) -> int:
+        limit = max(1, int(budget))
+        return max(1, (max(0, value) + limit - 1) // limit)
+
+    strict_lines = minimum_parts(total_lines, args.max_lines)
+    structural_limit = int(args.max_lines)
+    if getattr(args, "target_parts", None) is None:
+        structural_limit += structural_limit * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100
+    structural_lines = minimum_parts(total_lines, structural_limit)
+    size_parts = minimum_parts(total_bytes, args.max_bytes)
+    token_parts = minimum_parts(total_tokens, args.max_tokens)
+    line_driver = strict_lines if getattr(args, "target_parts", None) is not None else structural_lines
+    candidates = {"Lines": line_driver, "Size": size_parts, "Tokens": token_parts}
+    maximum = max(candidates.values())
+    drivers = [name for name, count in candidates.items() if count == maximum]
+    return {
+        "trigger_rules": trigger_rules,
+        "budget_minimums": {
+            "lines_strict": strict_lines,
+            "lines_structural": structural_lines,
+            "size": size_parts,
+            "tokens": token_parts,
+        },
+        "budget_drivers": drivers,
+    }
+
+
 def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
               progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
     started = time.perf_counter()
@@ -1661,6 +1705,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_lines = len(lines)
     total_bytes = len(raw)
     total_tokens = rough_tokens(text)
+    diagnostics = _split_diagnostics(total_lines, total_bytes, total_tokens, args)
     part_dir = _source_part_dir(
         output_root, source, input_root,
         group_parts=bool(getattr(args, "group_parts", False)),
@@ -1689,7 +1734,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     if _part_dir_cache_valid(part_dir, source_sha, config_sig) and not args.force:
         cached_parts = len(load_part_manifest(part_dir).get("parts", []))
         return finish({"status": "cached", "source": str(source), "parts": cached_parts, "output": str(part_dir),
-                       "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens})
+                       "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
+                       **diagnostics})
 
     phase("Parse source structure")
     analysis = analyse_source(text, source)
@@ -1712,7 +1758,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             reason = "Fits configured part budgets; source remains whole."
         return finish({"status": "kept", "source": str(source), "lines": total_lines,
                        "bytes": total_bytes, "estimated_tokens": total_tokens,
-                       "reason": reason + (f"; {stale_note}" if stale_note else "")})
+                       "reason": reason + (f"; {stale_note}" if stale_note else ""),
+                       **diagnostics})
 
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
@@ -1855,7 +1902,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
             "elapsed_seconds": time.perf_counter() - started,
             "parser": analysis.parser, "parse_status": analysis.parse_status,
-            "warnings": sorted(set(warnings))}
+            "warnings": sorted(set(warnings)), **diagnostics}
 
 
 def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
@@ -2676,13 +2723,13 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
 
 def cmd_split(args: argparse.Namespace) -> int:
     run_started = time.perf_counter()
-    wall_started = datetime.now().astimezone()
+    wall_started = datetime.now()
     results: list[dict[str, Any]] = []
     part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
     output_artifacts: list[dict[str, Any]] = []
     root_index_path: Path | None = None
     target = Path(args.target).expanduser().resolve()
-    _emit(f"Split started at {wall_started.isoformat(timespec='seconds')}", "SPLIT")
+    _emit("Split started", "SPLIT")
     if not target.exists():
         _emit(f"Target does not exist: {target}", "ERROR")
         _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
@@ -2760,6 +2807,31 @@ def cmd_split(args: argparse.Namespace) -> int:
             status = str(result.get("status", "unknown")).upper()
             message = result.get("output") or result.get("reason", "")
             _emit(f"{status}: {path} — {message} ({_format_elapsed(result['elapsed_seconds'])})", status)
+            if status in {"SPLIT", "CACHED"}:
+                _emit(
+                    f"Source load: {int(result.get('lines', 0)):,} lines | "
+                    f"{_format_size(int(result.get('bytes', 0)))} | "
+                    f"~{int(result.get('estimated_tokens', 0)):,} heuristic tokens.",
+                    "DETAIL",
+                )
+                trigger_rules = result.get("trigger_rules", [])
+                if trigger_rules:
+                    _emit("Threshold trigger(s): " + " ; ".join(trigger_rules), "RULE")
+                minimums = result.get("budget_minimums", {})
+                if minimums:
+                    drivers = ", ".join(result.get("budget_drivers", [])) or "—"
+                    line_text = (
+                        f"Lines {minimums.get('lines_strict', 1)} strict"
+                        if args.target_parts is not None else
+                        f"Lines {minimums.get('lines_strict', 1)} strict / "
+                        f"{minimums.get('lines_structural', 1)} with structural allowance"
+                    )
+                    _emit(
+                        f"Budget lower bounds: {line_text} | "
+                        f"Size {minimums.get('size', 1)} | Tokens {minimums.get('tokens', 1)}. "
+                        f"Main driver: {drivers}; actual parts: {int(result.get('parts', 0)):,}.",
+                        "DETAIL",
+                    )
             for warning in result.get("warnings", []):
                 _emit(str(warning), "WARN")
         if target.is_dir() and len(files) > 1:
@@ -2800,13 +2872,37 @@ def cmd_split(args: argparse.Namespace) -> int:
         for item in output_artifacts:
             token_text = f"~{int(item['tokens']):,} heuristic tokens" if item.get("tokens") is not None else "machine-only / not for AI reading"
             _emit(f"{item['path']} | {_format_size(int(item['bytes']))} | {item['kind']} | {token_text}", "FILE OUT")
+        total_parts_written = sum(int(item.get("parts", 0)) for item in results)
+        total_source_lines = sum(int(item.get("lines", 0)) for item in results)
+        split_count = sum(1 for item in results if item.get("status") == "split")
+        cached_count = sum(1 for item in results if item.get("status") == "cached")
+        kept_count = sum(1 for item in results if item.get("status") == "kept")
+        skipped_count = sum(1 for item in results if item.get("status") == "skipped")
+        error_count = sum(1 for item in results if item.get("status") == "error")
+        _emit("Run summary:", "RESULT")
         _emit(
-            "Result: " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
-            + f"; parts={sum(int(item.get('parts', 0)) for item in results):,}; source={_format_size(known_source_bytes)} "
-            + f"(~{known_source_tokens:,} estimated tokens); output inventory={_format_size(output_bytes)} "
-            + f"({len(output_artifacts):,} files); source parts=~{part_tokens_total:,} tokens; "
-            + f"AI-facing Markdown=~{markdown_tokens_total:,} tokens; all AI-readable output=~{part_tokens_total + markdown_tokens_total:,} tokens; "
-            + f"machine metadata={_format_size(machine_bytes)} (excluded from AI route).",
+            f"Files: {len(results):,} processed | {split_count:,} split | {cached_count:,} cached | "
+            f"{kept_count:,} kept | {skipped_count:,} skipped | {error_count:,} errors.",
+            "RESULT",
+        )
+        _emit(f"Parts written/reused: {total_parts_written:,}", "RESULT")
+        _emit(
+            f"Source: {_format_size(known_source_bytes)} | {total_source_lines:,} lines | "
+            f"~{known_source_tokens:,} heuristic tokens.",
+            "RESULT",
+        )
+        _emit(
+            f"Generated output: {_format_size(output_bytes)} across {len(output_artifacts):,} inventoried files.",
+            "RESULT",
+        )
+        _emit(
+            f"AI-readable token estimate: source parts=~{part_tokens_total:,} + "
+            f"AI-facing Markdown=~{markdown_tokens_total:,}; "
+            f"all AI-readable output=~{part_tokens_total + markdown_tokens_total:,} tokens.",
+            "RESULT",
+        )
+        _emit(
+            f"Machine-only metadata: {_format_size(machine_bytes)}; excluded from routine AI reading.",
             "RESULT",
         )
         root_tokens = 0
