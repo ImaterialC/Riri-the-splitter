@@ -280,7 +280,8 @@ class RiriDashboard:
         self._tip(self.filter_extensions_check, "On: include only the extensions listed in the field. New profiles and older profiles with an empty list are populated automatically from the engine-supported extensions. Off: include all non-binary files.")
         self.extensions_entry = ttk.Entry(box, textvariable=self.extensions, width=22)
         self.extensions_entry.grid(row=0, column=6, sticky="ew", padx=(3, 0), pady=2)
-        self._tip(self.extensions_entry, "Editable comma-separated extension allowlist. Empty saved values are automatically filled with the complete SUPPORTED_EXTENSIONS list from riri_engine. The list is horizontally scrollable; use Ctrl+A to replace it. This field is used only when Extensions is enabled.")
+        self.extensions_entry.bind("<FocusOut>", self._ensure_extensions_default)
+        self._tip(self.extensions_entry, "Editable comma-separated extension allowlist. Empty values restore the complete SUPPORTED_EXTENSIONS list from riri_engine when you leave the field. Use Ctrl+A to replace the list. This field is used only when Extensions is enabled.")
 
         ttk.Label(box, text="Output folder").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
         self.output_entry = ttk.Entry(box, textvariable=self.output, width=30)
@@ -458,6 +459,7 @@ class RiriDashboard:
     def _build_estimate(self, parent: ttk.Frame) -> None:
         box = ttk.LabelFrame(parent, text="Quick Estimate", padding=4)
         box.pack(fill="both", expand=True, padx=3, pady=3)
+        box.rowconfigure(2, weight=1)
         items = [
             ("files", "Supported files", "Files accepted after extension, binary, sensitive-name, and size filters."),
             ("split", "Files to split", "Files expected to receive part output. Exact-part conflicts are called out in the note and detail table."),
@@ -626,7 +628,7 @@ class RiriDashboard:
             "context_lines": self.context_lines.get(),
             "max_file_mb": self.max_file_mb.get(),
             "encoding": self.encoding.get().strip() or "auto",
-            "extensions": self.extensions.get().strip(),
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
             "ignore_patterns": self.ignore_patterns.get().strip(),
             "include_sensitive": bool(self.include_sensitive.get()),
             "force": bool(self.force.get()),
@@ -672,6 +674,10 @@ class RiriDashboard:
         self._update_source_controls()
         if not self.loading_profile and self.output_is_auto:
             self._update_default_output()
+
+    def _ensure_extensions_default(self, _event: Any = None) -> None:
+        if not self.extensions.get().strip():
+            self.extensions.set(DEFAULT_EXTENSIONS_TEXT)
 
     def _normalize_path_field(self, variable: tk.StringVar) -> None:
         raw = variable.get()
@@ -871,7 +877,7 @@ class RiriDashboard:
             "context_lines": integer("Context lines", self.context_lines.get(), 0),
             "max_file_mb": max_mb,
             "encoding": self.encoding.get().strip() or "auto",
-            "extensions": self.extensions.get().strip(),
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
             "ignore_patterns": self.ignore_patterns.get().strip(),
             "include_sensitive": bool(self.include_sensitive.get()),
             "force": bool(self.force.get()),
@@ -927,6 +933,7 @@ class RiriDashboard:
     def _estimate(self) -> None:
         if self.busy:
             return
+        self._select_main_tab("estimate")
         try:
             config = self._read_settings()
         except (ValueError, OSError) as exc:
@@ -939,7 +946,6 @@ class RiriDashboard:
         }
         self._set_busy(True)
         self.status.set("Estimating file and per-part budgets in the background...")
-        self._select_main_tab("estimate")
         self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
 
         def worker() -> None:
