@@ -2,7 +2,7 @@
 
 > **For every AI contributor:** begin with [docs/AI_HANDOFF.md](docs/AI_HANDOFF.md). Then read [V1 vs V4 Output Research](docs/V1_V4_OUTPUT_RESEARCH.md) and execute the checked sequence in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md). These documents are the repository's handoff and source of truth; do not depend on chat history.
 
-Riri turns large source files and project folders into structure-aware parts for AI-assisted development. The application version uses `x.y.z` format. The first PR merged under the patch policy advances `4.0.0` to `4.0.1`; each later merged PR advances patch once.
+Riri turns large source files and project folders into structure-aware parts for AI-assisted development. The application version uses `x.y.z` format. The initial v4 PR advanced `4.0.0` to `4.0.1`; each subsequent merged PR advances the patch once.
 
 ## Launch and navigation
 
@@ -24,6 +24,10 @@ Folder sources expose **Include subfolders** and **Target extensions** beside th
 
 The Output field selects the destination parent. **Use subfolder** appends the named folder (default `part`); when unchecked, Riri writes directly into the selected Output folder. Turning it off does not disable Split. For a single-file source, direct output beside that file is supported; folder scans still require an output folder separate from the source folder. **Open Folder** opens the effective output folder, or its selected parent before the subfolder has been created. Paths are normalized to the host operating system's native separator.
 
+Two independent options control folder output:
+- **Group multi-file results in subpart** (default on): folder scans with more than one candidate file place each source's `.parts` directory beneath `subpart/`. Turn it off to place those directories directly beneath Output. This does not change the separate `part/` Use subfolder setting.
+- **Create optional .gitignore** (default off): create a `.gitignore` containing `*.parts/` so Git ignores generated part directories. This is only a Git convenience, not required by Riri. An existing `.gitignore` is always preserved and never overwritten.
+
 ## Choose the generated context level
 
 The profile-persisted checkbox **Generate extended AI context (V4)** controls optional AI guidance artifacts. It does not change the splitting engine, byte integrity, SHA-256 verification, or availability of Verify/Join/Clean.
@@ -41,7 +45,7 @@ output/
     └── INDEX.md
 ~~~
 
-For a folder scan with more than one candidate source file, the per-source directories are grouped under `subpart/`. The project-level index stays at the output root and lists paths into that group:
+For a folder scan with more than one candidate source file, the per-source directories are grouped under `subpart/` when **Group multi-file results in subpart** is on. When it is off, the same directories are placed directly beneath the output root. In both cases, the project-level index stays at the output root and lists the actual relative paths:
 
 ~~~text
 output/
@@ -59,13 +63,13 @@ There are only two index levels: each `.parts/INDEX.md` is the important source/
 
 `INDEX.md` contains source and per-part full SHA-256 hashes, original line ranges, line counts, bytes, and estimated tokens. A bounded machine-readable integrity block is embedded inside the Markdown index so Verify, Join, caching, stale-output checks, force refresh, and safe Clean continue to work without a separate `manifest.json`.
 
-Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. The root `.ai-code-splitter-root.json` is retained so Clean Output can verify that the selected output root belongs to Riri. Riri no longer creates a `.gitignore`; that file only tells Git to ignore generated output and is not required by splitting, Verify, Join, or Clean. A project-level `INDEX.md` is created only for folder scans with multiple candidate files; a single-file run does not create a redundant root index.
+Compact mode does not create per-part `.context.md` sidecars, `manifest.json`, or `README_AI.md`. The root `.ai-code-splitter-root.json` is retained so Clean Output can verify that the selected output root belongs to Riri. The optional `.gitignore` setting is independent of the output mode and is off by default. A project-level `INDEX.md` is created only for folder scans with multiple candidate files; a single-file run does not create a redundant root index. The per-source compact index includes a searchable class/function map and a cross-part symbol map as well as SHA-256 integrity data.
 
 ### On — extended V4 context pack
 
-Each `.parts` directory contains the byte-exact source part files, one `.context.md` sidecar per part, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. In a multi-file folder scan, these directories sit under `subpart/`; the separate project overview stays at the output root. The sidecars provide structural breadcrumbs and read-only neighboring context; the manifest supports integrity and maintenance operations.
+Each `.parts` directory contains the source part files, concise `.context.md` notes, `manifest.json`, its own `INDEX.md`, and `README_AI.md`. The index includes a full symbol jump map and a separate cross-part symbol map. Imports and constructor attributes are listed once in `README_AI.md`, rather than repeated across every sidecar. Sidecars contain concise scope/call-graph hints and short read-only neighboring excerpts. The machine manifest supports integrity and maintenance operations; AI contributors should not load it for routine navigation. In a multi-file scan, the `subpart/` container is controlled by the separate grouping checkbox.
 
-Existing profiles that predate this checkbox default to Extended V4 mode to preserve their previous behavior.
+Existing profiles that predate the output-mode checkbox default to Extended V4 mode to preserve their previous behavior. Existing profiles also keep the historical grouped multi-file layout; optional Git ignore generation defaults off.
 
 ## Quick Estimate: file and per-part budgets
 
@@ -80,7 +84,7 @@ Estimates use a sample of up to 64 KiB per file. Larger files scale sampled line
 
 ## Project profiles
 
-The GUI provides five independent project profiles. Each stores its own profile name, source and output paths, output-subfolder setting, folder-scan controls, split strategy, exact part count, line/byte/token budgets, thresholds, context lines, maximum file size, encoding, extensions, ignore patterns, sensitive-file option, force-refresh option, and output mode.
+The GUI provides five independent project profiles. Each stores its own profile name, source and output paths, output-subfolder setting, folder-scan controls, whether multi-file results use `subpart/`, optional `.gitignore` generation, split strategy, exact part count, line/byte/token budgets, thresholds, context lines, maximum file size, encoding, extensions, ignore patterns, sensitive-file option, force-refresh option, and output mode.
 
 Switching profiles preserves the current slot and loads the selected slot. Use **Save Profile** to persist the active slot immediately. Profiles are stored in the user configuration directory, outside the source project.
 
@@ -95,7 +99,8 @@ The dashboard provides **Estimate**, **Dry Run**, **Split Now**, **Verify Parts*
 
 ~~~bat
 run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --max-lines 600 --max-bytes 65536 --max-tokens 9000
-run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --compact-output
+run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --compact-output --no-subpart
+run_cli.bat split "D:\Project" -o "D:\ProjectOutput" --create-gitignore
 run_cli.bat split "D:\Project" --parts 4 --dry-run
 run_cli.bat verify "D:\ProjectOutput\main.parts"
 run_cli.bat join "D:\ProjectOutput\main.parts" -o "D:\Temp\main_restored.py"
@@ -114,6 +119,10 @@ Run `run_cli.bat --help` for the complete command list and options. The CLI repo
 Source files are read-only. Generated files are written to the separate output root. Source part files contain original source bytes; context files and metadata are separate. Both output modes retain SHA-256 checks and byte-exact reconstruction.
 
 Sensitive filenames are excluded by default. Enabling **Include sensitive filenames** may copy API keys, tokens, passwords, or other secrets into generated output. Review source candidates and results before sharing or committing them.
+
+### Git line-ending note
+
+Local Split/Verify/Join checks the exact bytes read from the source working file. Git can subsequently normalize text files according to `.gitattributes`. In the supplied V4 reference output, the manifest was generated from a CRLF working copy, while the Reference repository's `.gitattributes` normalizes tracked `.py` files to LF. GitHub therefore stores the source and part blobs with fewer bytes than the CRLF hashes in the generated manifest. A clone of that committed artifact may fail byte-exact Verify/Join even though the source text looks unchanged. For a version-controlled reference pack, split from the same canonical line-ending representation used by Git (LF in that Reference repository), and verify again after staging/checkout. Do not hand-edit published hashes to hide a line-ending mismatch.
 
 ## Version increment workflow
 
