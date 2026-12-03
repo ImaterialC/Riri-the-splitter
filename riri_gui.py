@@ -400,7 +400,7 @@ class RiriDashboard:
         items = [
             ("files", "Supported files", "Files accepted after extension, binary, sensitive-name, and size filters."),
             ("split", "Files to split", "Files expected to receive part output. Exact-part conflicts are called out in the note and detail table."),
-            ("parts", "Estimated parts", "Predicted total part count. Per-file and per-part projections appear in the table below."),
+            ("parts", "Estimated parts range", "Shows a forecast range: lower end allows up to 10% line overshoot only at complete structural boundaries; upper end enforces the strict line target. Byte and token budgets remain hard limits."),
             ("tokens", "Estimated tokens", "Approximate heuristic token count; not an exact count for any AI model tokenizer."),
             ("output", "Approx. output size", "Approximate generated size, including optional context and metadata files for the selected output mode."),
             ("time", "Approx. run time", "Planning range based on sampled bytes, file count, and estimated parts; actual parser and disk time varies."),
@@ -451,7 +451,7 @@ class RiriDashboard:
         self.estimate_tree.tag_configure("part", foreground="#555555")
         self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
         self.estimate_tree.tag_configure("kept", foreground="#666666")
-        self._tip(self.estimate_tree, "Each file row shows the line/size/token minimums and which budget drives the part count. Expand a file row to see balanced per-part estimates; semantic boundaries may differ during splitting.")
+        self._tip(self.estimate_tree, "Each file row shows strict Lines/Size/Tokens minimums and its estimated part-count range. Expand it for conservative per-part projections using the upper end of that range. The lower end assumes a complete structural unit may exceed the line target by up to 10%; byte and token budgets remain hard limits.")
 
 
     def _build_actions(self, parent: ttk.Frame) -> None:
@@ -895,7 +895,14 @@ class RiriDashboard:
     def _show_estimate(self, result: dict[str, Any]) -> None:
         self.metrics["files"].set(f"{result['files']:,}")
         self.metrics["split"].set(f"{result['split_candidates']:,}")
-        self.metrics["parts"].set(f"~{result['parts']:,}")
+        parts_low = int(result.get("parts_min", result["parts"]))
+        parts_high = int(result.get("parts_max", result["parts"]))
+        if parts_low == parts_high:
+            parts_label = f"~{parts_high:,}"
+        else:
+            parts_delta = int(result.get("parts_delta", (parts_high - parts_low + 1) // 2))
+            parts_label = f"~{parts_low:,}–{parts_high:,} (±{parts_delta:,})"
+        self.metrics["parts"].set(parts_label)
         self.metrics["tokens"].set(f"~{result['tokens']:,}")
         self.metrics["output"].set(f"~{result['output_mb']:.2f} MB")
         self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
@@ -905,8 +912,11 @@ class RiriDashboard:
         self.estimate_note.set(
             result.get("sampling_note", "")
             + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
-            + " The budget column shows independent minimum part counts for Lines, Size, and Tokens. "
-            + "Part rows are balanced projections; the actual AST/semantic partition can move boundaries."
+            + f" Estimated parts: {parts_low:,}–{parts_high:,} (±{int(result.get('parts_delta', 0)):,}); "
+            + f"lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit, "
+            + "while upper end enforces the strict line target. Byte and token budgets remain hard limits. "
+            + "The range is a structural scenario, not a statistical confidence interval. "
+            + "Part rows use the conservative upper count; actual AST boundaries can move them."
         )
         if self.estimate_tree is not None:
             for item in self.estimate_tree.get_children(""):
@@ -919,12 +929,20 @@ class RiriDashboard:
                 required = file_item.get("parts_by_budget", {})
                 driver = ", ".join(file_item.get("part_count_drivers", [])) or "—"
                 estimate_basis = "64 KiB sample" if file_item.get("sampled") else "Whole file"
+                file_parts_min = int(file_item.get("estimated_parts_min", 0))
+                file_parts_max = int(file_item.get("estimated_parts_max", 0))
+                if file_parts_max:
+                    part_range = f" · {file_parts_min}–{file_parts_max} parts"
+                    if file_parts_min != file_parts_max:
+                        part_range += f" (±{int(file_item.get('estimated_parts_delta', 0))})"
+                else:
+                    part_range = ""
                 parent = self.estimate_tree.insert(
                     "",
                     "end",
                     text=file_item.get("source", ""),
                     values=(
-                        file_item.get("status", "").upper(),
+                        file_item.get("status", "").upper() + part_range,
                         f"{file_item.get('lines', 0):,}",
                         f"{file_item.get('bytes', 0):,}",
                         f"~{file_item.get('tokens', 0):,}",
@@ -947,7 +965,7 @@ class RiriDashboard:
                             f"{part['bytes']:,}",
                             f"~{part['tokens']:,}",
                             f"{part['utilization']:.0%} · {part['limiting_budget']}",
-                            "Balanced projection",
+                            "Conservative upper projection",
                         ),
                         tags=("part",),
                     )
