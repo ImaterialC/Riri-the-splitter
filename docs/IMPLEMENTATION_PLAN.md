@@ -153,6 +153,15 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 **Acceptance:** with a 600-line target, a complete structural span may reach 660 lines only when byte/token budgets fit and the chosen segment starts and ends at a structure-aware boundary. A 632-line complete function should remain intact in Maximum budgets mode when the surrounding partition permits; a 1,500-line function still requires internal splitting. Quick Estimate reports the strict-to-tolerant part-count range (including ±), while Exact parts never exceeds the configured line cap.
 
 
+## Phase 12 — CLI help formatting and Python 3.15 compatibility
+
+- [x] Escape the literal percentage sign in the --max-lines argparse help text (%% in the source renders as %).
+- [x] Add a regression test that invokes split --help and asserts the +10% lines text renders successfully.
+- [x] Extend the CI version matrix to include Python 3.15, matching the user's runtime.
+- [ ] Run compile and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15.
+
+**Acceptance:** building the parser and requesting split help must succeed on every supported CI version, and the displayed help must contain a literal percent sign.
+
 ## Phase 11 — Compact project-first dashboard
 
 - [x] Open the GUI in a compact `940×600` window instead of maximizing; retain an `820×540` minimum and reduce widget padding/field widths throughout the workspace.
