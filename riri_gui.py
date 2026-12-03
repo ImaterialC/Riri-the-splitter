@@ -433,7 +433,7 @@ class RiriDashboard:
             "lines": ("Lines", 75),
             "bytes": ("Size", 90),
             "tokens": ("Est. tokens", 95),
-            "limit": ("Limiting budget / use", 180),
+            "limit": ("Strict / tolerant minimums", 205),
             "confidence": ("Estimate basis", 190),
         }
         for key, (heading, width) in headings.items():
@@ -451,7 +451,7 @@ class RiriDashboard:
         self.estimate_tree.tag_configure("part", foreground="#555555")
         self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
         self.estimate_tree.tag_configure("kept", foreground="#666666")
-        self._tip(self.estimate_tree, "Each file row shows strict Lines/Size/Tokens minimums and its estimated part-count range. Expand it for conservative per-part projections using the upper end of that range. The lower end assumes a complete structural unit may exceed the line target by up to 10%; byte and token budgets remain hard limits.")
+        self._tip(self.estimate_tree, "Each file row shows strict/tolerant Lines minimums, then hard Size and Token minimums. For example L 41/38 means 41 parts at the strict line target or 38 under the 10% structural allowance. Expand it for conservative per-part projections using the upper range. Exact-parts mode remains strict.")
 
 
     def _build_actions(self, parent: ttk.Frame) -> None:
@@ -913,8 +913,10 @@ class RiriDashboard:
             result.get("sampling_note", "")
             + f" Exact-part conflicts: {infeasible}. Files omitted by safety/size filters: {skipped}."
             + f" Estimated parts: {parts_low:,}–{parts_high:,} (±{int(result.get('parts_delta', 0)):,}); "
-            + f"lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit, "
-            + "while upper end enforces the strict line target. Byte and token budgets remain hard limits. "
+            + f"Line target {int(result.get('max_lines', 0)):,}; structural ceiling "
+            + f"{int(result.get('soft_max_lines', 0)):,} (+{int(result.get('line_overshoot_lines', 0)):,}). "
+            + f"Lower end assumes up to {int(result.get('line_overshoot_percent', 10))}% extra Lines only for a complete structural unit; "
+            + "upper end enforces the strict line target. Byte and token budgets remain hard limits. "
             + "The range is a structural scenario, not a statistical confidence interval. "
             + "Part rows use the conservative upper count; actual AST boundaries can move them."
         )
@@ -928,6 +930,7 @@ class RiriDashboard:
                     break
                 required = file_item.get("parts_by_budget", {})
                 driver = ", ".join(file_item.get("part_count_drivers", [])) or "—"
+                tolerant = file_item.get("parts_by_tolerance", {})
                 estimate_basis = "64 KiB sample" if file_item.get("sampled") else "Whole file"
                 file_parts_min = int(file_item.get("estimated_parts_min", 0))
                 file_parts_max = int(file_item.get("estimated_parts_max", 0))
@@ -946,7 +949,8 @@ class RiriDashboard:
                         f"{file_item.get('lines', 0):,}",
                         f"{file_item.get('bytes', 0):,}",
                         f"~{file_item.get('tokens', 0):,}",
-                        f"Lines {required.get('lines', 1)} / Size {required.get('size', 1)} / Tokens {required.get('tokens', 1)} · {driver}",
+                        f"L {required.get('lines', 1)}/{tolerant.get('lines', 1)} · "
+                        f"S {required.get('size', 1)} · T {required.get('tokens', 1)} · {driver}",
                         estimate_basis,
                     ),
                     tags=("infeasible",) if file_item.get("status") == "infeasible" else (("kept",) if file_item.get("status") == "kept" else ("file",)),
