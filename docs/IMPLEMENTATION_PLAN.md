@@ -16,7 +16,7 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 - [ ] Add one canonical `x.y.z` version module initialized to `4.0.0`.
 - [x] Import the canonical version in the engine and GUI; remove hard-coded version strings.
-- [ ] Display the full version in the GUI and CLI.
+- [x] Display the full version in the GUI and CLI.
 - [x] Add a GitHub Actions workflow triggered only by a `pull_request: closed` event where `merged == true`.
 - [x] Workflow increments patch by one on current `main`, retries on a concurrent push race, and never increments for unmerged PRs.
 - [x] Add workflow-level safeguards and documentation for default-branch write permission / branch protection.
