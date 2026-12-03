@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
+import math
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -17,6 +18,7 @@ from riri_profiles import PROFILE_COUNT, load_store, save_store
 
 APP_DIR = Path(__file__).resolve().parent
 ENGINE_FILE = APP_DIR / "riri_engine.py"
+MAX_LOG_LINES = 3000
 
 
 class RiriDashboard:
@@ -259,7 +261,10 @@ class RiriDashboard:
 
     def _log(self, text: str) -> None:
         self.log.configure(state="normal")
-        self.log.insert("end", text + "\n")
+        self.log.insert("end", text.rstrip("\n") + "\n")
+        line_count = int(self.log.index("end-1c").split(".")[0])
+        if line_count > MAX_LOG_LINES:
+            self.log.delete("1.0", f"{line_count - MAX_LOG_LINES}.0")
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -270,7 +275,7 @@ class RiriDashboard:
         self.profile_name.set(profile["name"])
         self.source.set(profile["source"])
         self.output.set(profile["output"])
-        self.output_is_auto = not bool(profile["output"])
+        self.output_is_auto = bool(profile["output_is_auto"])
         self.strategy.set(profile["strategy"])
         self.target_parts.set(str(profile["target_parts"]))
         self.max_lines.set(str(profile["max_lines"]))
@@ -299,6 +304,7 @@ class RiriDashboard:
             "name": self.profile_name.get().strip() or f"Project {self.active_profile + 1}",
             "source": self.source.get().strip().strip('"'),
             "output": self.output.get().strip().strip('"'),
+            "output_is_auto": bool(self.output_is_auto),
             "strategy": self.strategy.get() or "max_budget",
             "target_parts": self.target_parts.get(),
             "max_lines": self.max_lines.get(),
@@ -383,7 +389,7 @@ class RiriDashboard:
         if not raw:
             return
         path = Path(raw).expanduser()
-        base = path.parent if path.is_file() or path.suffix else path
+        base = path.parent if path.is_file() else path
         self.updating_output = True
         self.output.set(str(base / ".riri_output"))
         self.updating_output = False
@@ -426,8 +432,8 @@ class RiriDashboard:
             max_mb = float(self.max_file_mb.get())
         except (TypeError, ValueError):
             raise ValueError("Maximum source file size must be a number.") from None
-        if max_mb < 0:
-            raise ValueError("Maximum source file size cannot be negative.")
+        if not math.isfinite(max_mb) or max_mb < 0:
+            raise ValueError("Maximum source file size must be a finite, non-negative number.")
         if 0 < max_mb < 0.01:
             raise ValueError("Maximum source file size must be 0 or at least 0.01 MB.")
 
@@ -618,33 +624,42 @@ class RiriDashboard:
             self._run_engine(["clean", str(folder), "--yes"], "clean")
 
     def _drain_messages(self) -> None:
-        try:
-            while True:
+        log_batch: list[str] = []
+        for _ in range(500):
+            try:
                 kind, payload = self.messages.get_nowait()
-                if kind == "log":
-                    if payload:
-                        self._log(str(payload))
-                elif kind == "estimate_done":
-                    self._set_busy(False)
-                    self._show_estimate(payload)
-                elif kind == "estimate_error":
-                    self._set_busy(False)
-                    self.status.set("Estimate failed.")
-                    messagebox.showerror("Estimate Error", str(payload))
-                elif kind == "process_done":
-                    label, code = payload
-                    self._set_busy(False)
-                    self.status.set(f"{label.title()} finished." if code == 0 else f"{label.title()} returned exit code {code}.")
-                    self._log(f"[{label.upper()}] Exit code: {code}")
-                elif kind == "process_error":
-                    self._set_busy(False)
-                    self.status.set("The operation could not be started.")
-                    messagebox.showerror("Riri Splitter", str(payload))
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            if kind == "log":
+                if payload:
+                    log_batch.append(str(payload))
+            elif kind == "estimate_done":
+                self._set_busy(False)
+                self._show_estimate(payload)
+            elif kind == "estimate_error":
+                self._set_busy(False)
+                self.status.set("Estimate failed.")
+                messagebox.showerror("Estimate Error", str(payload))
+            elif kind == "process_done":
+                label, code = payload
+                self._set_busy(False)
+                self.status.set(f"{label.title()} finished." if code == 0 else f"{label.title()} returned exit code {code}.")
+                log_batch.append(f"[{label.upper()}] Exit code: {code}")
+            elif kind == "process_error":
+                self._set_busy(False)
+                self.status.set("The operation could not be started.")
+                messagebox.showerror("Riri Splitter", str(payload))
+        if log_batch:
+            self._log("\n".join(log_batch))
         self.root.after(100, self._drain_messages)
 
     def _close(self) -> None:
+        if self.busy:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A Riri operation is still running. Wait for it to finish before closing the application.",
+            )
+            return
         try:
             self.profiles[self.active_profile] = self._capture_profile()
             save_store({"active_profile": self.active_profile, "profiles": self.profiles})
