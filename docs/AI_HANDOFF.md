@@ -1,6 +1,6 @@
 # Riri Splitter — AI Handoff and Execution Contract
 
-> **Mandatory entry point for every AI agent continuing this repository.** Read this file first, then read [V1 vs V4 Output Research](V1_V4_OUTPUT_RESEARCH.md), then follow the execution phases below. Do not start by re-reading chat history or guessing the intended behavior.
+> **Mandatory entry point for every AI agent continuing this repository.** Read this file first, then [V1 vs V4 Output Research](V1_V4_OUTPUT_RESEARCH.md), [Feedback_v4 Review](FEEDBACK_V4_REVIEW.md), and the checked [implementation plan](IMPLEMENTATION_PLAN.md). Do not start by re-reading chat history or guessing the intended behavior.
 
 ## 1. Repository state
 
@@ -174,11 +174,12 @@ Work in the order below. Keep each phase reviewable and preserve this document a
 - Snapshot date: December 3, 2026.
 - PR #1 merged at `78979927d8cee69a5ac5e85384c33f7179129a4d`. The canonical application version on `main` is `4.0.1`.
 - PR #2 is open and draft: [Riri Splitter v4: feedback-driven UX and output/navigation polish](https://github.com/ImaterialC/Riri-the-splitter/pull/2).
-- Current branch: `v4/feedback-v4-polish`; known head at this snapshot: `887a8d71f9611d9b3433e3127996f985f22db549`.
-- PR #2 base SHA / main baseline: `b33bd30bfb973bc28fd3925e200ff9413ecea2bd`. This task has not pushed implementation commits to main.
-- CI run [#186](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47099886274) was in progress when this snapshot was written. Re-check its final result before marking automated verification complete.
+- Current branch: `v4/feedback-v4-polish`. The last implementation revision with a successful full CI matrix is `384910aa73f91389ed20ebe4e502fe34f65f6a3a`; later changes up to `0b96a345b9140323c33973e167e1e9977e0ee943` are documentation-only.
+- PR #2 base SHA / main baseline: `b33bd30bfb973bc28fd3925e200ff9413ecea2bd`. This follow-up has not pushed implementation commits to main.
+- CI run [#191](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47100237818) passed the compile and complete unittest matrix on Python 3.10, 3.12, and 3.13. The later documentation snapshot run [#193](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47100320179) also passed on the implementation-identical branch.
 - New settings: multi-file `subpart/` grouping is profile-persisted and defaults on; optional `.gitignore` creation is profile-persisted and defaults off. Existing `.gitignore` files are not overwritten.
-- Per-source INDEX.md now carries a class/function jump map and explicit cross-part mapping. Extended context is slimmer: imports/constructor hints appear once in README_AI.md; function-local assignments are not indexed.
+- Per-source INDEX.md carries a class/function jump map and explicit cross-part mapping in both output modes. Extended context is slimmer: imports and the most informative constructor hints appear once in README_AI.md; function-local assignments are not indexed. New profiles default to 12 neighboring context lines; saved existing values are preserved.
+- docs/FEEDBACK_V4_REVIEW.md records the AI feedback synthesis and the Git line-ending integrity caveat measured in the supplied Misora reference artifacts.
 - Windows 10/11 GUI layout, tooltip focus/click/keyboard behavior, launchers, native paths, and Explorer drag-and-drop have not been physically tested. Do not claim those tests passed.
 - Whether Actions workflow-write settings and main branch protection permit the post-merge bot push remains an administrator verification item.
 
