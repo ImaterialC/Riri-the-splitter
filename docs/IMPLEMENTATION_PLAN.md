@@ -188,14 +188,14 @@ Read [AI_HANDOFF.md](AI_HANDOFF.md) first. This file is the task queue; check an
 
 ## Phase 13 — Audit consistency and safe navigation fixes
 
-- [ ] Use one shared, output-aware scanner for Estimate and Split; exclude the actual nested output path without pruning its ancestor source folders.
-- [ ] Report inaccessible directories/files as an incomplete scan rather than silently presenting a complete result.
-- [ ] Verify Exact Parts atom availability for complete files and mark sampled feasibility as unverified.
-- [ ] Protect project-level indexes with a recorded content hash; refresh or remove only unchanged Riri-owned indexes.
-- [ ] Distinguish symbol-based AI lookup simulation from part-based fallback when no symbols are indexed.
-- [ ] Expand known credential path exclusions to GitHub CLI and Google Cloud configuration files.
-- [ ] Refresh the AI handoff so it instructs contributors to resolve live branch/PR/version state.
-- [ ] Add regression tests for nested output, generated output re-scan, exact atom count, inaccessible paths, credential paths, index preservation, and AI-route fallback.
-- [ ] Run compile checks and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15 on Ubuntu and Windows.
+- [x] Use one shared, output-aware scanner for Estimate and Split; exclude the actual nested output path without pruning its ancestor source folders.
+- [x] Report inaccessible directories/files as an incomplete scan rather than silently presenting a complete result.
+- [x] Verify Exact Parts feasibility with the bounded engine planner for complete files and mark sampled feasibility as unverified.
+- [x] Protect project-level indexes with a recorded content hash; refresh or remove only unchanged Riri-owned indexes.
+- [x] Distinguish symbol-based AI lookup simulation from part-based fallback when no symbols are indexed.
+- [x] Expand known credential path exclusions to GitHub CLI and Google Cloud configuration files.
+- [x] Refresh the AI handoff so it instructs contributors to resolve live branch/PR/version state.
+- [x] Add regression tests for nested output, generated output re-scan, exact atom and indivisible-budget constraints, inaccessible paths, credential paths, index preservation, and AI-route fallback.
+- [x] Run compile checks and the complete test suite on Python 3.10, 3.12, 3.13, and 3.15 on Ubuntu and Windows; [PR workflow run #399 passed 8/8 jobs](https://github.com/ImaterialC/Riri-the-splitter/actions/runs/47189531658).
 
 **Acceptance:** Estimate and Split enumerate the same source candidates under identical scan settings; a nested output folder cannot hide sibling source folders; incomplete scans are visibly reported; Exact Parts never claims atom feasibility it has not established; project indexes are not overwritten or removed after manual edits; AI token reports accurately label symbol and fallback routes.
