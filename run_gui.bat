@@ -3,6 +3,8 @@ setlocal
 chcp 65001 >nul
 set "PYTHONUTF8=1"
 
+REM Explorer appends dropped paths as quoted arguments; forward them unchanged to the GUI.
+
 where pyw >nul 2>nul
 if not errorlevel 1 goto use_pyw
 where pythonw >nul 2>nul
