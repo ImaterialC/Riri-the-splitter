@@ -12,10 +12,10 @@ class EngineWorkflowTests(unittest.TestCase):
         large_function_lines = 632
         trailing_function_lines = 60
         source_text = (
-            "def on_replace_all():\\n"
-            + "    value = 1\\n" * (large_function_lines - 1)
-            + "def trailing_work():\\n"
-            + "    value = 2\\n" * (trailing_function_lines - 1)
+            "def on_replace_all():\n"
+            + "    value = 1\n" * (large_function_lines - 1)
+            + "def trailing_work():\n"
+            + "    value = 2\n" * (trailing_function_lines - 1)
         )
         analysis = riri_engine.analyse_python(source_text)
         atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
@@ -32,10 +32,10 @@ class EngineWorkflowTests(unittest.TestCase):
 
     def test_exact_parts_keep_the_configured_line_limit_strict(self) -> None:
         source_text = (
-            "def on_replace_all():\\n"
-            + "    value = 1\\n" * 631
-            + "def trailing_work():\\n"
-            + "    value = 2\\n" * 59
+            "def on_replace_all():\n"
+            + "    value = 1\n" * 631
+            + "def trailing_work():\n"
+            + "    value = 2\n" * 59
         )
         analysis = riri_engine.analyse_python(source_text)
         atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
