@@ -1502,6 +1502,19 @@ def _source_part_dir_name(
     return f"{stem}_part"
 
 
+def _part_source_filename(source: Path, part_number: int, total_parts: int, start_line: int, end_line: int) -> str:
+    """Build a short, naturally sortable part name with width based on total count."""
+    width = max(1, len(str(max(1, total_parts))))
+    stem = _safe_filename(source.stem, 56)
+    return f"P{part_number:0{width}d}L{start_line}-{end_line}_{stem}{source.suffix}"
+
+
+def _part_context_filename(source: Path, part_number: int, total_parts: int) -> str:
+    width = max(1, len(str(max(1, total_parts))))
+    stem = _safe_filename(source.stem, 56)
+    return f"Q{part_number:0{width}d}_{stem}.context.md"
+
+
 def _source_part_dir(
     output_root: Path,
     source: Path,
@@ -2005,10 +2018,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             start_atom, end_atom = subset[0], subset[-1]
             start_line, start_col = start_atom.line_start, start_atom.col_start
             end_line, end_col = end_atom.line_end, end_atom.col_end
-            part_width = max(1, len(str(len(ranges))))
-            part_stem = _safe_filename(source.stem, 56)
-            rel_part = f"P{part_no:0{part_width}d}L{start_line}-{end_line}_{part_stem}{source.suffix}"
-            ctx_name = f"Q{part_no:0{part_width}d}_{part_stem}.context.md" if extended_output else ""
+            rel_part = _part_source_filename(source, part_no, len(ranges), start_line, end_line)
+            ctx_name = _part_context_filename(source, part_no, len(ranges)) if extended_output else ""
             symbols_here = [s.qualified_name for s in _symbols_for_part(analysis.symbols, start_line, end_line)]
             scopes_here = _scope_names_for_line(analysis.scopes, start_line)
             byte_start = start_atom.source_byte_start
