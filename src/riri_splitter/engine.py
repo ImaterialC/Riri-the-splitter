@@ -1496,7 +1496,9 @@ def _source_part_dir_name(
     else:
         stem = _safe_filename(stem, 88)
     if sequence > 1:
-        stem = f"{_safe_filename(stem, max(1, 88 - len(str(sequence)) - 1))}_{sequence}"
+        # Keep any duplicate-source hash intact; the extra sequence remains
+        # comfortably within ordinary filesystem component limits.
+        stem = f"{stem}_{sequence}"
     return f"{stem}_part"
 
 
