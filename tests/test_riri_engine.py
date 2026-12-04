@@ -542,7 +542,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse((part_dir / "manifest.json").exists())
             self.assertFalse((part_dir / "README_AI.md").exists())
             integrity_path = part_dir / riri_engine.COMPACT_METADATA
-            self.assertFalse(integrity_path.exists())
+            self.assertTrue(integrity_path.is_file())
             self.assertEqual(list(part_dir.glob("*.context.md")), [])
             part_files = sorted(part_dir.glob("*.py"))
             self.assertGreaterEqual(len(part_files), 2)
@@ -551,13 +551,16 @@ class EngineWorkflowTests(unittest.TestCase):
             index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
             self.assertFalse(manifest["extended_output"])
-            self.assertIn(riri_engine.sha256_bytes(original), index)
+            compact_integrity = integrity_path.read_text(encoding="utf-8")
+            self.assertIn(riri_engine.sha256_bytes(original), compact_integrity)
+            self.assertNotIn(riri_engine.sha256_bytes(original), index)
             self.assertIn("## Symbols", index)
             self.assertIn("item_0", index)
-            self.assertIn(riri_engine.COMPACT_MANIFEST_START, index)
-            self.assertIn('"symbols":', index)
+            self.assertNotIn(riri_engine.COMPACT_MANIFEST_START, index)
+            self.assertIn("Machine integrity data", index)
+            self.assertNotIn('"symbols":', index)
             for item in manifest["parts"]:
-                self.assertIn(item["sha256"], index)
+                self.assertIn(item["sha256"], compact_integrity)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
             restored = base / "restored_compact.py"
@@ -581,7 +584,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse(part_dir.exists())
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
 
-    def test_compact_index_embedded_integrity_rejects_corruption(self) -> None:
+    def test_compact_integrity_file_rejects_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "compact.py"
@@ -597,9 +600,8 @@ class EngineWorkflowTests(unittest.TestCase):
                 0,
             )
             part_dir = next(output.glob("*_part"))
-            index_path = part_dir / "INDEX.md"
-            index_text = index_path.read_text(encoding="utf-8")
-            index_path.write_text(index_text.replace('"source_bytes":', '"source_bytes_broken":', 1), encoding="utf-8")
+            integrity_path = part_dir / riri_engine.COMPACT_METADATA
+            integrity_path.write_text("{broken}\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 riri_engine.load_part_manifest(part_dir)
 
