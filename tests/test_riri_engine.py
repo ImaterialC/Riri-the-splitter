@@ -331,7 +331,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = base / "notes.md"
             output = base / "generated"
             original = "".join(
-                f"## Section {index}\\n\\nContent for section {index}.\\n\\n"
+                f"## Section {index}\n\nContent for section {index}.\n\n"
                 for index in range(24)
             ).encode("utf-8")
             source.write_bytes(original)
