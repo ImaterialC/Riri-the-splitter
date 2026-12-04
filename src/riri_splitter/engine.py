@@ -3144,6 +3144,15 @@ def cmd_split(args: argparse.Namespace) -> int:
         if target.is_dir() and len(files) > 1:
             root_index_path = _write_root_index(output_root, results)
             _emit(f"Project navigation index: {output_display(root_index_path)}", "OUTPUT")
+        # Tell the GUI exactly where the first navigation index lives.
+        successful_outputs = [
+            Path(item["output"]) for item in results
+            if item.get("status") in {"split", "cached"} and item.get("output")
+        ]
+        open_target = output_root
+        if not (target.is_dir() and len(files) > 1) and len(successful_outputs) == 1:
+            open_target = successful_outputs[0]
+        _emit(f"Open folder target: {open_target}", "OPEN")
         for result in results:
             if result.get("status") not in {"split", "cached"} or not result.get("output"):
                 continue
