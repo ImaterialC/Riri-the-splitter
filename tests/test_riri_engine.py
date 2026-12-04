@@ -274,6 +274,10 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(riri_engine.main(args), 0)
             renamed = output / "renamed_output_folder"
             (output / "module_part").rename(renamed)
+            with patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1):
+                valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
+                self.assertFalse(valid)
+                self.assertIn("safety limit", detail)
             manual = renamed / "manual-note.txt"
             manual.write_text("purge requires explicit confirmation", encoding="utf-8")
 
@@ -286,10 +290,6 @@ class EngineWorkflowTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
-            with patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1):
-                valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
-                self.assertFalse(valid)
-                self.assertIn("safety limit", detail)
             source.write_text(original + "new_value = 100\n", encoding="utf-8")
             with contextlib.redirect_stdout(log := io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)
