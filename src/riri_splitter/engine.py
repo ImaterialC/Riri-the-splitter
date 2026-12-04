@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import ast
 import fnmatch
 import hashlib
