@@ -199,7 +199,7 @@ class EngineWorkflowTests(unittest.TestCase):
             sentinel = foreign / "notes.txt"
             sentinel.write_text("user-owned content", encoding="utf-8")
             source.write_text(
-                "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24)),
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
                 encoding="utf-8",
             )
 
@@ -223,7 +223,7 @@ class EngineWorkflowTests(unittest.TestCase):
             base = Path(folder)
             source = base / "module.py"
             output = base / "generated"
-            original = "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24))
+            original = "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24))
             source.write_text(original, encoding="utf-8")
             args = [
                 "split", str(source), "--output", str(output),
@@ -236,7 +236,7 @@ class EngineWorkflowTests(unittest.TestCase):
             previous_parts = sorted(previous.glob("P*.py"))
             previous_bytes = b"".join(path.read_bytes() for path in previous_parts)
 
-            source.write_text(original + "new_value = 123\\n", encoding="utf-8")
+            source.write_text(original + "new_value = 123\n", encoding="utf-8")
             self.assertEqual(riri_engine.main(args), 0)
             fresh = output / "module_2_part"
             self.assertTrue(previous.is_dir())
