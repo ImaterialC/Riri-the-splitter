@@ -2027,13 +2027,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_bytes = len(raw)
     total_tokens = rough_tokens(text)
     diagnostics = _split_diagnostics(total_lines, total_bytes, total_tokens, args)
-    part_dir = _source_part_dir(
-        output_root, source, input_root,
-        group_parts=bool(getattr(args, "group_parts", False)),
-        duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
-        force=bool(getattr(args, "force", False)),
-    )
     try:
+        part_dir = _source_part_dir(
+            output_root, source, input_root,
+            group_parts=bool(getattr(args, "group_parts", False)),
+            duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+            force=bool(getattr(args, "force", False)),
+        )
         _assert_no_output_reparse_points(output_root, part_dir.parent)
     except (OSError, RuntimeError) as exc:
         return finish({
@@ -3123,6 +3123,8 @@ def cmd_split(args: argparse.Namespace) -> int:
         "CONFIG",
     )
     try:
+        if output_root.is_symlink() or _is_junction(output_root):
+            raise RuntimeError(f"Refusing a symbolic-link/junction output root: {output_root}")
         _emit(f"Starting target scan: {target.name or target}", "SCAN")
         scan_report: dict[str, Any] = {}
         files, input_root = collect_targets(

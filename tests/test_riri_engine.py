@@ -224,7 +224,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = base / "module.py"
             output = base / "generated"
             source.write_text(
-                "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24)),
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
                 encoding="utf-8",
             )
             args = [
@@ -253,7 +253,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source = base / "module.py"
             output = base / "generated"
             original = "".join(
-                f"def item_{index}():\\n    return {index}\\n\\n"
+                f"def item_{index}():\n    return {index}\n\n"
                 for index in range(24)
             )
             source.write_text(original, encoding="utf-8")
@@ -278,7 +278,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
-            source.write_text(original + "new_value = 100\\n", encoding="utf-8")
+            source.write_text(original + "new_value = 100\n", encoding="utf-8")
             with contextlib.redirect_stdout(log := io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)
             self.assertIn("[INTEGRITY FAIL]", log.getvalue())
@@ -337,13 +337,13 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(len(part_dirs), 1)
             self.assertTrue((part_dirs[0] / riri_engine.SOURCE_MANIFEST).is_file())
             self.assertTrue((part_dirs[0] / riri_engine.README_AI).is_file())
+            extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
             self.assertEqual(
                 [item["context_filename"] for item in extended_manifest["parts"]],
                 [Path(item["filename"]).with_suffix(".md").name for item in extended_manifest["parts"]],
             )
             for item in extended_manifest["parts"]:
                 self.assertTrue((part_dirs[0] / item["context_filename"]).is_file())
-            extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
             source_index_path = self._source_index_file(part_dirs[0])
             extended_index = source_index_path.read_text(encoding="utf-8")
             extended_machine_manifest = (part_dirs[0] / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
@@ -516,7 +516,11 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("import math", readme)
             self.assertTrue(any(symbol["qualified_name"] == "long_work" for symbol in manifest["symbols"]))
             self.assertFalse(any("local_value" in symbol["qualified_name"] for symbol in manifest["symbols"]))
-            context_files = list(part_dir.glob("*.context.md"))
+            context_files = [
+                part_dir / item["context_filename"]
+                for item in manifest["parts"]
+                if item.get("context_filename")
+            ]
             self.assertGreater(len(context_files), 1)
             self.assertTrue(all("Imports found in source" not in path.read_text(encoding="utf-8") for path in context_files))
             self.assertTrue(all("long_work.local_value" not in path.read_text(encoding="utf-8") for path in context_files))
@@ -965,11 +969,18 @@ class EngineWorkflowTests(unittest.TestCase):
                     if extended:
                         self.assertTrue((part_dir / riri_engine.SOURCE_MANIFEST).is_file())
                         self.assertTrue((part_dir / riri_engine.README_AI).is_file())
-                        self.assertGreaterEqual(len(list(part_dir.glob("*.context.md"))), 2)
+                        self.assertGreaterEqual(
+                            len([item for item in manifest["parts"] if item.get("context_filename")]),
+                            2,
+                        )
+                        self.assertTrue(all(
+                            (part_dir / item["context_filename"]).is_file()
+                            for item in manifest["parts"]
+                        ))
                     else:
                         self.assertFalse((part_dir / riri_engine.SOURCE_MANIFEST).exists())
                         self.assertFalse((part_dir / riri_engine.README_AI).exists())
-                        self.assertEqual(list(part_dir.glob("*.context.md")), [])
+                        self.assertTrue(all(not item.get("context_filename") for item in manifest["parts"]))
                     self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
 
