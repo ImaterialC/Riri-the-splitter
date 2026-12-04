@@ -3850,7 +3850,16 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
 
 
 def _safe_manifest_filename(value: Any) -> str:
-    if not isinstance(value, str) or not value or Path(value).name != value or "/" in value or "\\" in value:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or "\x00" in value
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or Path(value).name != value
+        or "/" in value
+        or "\\" in value
+    ):
         raise RuntimeError(f"Unsafe filename in manifest: {value!r}")
     return value
 

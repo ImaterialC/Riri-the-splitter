@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import tempfile
 import unittest
@@ -211,6 +212,37 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
 
             self.assertEqual(clean_code, 1)
             self.assertEqual(sentinel.read_bytes(), original)
+
+    def test_clean_preserves_part_with_nul_manifest_filename_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "module.py"
+            source.write_text(
+                "".join(f"value_{index} = {index}\n" for index in range(40)),
+                encoding="utf-8",
+            )
+            output = root / "output"
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+
+            part_dir = output / "module_part"
+            manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["parts"][0]["filename"] = "bad\x00name.py"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            clean_code = riri_engine.cmd_clean(SimpleNamespace(
+                output_root=str(output), delete_modified=False, yes=True,
+            ))
+
+            self.assertEqual(clean_code, 0)
+            self.assertTrue(part_dir.is_dir(), "invalid metadata must never authorize deletion")
+
 
     def test_explicit_utf16_without_bom_splits_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
