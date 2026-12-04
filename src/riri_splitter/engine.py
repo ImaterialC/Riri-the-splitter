@@ -1216,7 +1216,7 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
         "- Previous: " + (f"`{before[-1].qualified_name}` (L{before[-1].start_line}–L{before[-1].end_line})" if before else "none"),
         "- Next: " + (f"`{after[0].qualified_name}` (L{after[0].start_line}–L{after[0].end_line})" if after else "none"),
         "",
-        "Imports and constructor attributes are listed once in README_AI.md. "
+        "Imports and constructor attributes are listed once in the source-level AI guide. "
         "Do not load every context note or the machine-oriented manifest for routine navigation.",
     ])
     if context_lines > 0:
@@ -2116,7 +2116,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
-        # Compact integrity data is embedded in INDEX.md; no JSON sidecar is emitted.
+        # Compact integrity data is embedded in the ordered source index; no JSON sidecar is emitted.
         phase("Publish verified output directory")
         _replace_owned_directory(stage, part_dir, args.force)
         report(f"[TIME] {phase_name}: {_format_elapsed(time.perf_counter() - phase_started)}")
@@ -2259,6 +2259,7 @@ def _inventory_entry(path: Path, kind: str, tokens: Optional[int] = None) -> dic
 def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     """Compact searchable links from declarations to source parts."""
     parts = manifest.get("parts", [])
+    part_width = max(1, len(str(len(parts))))
     symbols = [item for item in manifest.get("symbols", []) if item.get("kind") in {"class", "function", "async_function"}]
     rows: list[tuple[int, str, int, str, list[dict[str, Any]]]] = []
     for symbol in symbols:
@@ -2274,7 +2275,7 @@ def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     rows.sort(key=lambda item: (item[0], item[1]))
     lines = ["", "## Symbols"]
     for start_line, name, end_line, _kind, matching in rows:
-        links = ",".join(f"[P{int(part['number']):03d}]({part['filename']})" for part in matching)
+        links = ",".join(f"[P{int(part['number']):0{part_width}d}]({part['filename']})" for part in matching)
         lines.append(f"- `{name}` L{start_line}–{end_line}: {links}")
     if not rows:
         lines.append("- No class/function declarations")
@@ -2282,7 +2283,7 @@ def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     lines.extend(["", "## Cross-part symbols"])
     if cross:
         for start_line, name, end_line, _kind, matching in cross:
-            links = ",".join(f"P{int(part['number']):03d}" for part in matching)
+            links = ",".join(f"P{int(part['number']):0{part_width}d}" for part in matching)
             lines.append(f"- `{name}` L{start_line}–{end_line}: {links}")
     else:
         lines.append("- None")
@@ -2486,6 +2487,7 @@ def render_ai_readme(manifest: dict[str, Any]) -> str:
 
 
 def _render_source_index_v2(manifest: dict[str, Any]) -> str:
+    part_width = max(1, len(str(len(manifest.get("parts", [])))))
     lines = [
         f"# Split index — {manifest['source_name']}", "",
         "**Start here first.** Open this index before any numbered source part; use its links to select only relevant fragments.", "",
@@ -2500,7 +2502,7 @@ def _render_source_index_v2(manifest: dict[str, Any]) -> str:
     for part in manifest["parts"]:
         context = f"[context]({part['context_filename']})" if manifest.get("extended_output", True) else "—"
         lines.append(
-            f"| {part['number']:03d} | [{part['filename']}]({part['filename']}) "
+            f"| {part['number']:0{part_width}d} | [{part['filename']}]({part['filename']}) "
             f"| L{part['start_line']}–L{part['end_line']} "
             f"| {part['raw_bytes']} | {part['est_tokens']} "
             f"| `{part['cut_before']}/` `{part['cut_after']}` | `{part.get('standalone_syntax', 'not_checked')}` | {context} |"
@@ -2548,7 +2550,7 @@ def _compact_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
     minimal = {
         key: manifest[key]
         for key in (
-            "tool_id", "manifest_version", "tool_version", "index_format", "extended_output",
+            "tool_id", "manifest_version", "tool_version", "index_format", "index_filename", "extended_output",
             "created_at", "source_relative_path", "source_name", "source_sha256",
             "source_bytes", "source_lines", "source_estimated_tokens", "encoding",
             "bom_hex", "newline_types", "parser", "parse_status",
@@ -2579,6 +2581,7 @@ def _serialize_compact_metadata(manifest: dict[str, Any]) -> str:
 def _render_compact_source_index_v2(manifest: dict[str, Any]) -> str:
     """Render the AI-facing index and embed compact machine metadata for Join/Verify."""
     tick = chr(96)
+    part_width = max(1, len(str(len(manifest.get("parts", [])))))
     lines = [
         f"# Split index — {manifest['source_name']}", "",
         "**Start here first.** Open this index before any numbered source part; use its links to select only relevant fragments.", "",
@@ -2591,7 +2594,7 @@ def _render_compact_source_index_v2(manifest: dict[str, Any]) -> str:
     ]
     for part in manifest["parts"]:
         lines.append(
-            f"| {part['number']:03d} | [{part['filename']}]({part['filename']}) "
+            f"| {part['number']:0{part_width}d} | [{part['filename']}]({part['filename']}) "
             f"| L{part['start_line']}–L{part['end_line']} | {part['line_count']} "
             f"| {part['raw_bytes']} | {part['est_tokens']} |"
         )
@@ -3711,7 +3714,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--threshold-lines", type=_non_negative_int, default=DEFAULT_THRESHOLD_LINES)
     sp.add_argument("--threshold-bytes", type=_non_negative_int, default=DEFAULT_THRESHOLD_BYTES)
     sp.add_argument("--context-lines", type=_non_negative_int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
-    sp.add_argument("--compact-output", action="store_true", help="Write source parts and an INDEX.md only; omit V4 context sidecars and JSON manifest")
+    sp.add_argument("--compact-output", action="store_true", help="Write ordered source parts and their 0_INDEX_<source>.md; omit V4 context sidecars and JSON manifest")
     sp.add_argument("--no-subpart", action="store_true", help="Place per-source *_part folders directly under the output root instead of grouping multi-file scans under subpart/")
     sp.add_argument("--create-gitignore", action="store_true", help="Create a .gitignore for generated *_part/ folders (and legacy *.parts/); never overwrite an existing file")
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
