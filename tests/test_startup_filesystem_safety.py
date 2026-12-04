@@ -158,6 +158,29 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             self.assertEqual(result["status"], "skipped")
             self.assertEqual(result["reason"], "not a regular file")
 
+    def test_clean_aborts_without_deleting_when_directory_scan_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "output"
+            root.mkdir()
+            riri_engine._ensure_output_root(root)
+            protected = root / "module_part"
+            protected.mkdir()
+            sentinel = protected / "keep.txt"
+            sentinel.write_text("preserve", encoding="utf-8")
+
+            def inaccessible_walk(_root, **kwargs):
+                kwargs["onerror"](PermissionError("simulated clean scan denial"))
+                return
+                yield  # pragma: no cover
+
+            with mock.patch.object(riri_engine.os, "walk", side_effect=inaccessible_walk):
+                code = riri_engine.cmd_clean(SimpleNamespace(
+                    output_root=str(root), delete_modified=False, yes=True,
+                ))
+
+            self.assertEqual(code, 1)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
+
     def test_explicit_utf16_without_bom_splits_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
