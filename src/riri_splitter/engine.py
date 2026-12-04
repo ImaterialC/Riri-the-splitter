@@ -1172,7 +1172,7 @@ def _symbols_for_part(symbols: list[Symbol], start_line: int, end_line: int) -> 
 def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], imports: list[str],
                     atoms: list[Atom], context_lines: int, source_lines: list[str],
                     source_rel: str, source_sha: str) -> str:
-    """Render a concise part note; global imports and constructor hints live in README_AI.md."""
+    """Render a concise part note; shared hints live in the source-level AI guide."""
     declaration_kinds = {"class", "function", "async_function"}
     related = [
         symbol for symbol in _symbols_for_part(symbols, part.start_line, part.end_line)
@@ -1207,7 +1207,7 @@ def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], impor
                 suffix = f" (+{len(symbol.called_by) - len(values)} more)" if len(symbol.called_by) > len(values) else ""
                 lines.append("  - Called by: " + ", ".join(f"`{value}`" for value in values) + suffix)
     else:
-        lines.append("- No declaration starts in this fragment; use the enclosing scope and INDEX.md symbol map.")
+        lines.append("- No declaration starts in this fragment; use the enclosing scope and source-index symbol map.")
     declarations = [symbol for symbol in symbols if symbol.kind in declaration_kinds]
     before = [symbol for symbol in declarations if symbol.end_line < part.start_line]
     after = [symbol for symbol in declarations if symbol.start_line > part.end_line]
@@ -3270,7 +3270,7 @@ def cmd_split(args: argparse.Namespace) -> int:
                     f"README_AI.md adds ~{route['readme_tokens']:,} tokens once. These are not included in the default route.",
                     "AI ROUTE",
                 )
-        _emit("Navigation rule: read project INDEX (when present), then the selected source INDEX, then only linked code part(s). Do not open manifest.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
+        _emit("Navigation rule: read the project 0_INDEX first (when present), then the selected source 0_INDEX, then only linked P-part files. Do not open 1_MANIFEST.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
         elapsed = time.perf_counter() - run_started
         _emit(f"Split run finished in {_format_elapsed(elapsed)}. Output root: {output_root}", "RESULT")
         all_candidates_skipped = bool(results) and skipped_count == len(results)
@@ -3390,7 +3390,7 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
                 raise RuntimeError(f"Missing compact index metadata in {part_dir}")
             try:
                 if index_path.is_symlink() or _is_junction(index_path):
-                    raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
+                    raise RuntimeError(f"Compact index {index_path.name} must not be a symbolic link or junction.")
                 index_size = index_path.stat().st_size
                 if index_size > MAX_MANIFEST_BYTES:
                     raise RuntimeError(f"{index_path.name} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
@@ -3575,16 +3575,16 @@ def cmd_join(args: argparse.Namespace) -> int:
                     raise RuntimeError("Join integrity check failed: recorded reconstruction SHA mismatch.")
                 index_path = part_dir / _part_index_filename(part_dir, manifest)
                 if index_path.is_symlink() or _is_junction(index_path):
-                    raise RuntimeError("Join integrity check failed: INDEX.md is a symbolic link or junction.")
+                    raise RuntimeError(f"Join integrity check failed: {index_path.name} is a symbolic link or junction.")
                 index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
                 if _read_text_limited(index_path) != index_renderer(manifest):
-                    raise RuntimeError("Join integrity check failed: INDEX.md differs from the manifest.")
+                    raise RuntimeError(f"Join integrity check failed: {index_path.name} differs from the manifest.")
                 if manifest.get("extended_output", True):
                     readme_path = part_dir / _part_readme_filename(part_dir)
                     if readme_path.is_symlink() or _is_junction(readme_path):
-                        raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
+                        raise RuntimeError(f"Join integrity check failed: {readme_path.name} is a symbolic link or junction.")
                     if _read_text_limited(readme_path) != render_ai_readme(manifest):
-                        raise RuntimeError("Join integrity check failed: README_AI.md differs from the manifest.")
+                        raise RuntimeError(f"Join integrity check failed: {readme_path.name} differs from the manifest.")
                 elif (part_dir / COMPACT_METADATA).is_file():
                     metadata_path = part_dir / COMPACT_METADATA
                     if metadata_path.is_symlink() or _is_junction(metadata_path):
