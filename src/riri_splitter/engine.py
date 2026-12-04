@@ -46,10 +46,13 @@ from .log import timestamp_now
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
 ROOT_MARKER = ".ai-code-splitter-root.json"
-SOURCE_MANIFEST = "manifest.json"
+SOURCE_MANIFEST = "1_MANIFEST.json"
+LEGACY_SOURCE_MANIFEST = "manifest.json"
 COMPACT_METADATA = ".riri-integrity.json"
-INDEX_MD = "INDEX.md"
-README_AI = "README_AI.md"
+INDEX_MD = "0_INDEX.md"
+LEGACY_INDEX_MD = "INDEX.md"
+README_AI = "2_README_AI.md"
+LEGACY_README_AI = "README_AI.md"
 
 DEFAULT_MAX_LINES = 600
 DEFAULT_MAX_BYTES = 64 * 1024
@@ -1376,6 +1379,32 @@ def _owned_part_dir(path: Path) -> bool:
     return bool(manifest and manifest.get("tool_id") == TOOL_ID and manifest.get("manifest_version") == 1)
 
 
+def _part_index_filename(part_dir: Path, manifest: dict[str, Any]) -> str:
+    """Resolve a new or legacy index file without trusting a path from metadata."""
+    declared = manifest.get("index_filename")
+    if isinstance(declared, str) and declared and Path(declared).name == declared:
+        if (part_dir / declared).is_file():
+            return declared
+    for candidate in (INDEX_MD, LEGACY_INDEX_MD):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return INDEX_MD
+
+
+def _part_manifest_filename(part_dir: Path) -> str:
+    for candidate in (SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return SOURCE_MANIFEST
+
+
+def _part_readme_filename(part_dir: Path) -> str:
+    for candidate in (README_AI, LEGACY_README_AI):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return README_AI
+
+
 def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
     if _contains_reparse_point(dest):
         return True, ["contains a symbolic link or junction"]
@@ -1384,9 +1413,10 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
     except (OSError, ValueError, RuntimeError):
         return True, ["missing or invalid ownership metadata"]
     extended = manifest.get("extended_output", True) is True
-    expected = {INDEX_MD}
+    index_filename = _part_index_filename(dest, manifest)
+    expected = {index_filename}
     if extended:
-        expected.update({SOURCE_MANIFEST, README_AI})
+        expected.update({_part_manifest_filename(dest), _part_readme_filename(dest)})
     elif (dest / COMPACT_METADATA).is_file():
         expected.add(COMPACT_METADATA)
     changed: list[str] = []
@@ -1407,10 +1437,12 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
             return True, ["unsafe manifest path or unreadable generated file"]
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(dest / INDEX_MD) != index_renderer(manifest):
-            changed.append(INDEX_MD)
-        if extended and _read_text_limited(dest / README_AI) != render_ai_readme(manifest):
-            changed.append(README_AI)
+        if _read_text_limited(dest / index_filename) != index_renderer(manifest):
+            changed.append(index_filename)
+        if extended:
+            readme_filename = _part_readme_filename(dest)
+            if _read_text_limited(dest / readme_filename) != render_ai_readme(manifest):
+                changed.append(readme_filename)
         if not extended and (dest / COMPACT_METADATA).is_file():
             if _read_text_limited(dest / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                 changed.append(COMPACT_METADATA)
@@ -1449,19 +1481,23 @@ def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
                 _emit(f"New output is ready, but owned backup could not be removed: {backup} ({exc})", "WARN")
 
 
-def _source_part_dir_name(source: Path, disambiguate: bool = False) -> str:
+def _source_part_dir_name(
+    source: Path,
+    disambiguate: bool = False,
+    sequence: int = 1,
+) -> str:
     """Return a readable, extension-free directory name for one source file."""
     stem = source.stem.replace(".", "_").strip("._") or "source"
     if disambiguate:
-        # Reserve space for the extension and identity BEFORE truncating the
-        # readable stem. Keeping the hash at the tail prevents long common
-        # stems from erasing the disambiguator.
         extension = _safe_filename(source.suffix.lstrip(".").replace(".", "_") or "noext", 16)
         identity = sha256_bytes(source.name.encode("utf-8"))[:12]
         suffix = f"_{extension}_{identity}"
-        stem_limit = max(1, 88 - len(suffix))
-        return f"{_safe_filename(stem, stem_limit)}{suffix}_part"
-    return f"{_safe_filename(stem, 88)}_part"
+        stem = f"{_safe_filename(stem, max(1, 88 - len(suffix)))}{suffix}"
+    else:
+        stem = _safe_filename(stem, 88)
+    if sequence > 1:
+        stem = f"{_safe_filename(stem, max(1, 88 - len(str(sequence)) - 1))}_{sequence}"
+    return f"{stem}_part"
 
 
 def _source_part_dir(
@@ -1470,6 +1506,8 @@ def _source_part_dir(
     input_root: Path,
     group_parts: bool = False,
     duplicate_part_sources: set[Path] | None = None,
+    force: bool = False,
+    skip_existing: bool = False,
 ) -> Path:
     try:
         rel = source.resolve().relative_to(input_root.resolve())
@@ -1478,7 +1516,17 @@ def _source_part_dir(
     container = output_root / "subpart" if group_parts else output_root
     parent = container / rel.parent
     duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
-    return parent / _source_part_dir_name(source, disambiguate=duplicate)
+    for sequence in range(1, 10000):
+        candidate = parent / _source_part_dir_name(source, disambiguate=duplicate, sequence=sequence)
+        if not candidate.exists():
+            return candidate
+        if candidate.is_symlink() or _is_junction(candidate) or not _owned_part_dir(candidate):
+            continue
+        if force or not skip_existing:
+            return candidate
+        # The caller already checked for a valid cache. Preserve the previous
+        # output and publish changed/new content to a fresh sibling directory.
+    raise RuntimeError(f"No safe unused Riri output directory could be allocated beside: {parent}")
 
 
 
