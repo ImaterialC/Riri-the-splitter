@@ -10,7 +10,7 @@ For index = 0 To WScript.Arguments.Count - 1
     arguments = arguments & " " & QuoteArgument(WScript.Arguments(index))
 Next
 
-command = "cmd.exe /d /c " & QuoteArgument(batch) & arguments
+command = "cmd.exe /d /c " & Chr(34) & QuoteArgument(batch) & arguments & Chr(34)
 shell.Run command, 0, False
 
 Function QuoteArgument(value)
