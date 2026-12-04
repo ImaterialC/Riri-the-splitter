@@ -29,6 +29,7 @@ Compact output is the default. Optional extended context adds AI guidance sideca
 - **[Getting started](docs/user/GETTING_STARTED.md):** human-oriented setup and task walkthrough.
 - **[Technical specification](docs/technical/SPECIFICATION.md):** behavior, output formats, constraints, and architecture.
 - **[AI contributor instructions](docs/ai/AGENTS.md):** repository rules for coding agents, not a user tutorial.
+- **[Historical archive](archive/README.md):** pre-v4 launchers, feedback, research notes, and original reference images retained for comparison.
 
 ## Safety note
 
