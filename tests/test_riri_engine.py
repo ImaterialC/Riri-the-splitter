@@ -873,6 +873,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(riri_engine.main(args), 0)
                 project_index_path = self._project_index_file(output)
                 self.assertTrue(project_index_path.is_file())
+                self.assertEqual(project_index_path.name, "0_INDEX_project.md")
                 part_dirs = sorted((output / "subpart").rglob("*_part"))
                 self.assertEqual(len(part_dirs), 2)
                 self.assertEqual(list((output / "subpart").glob("0_INDEX_*.md")), [])
