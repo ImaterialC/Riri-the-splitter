@@ -620,7 +620,6 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest = riri_engine.load_part_manifest(part_dir)
             manifest.pop("index_format", None)
             index = riri_engine._render_compact_source_index_legacy(manifest)
-            (part_dir / riri_engine.COMPACT_METADATA).unlink()
             (part_dir / "INDEX.md").write_bytes(index.encode("utf-8"))
             loaded = riri_engine.load_part_manifest(part_dir)
             self.assertTrue(loaded.get("_legacy_embedded_metadata"))
