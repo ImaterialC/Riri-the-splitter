@@ -3143,7 +3143,17 @@ def cmd_split(args: argparse.Namespace) -> int:
         _emit("Navigation rule: read project INDEX (when present), then the selected source INDEX, then only linked code part(s). Do not open manifest.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
         elapsed = time.perf_counter() - run_started
         _emit(f"Split run finished in {_format_elapsed(elapsed)}. Output root: {output_root}", "RESULT")
-        return 1 if scan_report.get("errors") or any(item.get("status") == "error" for item in results) else 0
+        all_candidates_skipped = bool(results) and skipped_count == len(results)
+        if all_candidates_skipped:
+            _emit(
+                "No eligible source files were processed; all candidate files were skipped.",
+                "RESULT",
+            )
+        return 1 if (
+            scan_report.get("errors")
+            or error_count
+            or all_candidates_skipped
+        ) else 0
     except Exception as exc:
         _emit(f"{type(exc).__name__}: {exc}", "ERROR")
         _emit(f"Run failed after {_format_elapsed(time.perf_counter() - run_started)}; check the preceding phase for the failure point.", "RESULT")

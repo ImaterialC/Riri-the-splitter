@@ -79,6 +79,11 @@ The optional generated `.gitignore` is a Git convenience only. It must not overw
 
 Both output modes preserve byte-exact source parts and SHA-256 integrity. Machine metadata is size-bounded; reconstructed source output is subject to the engine's safety cap. Force refresh stages replacement output and preserves a backup when existing generated content has user modifications. Clean recognizes these preserved backups, keeps manual edits by default, and removes them only when `--delete-modified` is explicitly selected.
 
+
+### Split exit status
+
+A Split run returns a nonzero exit status for scan errors, file-processing errors, or when every scanned candidate is skipped and no source file is split, reused from cache, or kept. Skips remain non-fatal in a mixed scan when at least one eligible file is processed; they are reported in the per-file status and run summary.
+
 ## Profiles and configuration
 
 The GUI provides five independent profiles. Profiles are persisted outside the source project in the user's configuration directory. Each profile stores source/output paths, scan filters, split strategy and budgets, encoding, ignore rules, safety options, grouping, output mode, and context settings. A missing profile store is a normal first-run condition. Existing unreadable, malformed, or unsupported profile data must not be silently replaced by defaults.
