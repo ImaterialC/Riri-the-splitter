@@ -781,20 +781,23 @@ def analyse_markdown(text: str) -> Analysis:
     boundaries = {1: Boundary(0, "file_start", [])}
     headings: list[str] = []
     stack: list[tuple[int, str]] = []
-    fence: Optional[str] = None
+    fence: tuple[str, int] | None = None
     for line_no, line in enumerate(physical_lines(text), 1):
-        stripped = line.lstrip()
-        fm = re.match(r"^(```+|~~~+)", stripped)
-        if fm:
-            token = fm.group(1)[0]
-            if fence is None:
-                fence = token
-            elif token == fence:
+        if fence is not None:
+            closing = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
                 fence = None
             continue
-        if fence:
-            continue
-        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", stripped)
+
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening:
+            marker, info = opening.group(1), opening.group(2)
+            # CommonMark forbids backticks in the info string of a backtick fence.
+            if marker[0] != "`" or "`" not in info:
+                fence = (marker[0], len(marker))
+                continue
+
+        m = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
         if m:
             level, title = len(m.group(1)), m.group(2)
             while stack and stack[-1][0] >= level:

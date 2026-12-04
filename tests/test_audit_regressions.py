@@ -77,6 +77,32 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(result["files"], 1)
             self.assertEqual(result["skipped_sensitive"], 0)
 
+    def test_markdown_fences_require_matching_character_and_sufficient_length(self) -> None:
+        source = (
+            "# Outside before\n"
+            "````python\n"
+            "# Inside after short fence\n"
+            "```\n"
+            "# Still inside\n"
+            "````\n"
+            "# Outside after long fence\n"
+            "~~~text\n"
+            "# Tilde content\n"
+            "```\n"
+            "# Still inside tilde fence\n"
+            "~~~\n"
+            "# Outside after tilde fence\n"
+            "    ```\n"
+            "    # Four-space-indented code, not a heading\n"
+        )
+        analysis = riri_engine.analyse_markdown(source)
+        self.assertEqual(
+            analysis.headings,
+            ["Outside before", "Outside after long fence", "Outside after tilde fence"],
+        )
+        self.assertNotIn(4, analysis.boundaries)
+        self.assertIn(7, analysis.boundaries)
+        self.assertIn(13, analysis.boundaries)
     def test_exact_parts_has_an_explicit_backpointer_memory_limit(self) -> None:
         source_text = "".join(f"value_{index} = {index}\n" for index in range(6))
         atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 4096, 9000)
