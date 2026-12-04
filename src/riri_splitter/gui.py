@@ -10,6 +10,7 @@ import sys
 import threading
 import math
 import time
+import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -121,6 +122,8 @@ class RiriDashboard:
         self.busy = False
         self.last_generated_folder: Path | None = None
         self.open_generated_button: ttk.Button | None = None
+        self.pending_split_args: list[str] | None = None
+        self.pending_existing_outputs: dict[str, Any] | None = None
         self.output_is_auto = True
         self.loading_profile = False
         self.updating_output = False
@@ -1343,6 +1346,14 @@ class RiriDashboard:
                 assert process.stdout is not None
                 history_error = ""
                 for line in process.stdout:
+                    confirm_marker = "[CONFIRM] Existing Riri output: "
+                    if confirm_marker in line:
+                        payload_text = line.split(confirm_marker, 1)[1].strip()
+                        try:
+                            payload = json.loads(payload_text)
+                        except (TypeError, ValueError):
+                            payload = {"paths": []}
+                        self.messages.put(("existing_output_confirmation", payload))
                     open_marker = "[OPEN] Open folder target: "
                     if open_marker in line:
                         target = line.split(open_marker, 1)[1].strip()
@@ -1362,6 +1373,48 @@ class RiriDashboard:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _ask_existing_output_action(self, payload: dict[str, Any]) -> str | None:
+        paths = payload.get("paths", []) if isinstance(payload, dict) else []
+        safe_paths = [str(item) for item in paths if isinstance(item, str)]
+        path_text = "\\n".join(safe_paths[:6])
+        if len(safe_paths) > 6:
+            path_text += f"\\n… and {len(safe_paths) - 6} more folder(s)"
+        message = (
+            "Riri found existing split output for this source.\\n\\n"
+            f"{path_text or '(folder details unavailable)'}\\n\\n"
+            "Purge permanently deletes every item inside the listed Riri-owned output folders, "
+            "including extra/manual files, then creates a fresh split. Unrelated or unowned folders are not purged.\\n\\n"
+            "Check Integrity compares the reconstructed part bytes with the selected monolith. "
+            "Cancel leaves the existing output untouched."
+        )
+        result: dict[str, str | None] = {"choice": None}
+        window = tk.Toplevel(self.root)
+        window.title("Existing Split Output")
+        window.transient(self.root)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, padding=18)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=message, justify="left", wraplength=560).pack(fill="both", expand=True)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(16, 0))
+
+        def choose(value: str | None) -> None:
+            result["choice"] = value
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+        ttk.Button(buttons, text="Purge", command=lambda: choose("purge")).pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=lambda: choose(None)).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Check Integrity", command=lambda: choose("check")).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", lambda: choose(None))
+        window.bind("<Escape>", lambda _event: choose(None))
+        window.grab_set()
+        window.focus_set()
+        self.root.wait_window(window)
+        return result["choice"]
+
     def _split(self, dry_run: bool = False) -> None:
         self._select_main_tab("log")
         try:
@@ -1369,11 +1422,15 @@ class RiriDashboard:
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
             return
-        if not dry_run:
-            self.last_generated_folder = None
-            if self.open_generated_button is not None:
-                self.open_generated_button.configure(state="disabled")
-        self._run_engine(self._engine_args(config, dry_run=dry_run), "dry run" if dry_run else "split")
+        args = self._engine_args(config, dry_run=dry_run)
+        if dry_run:
+            self.pending_split_args = None
+            self.pending_existing_outputs = None
+            self._run_engine(args, "dry run")
+            return
+        self.pending_split_args = list(args)
+        self.pending_existing_outputs = None
+        self._run_engine([*args, "--confirm-existing"], "split")
 
     def _dry_run(self) -> None:
         self._split(dry_run=True)
@@ -1473,14 +1530,34 @@ class RiriDashboard:
                 self.last_generated_folder = Path(str(payload))
                 if self.open_generated_button is not None and not self.busy:
                     self.open_generated_button.configure(state="normal")
+            elif kind == "existing_output_confirmation":
+                self.pending_existing_outputs = payload if isinstance(payload, dict) else {"paths": []}
             elif kind == "process_done":
                 label, code = payload
                 self._set_busy(False)
-                self.status.set(
-                    f"{label.title()} finished." if code == 0
-                    else f"{label.title()} returned exit code {code}."
-                )
-                self._log(f"[{label.upper()}] Exit code: {code}")
+                if label == "split" and code == 3 and self.pending_split_args is not None:
+                    action = self._ask_existing_output_action(self.pending_existing_outputs or {"paths": []})
+                    split_args = self.pending_split_args
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    if action == "purge":
+                        self.last_generated_folder = None
+                        if self.open_generated_button is not None:
+                            self.open_generated_button.configure(state="disabled")
+                        self._run_engine([*split_args, "--purge-existing"], "split")
+                    elif action == "check":
+                        self._run_engine([*split_args, "--check-integrity"], "integrity check")
+                    else:
+                        self.status.set("Split cancelled; existing output was left untouched.")
+                        self._log("[CANCEL] Existing split output was left unchanged.")
+                else:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    self.status.set(
+                        f"{label.title()} finished." if code == 0
+                        else f"{label.title()} returned exit code {code}."
+                    )
+                    self._log(f"[{label.upper()}] Exit code: {code}")
             elif kind == "history_error":
                 if not self._history_error_reported:
                     self._history_error_reported = True
