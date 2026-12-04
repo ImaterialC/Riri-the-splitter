@@ -185,7 +185,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "module.py"
-            source.write_text("".join(f"value_{i} = {i}\\n" for i in range(40)), encoding="utf-8")
+            source.write_text("".join(f"value_{i} = {i}\n" for i in range(40)), encoding="utf-8")
             output = root / "output"
             code = riri_engine.main([
                 "split", str(source), "--output", str(output),
