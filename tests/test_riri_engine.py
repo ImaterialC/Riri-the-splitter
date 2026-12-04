@@ -549,10 +549,10 @@ class EngineWorkflowTests(unittest.TestCase):
 
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
             self.assertFalse((output / ".gitignore").exists())
-            self.assertFalse((output / "INDEX.md").exists(), "single-file runs must not create a duplicate root index")
+            self.assertEqual(list(output.glob("0_INDEX_*.md")), [], "single-file runs must not create a duplicate root index")
             self.assertTrue(self._source_index_file(part_dir).is_file())
-            self.assertFalse((part_dir / "manifest.json").exists())
-            self.assertFalse((part_dir / "README_AI.md").exists())
+            self.assertFalse((part_dir / riri_engine.SOURCE_MANIFEST).exists())
+            self.assertFalse((part_dir / riri_engine.README_AI).exists())
             integrity_path = part_dir / riri_engine.COMPACT_METADATA
             self.assertFalse(integrity_path.exists())
             self.assertEqual(list(part_dir.glob("*.context.md")), [])
@@ -657,14 +657,18 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
             manifest = riri_engine.load_part_manifest(part_dir)
             manifest.pop("index_format", None)
-            manifest_path.write_text(
+            manifest.pop("index_filename", None)
+            manifest_path.rename(part_dir / riri_engine.LEGACY_SOURCE_MANIFEST)
+            self._source_index_file(part_dir).rename(part_dir / riri_engine.LEGACY_INDEX_MD)
+            (part_dir / riri_engine.README_AI).rename(part_dir / riri_engine.LEGACY_README_AI)
+            (part_dir / riri_engine.LEGACY_SOURCE_MANIFEST).write_text(
                 json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",
             )
-            (part_dir / "INDEX.md").write_bytes(
+            (part_dir / riri_engine.LEGACY_INDEX_MD).write_bytes(
                 riri_engine._render_source_index_legacy(manifest).encode("utf-8")
             )
-            (part_dir / "README_AI.md").write_bytes(
+            (part_dir / riri_engine.LEGACY_README_AI).write_bytes(
                 riri_engine._render_ai_readme_legacy(manifest).encode("utf-8")
             )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
@@ -686,7 +690,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0", "--compact-output",
             ]), 0)
             part_dir = next(output.glob("*_part"))
-            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            index = self._source_index_file(part_dir).read_text(encoding="utf-8")
             class_row = next(line for line in index.splitlines() if "`WideClass`" in line)
             self.assertGreater(class_row.count("[P"), 1)
             self.assertIn("Cross-part symbols", index)
