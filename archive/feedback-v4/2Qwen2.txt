@@ -1,0 +1,52 @@
+## Feedback ulang: saya tetap pilih **B** — dan sekarang lebih yakin, karena B yang Anda tunjuk kali ini adalah versi yang **sudah diperbaiki**.
+
+Catatan penting dulu: URL B Anda kali ini (`misora_part/`, tunggal) **bukan** folder `misora_partsv4` yang saya review sebelumnya. Ini output baru dari splitter yang sama ("Riri"), dengan **irisan sumber yang identik** (SHA-256 per part sama persis, tetap 50 part, byte-exact, source `0c6620df` / 24.390 baris), tetapi **layer metadata/navigasinya dirombak** — dan rombakan itu tepat menjawab kritik saya kemarin. Jadi ini bukan pengulangan; ada perubahan nyata yang saya verifikasi langsung.
+
+---
+
+### Yang berubah di B (SOURCE-OBSERVED) dan kenapa itu bagus
+
+| Kritik saya sebelumnya | Status di B baru (`misora_part/`) |
+|---|---|
+| Import dump ~3 KB diduplikasi di **tiap** sidecar | **Diperbaiki.** Import + atribut konstruktor kini ditulis **sekali** di `README_AI.md` ("Shared source context — read once"). Tiap sidecar cuma merujuk ke sana. Sidecar menyusut dari ~16–19 KB jadi ~3–10 KB (part_003: 7.869 B). |
+| Manifest 2,45 MB = "monolit baru" | **Diperbaiki sebagian.** Manifest turun ke **1,31 MB** (assignment lokal seperti `.safe_w`/`.caret` tampaknya dibuang; sampel entri kini hanya fungsi/class). Lebih penting: README + sidecar kini eksplisit bilang **"jangan load manifest untuk navigasi rutin"** — manifest diposisikan sebagai mesin/opsional. |
+| Navigasi simbol tersebar | **Diperbaiki nyata.** `INDEX.md` (80 KB) kini punya **"Symbol jump map"** lengkap: tiap class/fungsi → baris asli → part, dan fungsi yang melintasi batas ditautkan ke **semua** part (mis. `MisoraApp.__init__` → P002,P003; `_build_main_panels` → P009–P012). Ini jalur navigasi lean (~20k token, bisa dimuat) pengganti manifest raksasa. |
+| README terlalu tipis | **Diperbaiki.** README 1 KB → 10 KB: protokol baca (INDEX → jump map → part + sidecar + part tetangga), aturan join (menolak part yang dimodifikasi default), "Clean only removes verified Riri-owned folders", "Original never modified by split". |
+
+Intinya: B sekarang punya **jalur masuk AI yang benar** — satu INDEX dengan jump map, sidecar ringkas, konteks bersama sekali baca. Itu persis arsitektur yang saya sarankan. Keputusan desainnya matang.
+
+---
+
+### Kenapa B tetap menang atas A (V1)
+
+Alasan fundamental tidak berubah, dan kini makin kuat:
+
+1. **Byte-exact + round-trip terverifikasi + join.** Part B adalah sumber murni yang bisa diedit lalu digabung balik dengan aman. **V1 menyuntik header 2 baris** (`# misora.py PART …` + `# SYMS: …`) ke tiap `.py` → nomor baris bergeser, reassembly tidak byte-exact dan tidak terverifikasi. Untuk workflow "AI edit → join", V1 tetap footgun.
+2. **Navigasi simbol lengkap** (jump map + cross-part) vs V1 yang cuma menampilkan 6 simbol pertama per part di index.
+3. **Konteks terstruktur** (enclosing scope, calls/called_by, tetangga 24 baris) vs V1 hanya daftar nama+baris.
+4. **Budget triple (baris/byte/token)** → part seragam ~5–7,6k token; V1 timpang (25–636 baris, ada part 37 KB).
+5. **Metadata kejujuran**: flag `fragment_or_incomplete_unit`, cut-type, SHA per part — V1 tidak punya.
+
+---
+
+### Kritik jujur yang MASIH tersisa di B (saya tidak fanboy)
+
+1. **Call-graph masih berisik / sebagian salah.** Di sidecar part_003 masih ada `val.replace.replace`, `MisoraApp.withdraw` "called by" dirinya sendiri, dan `getattr`/`int`/`range`/`hasattr` dihitung sebagai "Calls". Ini heuristik yang belum dibersihkan. README melabeli konteks "advisory / verify against source" (mitigasi bagus), tapi noise-nya tetap ada dan bisa menyesatkan AI yang percaya mentah-mentah. **Saran:** buang builtin, dedupe, dan perbaiki atribusi self-call `super().withdraw()`.
+2. **Manifest masih 1,31 MB > source 1,15 MB.** Meski kini opsional, ia tetap berat untuk di-commit/regenerasi tiap perubahan. **Saran:** shard per-part (`manifest_part_003.json`) atau jadikan artefak generated-on-demand, bukan committed.
+3. **Atribut konstruktor masih truncated** ("117 additional attributes omitted") — masih arbitrer, tapi kini **dilabeli jujur** dan dipusatkan di README. Lebih baik dari sebelumnya; tetap lebih berguna kalau lengkap atau dihapus sama sekali.
+4. **Stale.** Masih pin ke `0c6620df` (24.390 baris) padahal `main` sudah lebih kecil. **Saran:** gate CI yang gagal kalau SHA `misora.py` di main ≠ `source_sha256` manifest, plus stempel commit git.
+5. **Batas fundamental tetap:** masih memotong tengah fungsi (`_build_main_panels` across P009–P012, `on_replace_all`, `_apply_delta`) karena metode itu raksasa. **Splitter ≠ refactor.** Mirror memudahkan navigasi; mengecilkan metode barulah menyembuhkan (itu pekerjaan DEF-10/T-08).
+
+---
+
+### Di mana V1 masih unggul
+
+Hanya di **kesederhanaan & footprint**: 1 index + 46 part, ~1× source, tanpa manifest. Enak untuk *quick-look read-only* murah. Tapi keunggulan orientasi inline-nya (header SYMS) **sudah disamai dan dilewati** oleh jump map + sidecar B — tanpa mengorbankan byte-exactness. Jadi tidak ada alasan memilih V1 untuk sumber yang bisa diedit.
+
+---
+
+### Bottom line
+
+**Pilih B (`misora_part/`).** Versi revisi ini menjawab kritik utama saya (dedup import, sidecar ringkas, jump map inline, manifest diposisikan opsional) sambil mempertahankan correctness (byte-exact, join terverifikasi, budget token). Itu kombinasi yang tepat untuk maintenance berbasis AI.
+
+Tiga penyempurnaan kecil yang akan membuatnya hampir ideal: **(1)** bersihkan noise call-graph, **(2)** shard/jadikan manifest on-demand agar tak membebani repo, **(3)** pasang gate anti-stale. Dan ingat: seberapa rapi pun mirror-nya, metode 1.500+ baris tetap harus dipecah secara nyata — splitter hanya memotret, tidak menyembuhkan.

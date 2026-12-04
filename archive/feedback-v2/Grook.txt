@@ -1,0 +1,41 @@
+Splitter ini sudah di atas pemotong baris buta: batas AST Python, part seimbang, cek lossless, header navigasi, dan indeks simbol sudah benar arahnya. Celah yang tersisa justru yang paling terasa pada file seperti `misora.py`.
+
+## Yang sudah benar
+
+- Partisi menyentuh awal `def`/`class`, komentar di atasnya ikut, dan string multiline serta kurung yang belum tertutup tidak dijadikan batas.
+- Irisan digabung kembali dan dicocokkan dengan sumber sebelum ditulis.
+- Cache SHA-256 plus `config_sig` mencegah split ulang yang tidak perlu.
+- Nama file membawa rentang baris asli, dan `INDEX.md` punya peta simbol.
+
+## Celah yang nyata
+
+**1. Import di dalam `try` tidak ikut indeks.** Hanya node langsung di `tree.body` yang dicatat. Di `misora.py` impor besar (`from misora.core import ...`) ada di dalam `try/except`, jadi tidak masuk daftar Imports. Satu part yang dibaca terpisah tidak melihat dependensi itu.
+
+**2. Scope hanya nama class, bukan method.** `ScopeSpan` diisi hanya untuk `class`. Kalau part mulai di baris kosong di tengah `MisoraApp.__init__`, header hanya bilang "di dalam class MisoraApp", bukan method mana. Untuk class 20 ribu baris lebih, ini kehilangan konteks yang paling mahal.
+
+**3. Fungsi di dalam `try` / `if` / `with` tidak menjadi batas.** Walk AST tidak masuk ke blok itu, hanya satu tingkat ke dalam `class`. Method langsung di class aman. Fungsi yang dibungkus `try` hanya jadi batas tier 2 tanpa nama.
+
+**4. `max_lines` bukan jaminan.** Kalau tidak ada batas aman, batas dilonggarkan sampai 1,35× tanpa tanda. Baru di luar itu ada hard-cut, dan hard-cut tidak menghormati baris terlarang, jadi bisa memotong di tengah string atau kurung. Part yang "lolos" bisa diam-diam lebih panjang dari plafon.
+
+**5. Fallback Python saat `SyntaxError` kosong.** Mode berubah jadi `text-semantic`, tetapi cabang regex tidak berjalan untuk `.py`. Yang tersisa hanya baris kosong. File yang sedang rusak — justru saat debugging — dipecah paling buruk.
+
+**6. Folder setengah jadi tidak bisa ditimpa.** JSON ditulis terakhir. Kalau proses putus sebelum itu, folder `*_part` ada tetapi bukan folder alat, dan run berikutnya menolak menghapusnya.
+
+**7. Bahasa non-Python hanya regex satu baris.** Method class JS (`foo() {}`), `def` di dalam `try`, dan objek JSON/YAML tanpa baris kosong mudah jatuh ke hard-cut. Kedalaman kurung hanya dihitung untuk Python.
+
+## Kekurangan dibanding pemakaian AI
+
+- Header tidak menyertakan impor yang dipakai part itu, signature method yang sedang terpotong, atau kalimat "lanjutan dari `def X` baris N".
+- Simbol yang membentang beberapa part hanya tercatat di part tempat ia dimulai. Part berikutnya terlihat seperti tidak punya simbol.
+- `INDEX.md` harus dibaca terpisah. Kalau yang diunggah hanya satu part, peta itu tidak ikut.
+- Default 1000 baris sudah masuk zona nyaman. Yang melemahkan bukan ukurannya, melainkan potongan di tengah method tanpa nama method.
+
+## Prioritas perbaikan
+
+1. Catat method pembungkus pada setiap part, termasuk yang dimulai di tengah method.
+2. Kumpulkan impor di dalam `try/except`, dan salin ringkasannya ke header.
+3. Jangan hard-cut pada baris terlarang; tandai juga part yang melebihi plafon karena soft overflow.
+4. Kalau Python gagal di-parse, jatuhkan ke pemindai `def`/`class` berbasis baris.
+5. Kalau `index.json` tidak ada, hapus folder `*_part` yang tidak lengkap lalu tulis ulang.
+
+Tanpa (1) dan (2), splitter ini aman untuk file ber-fungsi kecil, tetapi pada `misora.py` model masih sering membuka part tanpa tahu sedang berada di method yang mana dan impor apa yang berlaku.

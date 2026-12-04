@@ -1,0 +1,246 @@
+# Kritik & Audit `ai_code_splitter.bat` v2.0
+
+Saya sudah baca seluruh file (≈1.000 baris). Secara umum ini **splitter yang jauh di atas rata-rata**: AST-aware untuk Python, tiered boundary, lossless verification, cache SHA, manifest + symbol jump map. Tapi ada beberapa **celah nyata**, terutama yang bisa menghasilkan part Python **tidak valid secara sintaks**, plus beberapa bug edge-case dan isu performa.
+
+Saya urutkan berdasarkan keparahan.
+
+---
+
+## 🔴 Kritis — bisa menghasilkan output salah
+
+### 1. Split bisa memotong `class X:` dari body-nya → part Python invalid
+
+Ini yang paling serius. Di `collect_safe_boundaries`:
+
+```python
+elif isinstance(node, ast.ClassDef):
+    add_point(safe_start, tier=1, symbol=f"class {node.name}")
+    ...
+    for child in node.body:
+        ...
+        add_point(c_safe, tier=2, symbol=f"...{child.name}...")
+```
+
+Boundary dibuat **di baris `class X:`** (tier 1) **dan** di method pertama (tier 2). Jika splitter memilih method pertama sebagai `next_start`, maka:
+
+- Part 1 berakhir tepat setelah `class X:` (mungkin + docstring, mungkin + baris kosong)
+- Jika class **tidak punya docstring**, part 1 = `class X:` + blank lines → **`SyntaxError: expected an indented block`**
+
+Lossless verification **tidak menangkap ini** karena ia hanya cek `reconstructed == source_text`, bukan validitas per-part. Jadi outputnya "lossless" tapi part-nya bukan Python valid.
+
+**Saran perbaikan (pilih salah satu):**
+
+- **A.** Jangan tambahkan boundary di baris `class` jika class punya child method — cukup boundary di child pertama. Konsekuensinya: tidak bisa split tepat sebelum class (tapi boundary sebelumnya sudah cukup).
+- **B.** Post-process `ranges`: jika sebuah range berakhir tepat di baris class header dan range berikutnya mulai di child, gabungkan sampai child pertama ikut ke part sebelumnya (atau sebaliknya).
+- **C.** Setelah `ranges` final, jalankan `ast.parse` pada tiap slice (khusus `.py`); jika gagal dan `hard_cut=False`, tandai `syntax_invalid=True` di `PartResult` dan tampilkan warning di `INDEX.md`.
+
+Saya sarankan **A + C**: A mencegah kasus umum, C jadi jaring pengaman.
+
+### 2. `index.json` korup memblokir re-split, bahkan dengan `--force`
+
+```python
+if part_dir.exists():
+    if _is_tool_part_dir(part_dir):
+        shutil.rmtree(part_dir)
+    else:
+        raise RuntimeError(f"Refusing to overwrite non-tool directory: {part_dir}")
+```
+
+`_read_tool_meta` menelan `Exception` dan return `None` jika JSON korup. Akibatnya `_is_tool_part_dir` → `False` → `RuntimeError`. `--force` **tidak** melewati cek ini. User terjebak: tidak bisa re-split tanpa hapus folder manual.
+
+**Saran:** jika `--force`, terima direktori apa pun yang berakhiran `_part` (dengan warning), atau cek keberadaan file marker `INDEX_MD_NAME` sebagai sinyal "ini bekas tool" meski JSON korup.
+
+### 3. `_c_style_block_comment_lines` — false positive pada string literal `/*`
+
+```python
+elif "/*" in line and "*/" not in line[line.index("/*") + 2 :]:
+    in_block = True
+```
+
+Untuk baris seperti:
+
+```js
+const s = "/* not a comment";
+```
+
+`"*/"` tidak ada setelah `/*`, jadi `in_block = True` — **padahal ini string, bukan komentar**. Semua baris berikutnya ditandai `forbidden` sampai ada `*/` nyata. Efeknya: splitter kehilangan banyak blank-line boundary, `hard_cut` meningkat, kualitas split turun. Bukan bug korup, tapi **degradasi kualitas** yang sistematis untuk JS/TS.
+
+**Saran:** minimal, abaikan baris yang mengandung `"` atau `'` sebelum `/*` (heuristik), atau gunakan lexer sederhana yang menghormati string quote.
+
+### 4. `_c_style_block_comment_lines` — bug multi-block satu baris
+
+```js
+/* a */ /* b
+```
+
+`line.index("/*")` menemukan `/*` pertama, `line[2:]` mengandung `*/`, jadi `in_block = False` — **padahal `/* b` membuka block baru**. Splitter bisa memotong di tengah komentar. Edge-case, tapi valid.
+
+**Saran:** loop mencari semua pasangan `/*`/`*/` di baris, tentukan state akhir.
+
+---
+
+## 🟠 Tinggi — bug / perilaku menyesatkan
+
+### 5. File dibaca 3× per kandidat (folder mode)
+
+Alur untuk setiap file besar:
+
+1. `run_scanner`: `fpath.read_bytes()` + `decode` → threshold check
+2. `split_single_file`: `is_probably_binary(src_path)` → `open(..., "rb").read(8192)`
+3. `split_single_file`: `src_path.read_bytes()` → SHA + decode
+
+Untuk 1.000 file × 25 KB, ini 75 MB I/O ekstra. Untuk file besar (mis. 5 MB), 3× read terasa.
+
+**Saran:** refactor `is_probably_binary` jadi `is_probably_binary_bytes(data)`, dan oper `raw_bytes` + `source_text` ke `split_single_file` (opsional parameter). Cache di `run_scanner` juga bisa dioper.
+
+### 6. Tidak ada validasi sintaks per-part
+
+Sudah disinggung di #1. Tambahan: untuk `.json`, split di `}` bisa menghasilkan fragmen yang bukan JSON valid (tidak ada top-level object). Tidak fatal untuk AI reading, tapi harusnya ada flag `structural_invalid` di manifest, bukan diam-diam.
+
+### 7. `--clean <file>` membersihkan **seluruh parent dir**
+
+```python
+if ns.clean:
+    clean_outputs(target if target.is_dir() else target.parent, ...)
+```
+
+User jalankan `--clean misora.py` → yang dihapus semua `*_part` di folder `misora.py`, bukan hanya `misora_part`. Menyesatkan dan berpotensi destruktif.
+
+**Saran:** untuk file target, hanya hapus `resolve_part_dir(target, ...)` yang relevan, atau minta konfirmasi.
+
+### 8. `enclosing_scopes` hanya class, tidak method
+
+```python
+enclosing = [
+    f"{sc.name} (L{sc.start_line}-L{sc.end_line})"
+    for sc in scopes
+    if sc.start_line < start_ln <= sc.end_line
+]
+```
+
+`scopes` hanya diisi `ScopeSpan` untuk `ast.ClassDef`. Method tidak masuk. Akibatnya part yang berada di dalam `MisoraApp._build_menu` hanya dapat header `SCOPE: continues inside class MisoraApp` — tidak menyebut method. Untuk AI yang butuh konteks, ini kehilangan sinyal penting.
+
+**Saran:** tambahkan `ScopeSpan` untuk `FunctionDef`/`AsyncFunctionDef` di dalam class (dan function nested jika mau). Biaya: sedikit memori, manfaat besar untuk breadcrumb.
+
+### 9. File kecil di mode file tidak menjelaskan kenapa tidak di-split
+
+`split_single_file` return `None` untuk: binary, decode error, ≤1 baris, atau hanya 1 part. `run_scanner` menambahkan ke `intact_files` tanpa pesan. User melihat `Completed: 0 split, 0 cached, 1 kept intact.` tanpa tahu alasannya.
+
+**Saran:** return `(summary_or_none, reason)` atau print `[SKIP] <file>: <reason>`.
+
+### 10. `num_parts` tak dibatasi
+
+`--parts 10000` pada file 500 baris → `_partition_balanced_target` clamp ke `desired_parts=500`, hasilnya 500 part 1 baris. Tool tidak mencegah. Bukan bug, tapi UX buruk dan I/O berat.
+
+**Saran:** warn jika `value > total_lines / 5`, atau cap `--parts` di `max(2, total_lines // 2)`.
+
+---
+
+## 🟡 Sedang — kualitas / kompatibilitas
+
+### 11. BOM hanya di part pertama, dan posisinya setelah header
+
+`lines_keepends` berasal dari `source_text` (dengan BOM). Part 1 = `header + BOM + content`. BOM berada **setelah** header, bukan di awal file. Untuk part 1 yang punya header, ini bukan file UTF-8-with-BOM yang valid (BOM di tengah). Tidak fatal karena part bukan file runnable, tapi bisa membingungkan tool lain.
+
+**Saran:** strip BOM dari `part_slices[0]` sebelum menulis header, atau letakkan BOM sebelum header (header jadi bagian setelah BOM — aneh juga). Paling bersih: tulis header, lalu content tanpa BOM, dan catat `has_bom: true` di manifest.
+
+### 12. `shutil.rmtree` gagal pada file read-only (Windows)
+
+Tidak ada `onerror` handler. Di Windows, jika ada file read-only di `*_part`, `rmtree` raise `PermissionError` → split gagal total.
+
+**Saran:** `shutil.rmtree(path, onerror=lambda f, p, e: (os.chmod(p, 0o666), f(p)))` atau wrapper sejenis.
+
+### 13. Path panjang bisa melebihi MAX_PATH (Windows)
+
+`part_filename` = `{stem}_part_{NN}_L{start}-L{end}{suffix}`. Untuk stem 200 karakter + folder dalam, bisa > 260. Tidak ada penanganan `\\?\` prefix.
+
+**Saran:** truncate stem di nama part (mis. 60 char) atau prefix path dengan `\\?\` saat menulis.
+
+### 14. `clean_outputs` — `root_idx.unlink()` tanpa try/except
+
+```python
+root_idx.unlink()
+```
+
+Jika file read-only / sedang dibuka, raise dan menghentikan cleanup. Bungkus `try/except OSError` dan print warning.
+
+### 15. `_is_tool_part_dir` dipanggil di `os.walk` untuk **setiap** `*_part`
+
+`clean_outputs` membaca `index.json` untuk setiap direktori berakhiran `_part`. Untuk tree besar dengan banyak part dir, ini banyak small read. Bisa dioptimasi dengan cek nama file marker dulu (`(candidate / INDEX_JSON_NAME).is_file()`), baru baca JSON.
+
+### 16. Tidak ada opsi `--ignore` / `--extensions`
+
+`IGNORE_DIRS` dan `SUPPORTED_EXTENSIONS` hardcoded. Untuk proyek dengan `.vue`, `.svelte`, `.astro`, atau folder yang perlu dikecualikan (`vendor/`, `third_party/`), user tidak bisa tanpa edit source.
+
+**Saran:** tambah `--ignore PATTERN` (bisa diulang) dan `--ext .vue,.svelte`.
+
+### 17. Mode interaktif pilihan `4` (clean) tanpa konfirmasi
+
+Langsung `clean_outputs(...)`. Untuk operasi destruktif, minimal `input("Type YES to confirm: ")`.
+
+### 18. `--dry-run` mode interaktif selalu `max_lines`
+
+```python
+if choice == "2":
+    mode = "parts"
+    ...
+else:
+    ...
+```
+
+`choice == "3"` (dry-run) masuk `else` → `mode = "max_lines"`. User tidak bisa preview mode `parts`. Minor.
+
+### 19. `full_symbol_map` dan `enclosing_scopes` hanya untuk Python
+
+Untuk JS/TS, class boundary ditambahkan tapi `ScopeSpan` tidak. Untuk Markdown, heading dianggap boundary tapi tidak ada hierarchy. Untuk kebutuhan AI "breadcrumb", ini gap yang cukup terasa untuk non-Python.
+
+---
+
+## 🟢 Rendah — polish
+
+| # | Isu | Lokasi |
+|---|---|---|
+| 20 | `format_tokens(1000)` → `~1.0k`; konsisten, tapi `999` → `~999` vs `1000` → `~1.0k` agak janggal | `format_tokens` |
+| 21 | Tidak ada `--version` | `build_arg_parser` |
+| 22 | `main()` interactive tidak menawarkan `--force` | `main` |
+| 23 | `split_single_file` menyimpan `part_slices` + `lines_keepends` + `lines` + `source_text` di memori; untuk file 50 MB bisa ~200 MB | `split_single_file` |
+| 24 | `part_syms` dedup O(n²) per part; untuk file dengan 10k boundary × 20 part = 200k cek | `split_single_file` |
+| 25 | `enclosing` dihitung O(scopes) per part; untuk 100 class × 100 part = 10k | `split_single_file` |
+| 26 | `_summary_from_cache` pakai `meta["total_lines"]` (KeyError jika cache manual-edit) | `_summary_from_cache` |
+| 27 | `_read_tool_meta` return `None` untuk JSON korup → diperlakukan "bukan tool dir" | `_read_tool_meta` |
+| 28 | `PartResult.raw_bytes` di cache bisa beda dari fresh jika versi cache lama | `_summary_from_cache` |
+| 29 | `total_tokens` dihitung dari `source_text` (termasuk BOM) — deviasi 1 char, negligible | `split_single_file` |
+| 30 | `is_probably_binary` hanya cek 8 KB pertama; file dengan null byte setelah 8 KB akan lolos lalu gagal di `decode` (ditangani, tapi silent) | `is_probably_binary` |
+| 31 | `run_scanner` file mode: `line_cnt=0` awal, recompute jika `None`; redundan karena `split_single_file` sudah baca | `run_scanner` |
+| 32 | `resolve_part_dir` gagal jika `foo_py_part` sudah ada sebagai file (bukan dir) — `_read_tool_meta` return None, lalu RuntimeError | `resolve_part_dir` |
+| 33 | `reconstructed` cek hanya `==`, bukan cek gap/overlap eksplisit; secara implisit aman karena `cur_start = next_start`, tapi assertion eksplisit lebih baik | `split_single_file` |
+| 34 | Tidak ada handling symlink khusus; `os.walk` default tidak follow, tapi `is_file()` pada symlink ke file = True | `run_scanner` |
+| 35 | `threshold_kb` minimum 0.1 di CLI, tapi `DEFAULT_THRESHOLD_KB=25.0`; tidak ada validasi `threshold_kb > 0` di interactive | `main` |
+
+---
+
+## Ringkasan prioritas
+
+**Wajib diperbaiki sebelum dipakai untuk monolith Python:**
+
+1. **#1** — class header terpisah dari body → part invalid. Ini bug nyata untuk file seperti `misora.py` (class `_AllScriptPoolCard`, `_XuatDocSnapshot`, dll. yang tidak punya docstring panjang).
+2. **#2** — `index.json` korup memblokir re-split.
+3. **#3/#4** — `_c_style_block_comment_lines` false positive & multi-block bug.
+
+**Sangat disarankan:**
+
+4. **#5** — hilangkan 2× baca file (performa).
+5. **#6/#1C** — validasi `ast.parse` per-part untuk Python, tandai di manifest.
+6. **#7** — `--clean <file>` jangan sapu seluruh parent.
+7. **#8** — scope method, bukan hanya class.
+8. **#16** — `--ignore` / `--ext`.
+
+**Nice to have:** sisanya.
+
+---
+
+## Satu usulan arsitektural
+
+Untuk **#1**, cara paling bersih: tambahkan konsep **"split constraint"** — daftar pasangan `(boundary_line, forbidden_next_boundary_line)` atau lebih umum: `BoundaryPoint` punya field `pinned_group: Optional[str]`. Boundary di baris `class X:` dan boundary di child pertama diberi `pinned_group="class:X"`. Di `_partition_balanced_target`, saat memilih `next_start`, jika `best` berada di grup pinned, majukan ke anggota grup terakhir (atau batalkan pemilihan dan pilih kandidat lain). Ini generik dan bisa dipakai juga untuk `if __name__ == "__main__":` blok yang tidak boleh dipisah dari statement terakhirnya.
+
+Kalau Anda mau, saya bisa tunjukkan patch konkret untuk #1, #2, dan #3.

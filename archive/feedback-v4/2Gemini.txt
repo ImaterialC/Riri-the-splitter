@@ -1,0 +1,59 @@
+Sekarang pilihan saya berbalik: **saya lebih memilih B (v4.0.1 di `misora_part/`) dibandingkan A (V1 di `misora_parts/`).**
+
+Pembaruan v4.0.1 membereskan hampir semua masalah utama dari versi v4 sebelumnya—`INDEX.md` kini punya peta simbol penuh, konteks global sudah dipusatkan ke `README_AI.md`, dan sidecar `.context.md` menyusut sekitar **65–75%**. Dengan begitu, keunggulan teknis V4 (chunk seimbang, *enclosing scope*, *call graph*, dan file `.py` *byte-exact*) sekarang benar-benar terasa manfaatnya tanpa lagi "membakar" token seperti versi sebelumnya.
+
+| Aspek | A: V1 (`misora_parts/`) | B: V4.0.1 (`misora_part/`) |
+| --- | --- | --- |
+| **Jumlah File** | 47 file | 103 file (50 `.py` + 50 `.context.md` + 3 meta) |
+| **Ukuran `INDEX.md**` | 14,7 KB (ringkas, tapi banyak simbol terpotong `(+33)`) | 79,9 KB (725 baris; memuat seluruh simbol + *Cross-part symbols*) |
+| **Ukuran Sidecar `.context.md**` | Tidak ada | **3,1–12,2 KB** (turun drastis dari 15–31 KB sebelumnya) |
+| **Ukuran `manifest.json**` | Tidak ada | **1,31 MB** (turun dari 2,45 MB) |
+| **Keseimbangan Chunk** | Masih ada *orphan chunk* (`part09` 25 baris / 1,5 KB) | Sangat merata (407–540 baris per part) |
+| **Konteks Fungsi Raksasa** | `part11` simbolnya `-` kosong di tengah `_build_main_panels` | `part_010.context.md` (4 KB) langsung beri scope, call graph, & 24 baris tetangga |
+| **Keutuhan Source `.py**` | Ada 2 baris header sisipan (geser nomor baris +3) | **100% byte-exact** (nomor baris 1:1 dengan `misora.py`) |
+
+---
+
+## Peningkatan V4.0.1 yang Paling Terasa
+
+* **Navigasi 1-kali-baca mengalahkan V1:** `INDEX.md` kini memiliki **Symbol jump map** lengkap plus bagian khusus **Cross-part symbols** yang langsung menandai 3 method lintas-part (`MisoraApp.__init__`, `_build_main_panels`, `on_replace_all`). Tabel Markdown di `INDEX.md` juga sudah utuh dan tidak pecah lagi.
+* **Sidecar jauh lebih bersih dan fokus:** Variabel lokal (`_w`, `_ch`, `r`, `g`, `b`, `.c`) sudah dibuang total, bug `\r` pada decorator sudah beres, dan *Imports* + *Constructor attributes* dipindahkan sekali saja ke `README_AI.md`. Akibatnya, `misora_part_004.context.md` turun dari 24,4 KB → 8,8 KB dan `Nearby declarations` sekarang akurat menunjuk method sebelum/sesudahnya.
+* **Panduan AI yang eksplisit:** `README_AI.md` secara tegas melarang AI memuat semua `.context.md` atau `manifest.json` untuk analisis rutin—ini sangat membantu menekan pemborosan token saat bekerja dengan agen otonom.
+
+---
+
+## Celah yang Masih Tersisa di V4.0.1
+
+Meski sudah layak jadi pilihan utama, ada **4 celah teknis nyata** di output `misora_part/` yang sebaiknya kamu poles di iterasi berikutnya:
+
+1. **Bug *false-positive* pada Call Graph (paling penting diperbaiki):**
+* Di `misora_part_010.context.md` (`_build_main_panels`) dan `misora_part_013.context.md` (`_open_speaker_autocomplete`, `_prompt_append_speaker_attribute`, `_on_toggle_line_numbers`), tertulis `Calls: ..., _ReplaceRowProxy.pack, _ReplaceRowProxy.pack_forget`. Padahal kode aslinya memanggil `widget.pack()` milik Tkinter, bukan `_ReplaceRowProxy`—resolver tampaknya mencocokkan nama method `.pack` secara global tanpa mengecek tipe/receiver-nya.
+* Kasus serupa muncul di `misora_part_013.context.md`: `_open_speaker_autocomplete` dan `_close_speaker_autocomplete` tercatat memanggil `MisoraApp.withdraw` dan `MisoraApp.deiconify`, padahal yang dipanggil adalah method milik `tk.Toplevel` (`popup.withdraw()`), bukan `self.withdraw()`.
+* **Risiko untuk AI:** AI bisa terkecoh mengira method UI biasa sedang menyembunyikan jendela utama atau bergantung pada `_ReplaceRowProxy`.
+* **Perbaikan:** Hanya petakan pemanggilan ke method class (`Class.method`) jika receiver-nya eksplisit `self.` / `cls.` di dalam class yang sama; jangan cocokkan nama method umum (`.pack`, `.grid`, `.destroy`, `.withdraw`, `.deiconify`) dari variabel lain.
+
+
+2. **`INDEX.md` membengkak menjadi 79,9 KB (~18k–20k token):**
+* Penyebab terbesarnya bukan jumlah simbolnya, melainkan **pengulangan nama file lengkap di link Markdown** (`[P024](misora_part_024_L11225-L11690.py)`) sebanyak >600 baris serta **SHA-256 penuh 64 karakter** pada 50 baris tabel `Parts`.
+* Bagi model atau MCP client yang ingin hemat konteks, membaca 80 KB hanya untuk mencari 1 nama method masih terasa berat dibandingkan 14,7 KB di V1.
+* **Perbaikan:** Cukup tulis `P024` (tanpa link file penuh yang berulang karena pemetaan `P024 -> filename` sudah ada di tabel `Parts` di atas) dan potong SHA-256 di tabel Markdown jadi 12 karakter (simpan 64 karakter hanya di `manifest.json`). Langkah ini bisa memangkas `INDEX.md` ke kisaran **25–30 KB** tanpa mengurangi informasi sedikit pun.
+
+
+3. **Urutan ASCII menyembunyikan atribut publik di `README_AI.md`:**
+* Di bagian `### Constructor attributes`, daftar diurutkan secara ASCII (`_` muncul sebelum huruf `a–z`) lalu dipotong setelah 100 item (`117 additional attributes omitted`). Akibatnya, semua atribut publik inti seperti `self.current_doc`, `self.open_documents`, `self.prefs`, `self.theme`, `self.undo_journal`, dan `self.logger` justru terpotong semua!
+* **Perbaikan:** Urutkan atribut publik (tanpa awalan `_`) lebih dulu sebelum atribut internal, atau tampilkan semuanya tanpa dipotong karena 117 atribut sisanya hanya menambah ~2 KB.
+
+
+4. **Detail minor di `INDEX.md` & repo Git:**
+* Di `Symbol jump map`, baris `MisoraApp` (`L730–L20612`) hanya mencantumkan `[P002]` alih-alih rentang `P002–P043`.
+* `manifest.json` (1,31 MB) masih ikut masuk ke repo `Misora-Reference`. Jika repo tersebut murni untuk referensi baca AI (bukan untuk dijalankan perintah `join`), mempertimbangkan flag seperti `--reference-only` (tanpa `manifest.json` atau hanya versi mini) akan membuat commit dan clone jauh lebih ringan.
+
+
+
+---
+
+## Rekomendasi Penggunaan
+
+Untuk proyek sebesar `misora.py` (24k+ baris), **pensiunkan V1 dan jadikan V4.0.1 sebagai standar**, lalu prioritaskan perbaikan **filter receiver `self.` di call graph** dan **kompresi `INDEX.md` dari 80 KB → ~28 KB**. Setelah dua hal itu beres, kombinasi V4.0.1 akan nyaris ideal untuk workflow audit multi-AI.
+
+Apakah kamu ingin saya bantu buatkan patch spesifikasi singkat (blueprint perbaikan) untuk *Riri Splitter* v4.0.2 agar kamu bisa langsung lempar ke AI coder yang menggarap script splitter-nya?
