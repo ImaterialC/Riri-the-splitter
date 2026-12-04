@@ -14,6 +14,7 @@ from .paths import normalize_path_text
 
 PROFILE_COUNT = 5
 STORE_VERSION = 1
+MAX_PROFILE_STORE_BYTES = 1024 * 1024
 _PROFILE_SAVE_LOCK = threading.RLock()
 
 
@@ -187,7 +188,18 @@ def load_store(path: Path | None = None) -> dict[str, Any]:
         }
 
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        with target.open("rb") as handle:
+            raw_payload = handle.read(MAX_PROFILE_STORE_BYTES + 1)
+        if len(raw_payload) > MAX_PROFILE_STORE_BYTES:
+            return defaults(
+                writable=False,
+                error=(
+                    f"The existing profile store at {target} exceeds the "
+                    f"{MAX_PROFILE_STORE_BYTES:,}-byte safety limit. "
+                    "The original file was left untouched; profile changes will not be saved."
+                ),
+            )
+        raw_text = raw_payload.decode("utf-8")
     except FileNotFoundError:
         return defaults(writable=True)
     except (OSError, UnicodeError) as exc:
