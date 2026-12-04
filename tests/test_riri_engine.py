@@ -307,6 +307,12 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn(str(canonical_folder), confirm_log.getvalue())
             self.assertNotIn(str(renamed_folder), confirm_log.getvalue())
 
+            purge_log = io.StringIO()
+            with contextlib.redirect_stdout(purge_log):
+                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
+            self.assertTrue(renamed_folder.is_dir())
+            self.assertTrue(canonical_folder.is_dir())
+
     def test_split_reuses_latest_numbered_output_cache_after_source_changes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -326,7 +332,7 @@ class EngineWorkflowTests(unittest.TestCase):
             first_output = output / "module_part"
             self.assertTrue(first_output.is_dir())
 
-            source.write_text(original + "new_value = 123\\n", encoding="utf-8")
+            source.write_text(original + "new_value = 123\n", encoding="utf-8")
             self.assertEqual(riri_engine.main(args), 0)
             latest_output = output / "module_2_part"
             self.assertTrue(first_output.is_dir())
