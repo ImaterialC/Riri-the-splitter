@@ -107,6 +107,43 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
 
             self.assertEqual(files, [regular])
 
+    def test_scanner_reports_file_metadata_errors_instead_of_silently_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source"
+            root.mkdir()
+            regular = root / "valid.py"
+            regular.write_text("value = 1\\n", encoding="utf-8")
+            inaccessible = root / "unreadable.py"
+            inaccessible.write_text("secret = 1\\n", encoding="utf-8")
+            original_lstat = Path.lstat
+
+            def selective_lstat(path: Path):
+                if path == inaccessible:
+                    raise PermissionError("simulated metadata access denial")
+                return original_lstat(path)
+
+            with mock.patch.object(Path, "lstat", autospec=True, side_effect=selective_lstat):
+                files, report = riri_engine.scan_source_files(
+                    root, None, recursive=True, extensions={".py"}, filter_extensions=True,
+                )
+
+            self.assertEqual(files, [regular])
+            self.assertEqual(len(report["errors"]), 1)
+            self.assertIn("unreadable.py", report["errors"][0])
+            self.assertIn("simulated metadata access denial", report["errors"][0])
+
+    def test_reparse_point_scan_fails_closed_when_a_subdirectory_cannot_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def inaccessible_walk(_root, **kwargs):
+                kwargs["onerror"](PermissionError("simulated directory access denial"))
+                return
+                yield  # pragma: no cover
+
+            with mock.patch.object(riri_engine.os, "walk", side_effect=inaccessible_walk):
+                with self.assertRaisesRegex(PermissionError, "simulated directory access denial"):
+                    riri_engine._contains_reparse_point(root)
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO special files are only available on Unix")
     def test_direct_fifo_input_is_rejected_without_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -120,6 +157,29 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
 
             self.assertEqual(result["status"], "skipped")
             self.assertEqual(result["reason"], "not a regular file")
+
+    def test_clean_aborts_without_deleting_when_directory_scan_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "output"
+            root.mkdir()
+            riri_engine._ensure_output_root(root)
+            protected = root / "module_part"
+            protected.mkdir()
+            sentinel = protected / "keep.txt"
+            sentinel.write_text("preserve", encoding="utf-8")
+
+            def inaccessible_walk(_root, **kwargs):
+                kwargs["onerror"](PermissionError("simulated clean scan denial"))
+                return
+                yield  # pragma: no cover
+
+            with mock.patch.object(riri_engine.os, "walk", side_effect=inaccessible_walk):
+                code = riri_engine.cmd_clean(SimpleNamespace(
+                    output_root=str(root), delete_modified=False, yes=True,
+                ))
+
+            self.assertEqual(code, 1)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
 
     def test_explicit_utf16_without_bom_splits_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
