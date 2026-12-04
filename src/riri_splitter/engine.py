@@ -1447,9 +1447,14 @@ def _source_part_dir_name(source: Path, disambiguate: bool = False) -> str:
     """Return a readable, extension-free directory name for one source file."""
     stem = source.stem.replace(".", "_").strip("._") or "source"
     if disambiguate:
-        extension = source.suffix.lstrip(".").replace(".", "_") or "noext"
-        identity = sha256_bytes(source.name.encode("utf-8"))[:6]
-        stem = f"{stem}_{extension}_{identity}"
+        # Reserve space for the extension and identity BEFORE truncating the
+        # readable stem. Keeping the hash at the tail prevents long common
+        # stems from erasing the disambiguator.
+        extension = _safe_filename(source.suffix.lstrip(".").replace(".", "_") or "noext", 16)
+        identity = sha256_bytes(source.name.encode("utf-8"))[:12]
+        suffix = f"_{extension}_{identity}"
+        stem_limit = max(1, 88 - len(suffix))
+        return f"{_safe_filename(stem, stem_limit)}{suffix}_part"
     return f"{_safe_filename(stem, 88)}_part"
 
 
@@ -1568,13 +1573,41 @@ def _is_binary(raw: bytes, requested_encoding: str = "auto") -> bool:
     return controls / len(sample) > 0.08
 
 
-def _part_dir_cache_valid(part_dir: Path, source_sha: str, config_sig: str) -> bool:
+def _part_dir_cache_valid(
+    part_dir: Path,
+    source_sha: str,
+    config_sig: str,
+    expected_config: Optional[dict[str, Any]] = None,
+) -> bool:
     try:
         manifest = load_part_manifest(part_dir)
     except (OSError, ValueError, RuntimeError):
         return False
-    if manifest.get("source_sha256") != source_sha or manifest.get("config_signature") != config_sig:
+    if manifest.get("source_sha256") != source_sha:
         return False
+
+    stored_signature = manifest.get("config_signature")
+    if expected_config is None:
+        if stored_signature != config_sig:
+            return False
+    else:
+        stored_config = manifest.get("config")
+        if not isinstance(stored_config, dict):
+            return False
+        stored_cache_config = {
+            key: value for key, value in stored_config.items() if key != "tool_version"
+        }
+        if stored_cache_config != expected_config:
+            return False
+        if stored_signature != config_sig:
+            # Backward compatibility: older manifests signed the complete config,
+            # including tool_version. Accept that legacy signature only when it
+            # exactly matches the config stored in the manifest.
+            legacy_signature = sha256_bytes(
+                json.dumps(stored_config, sort_keys=True).encode("utf-8")
+            )
+            if stored_signature != legacy_signature:
+                return False
     parts = manifest.get("parts")
     if not isinstance(parts, list) or not parts:
         return False
@@ -1820,8 +1853,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         "context_lines": args.context_lines, "extended_output": extended_output,
         "encoding": codec, "parser_mode": "auto-v1",
     }
-    config_sig = sha256_bytes(json.dumps(config, sort_keys=True).encode("utf-8"))
-    if _part_dir_cache_valid(part_dir, source_sha, config_sig) and not args.force:
+    # Tool version remains in the manifest for provenance, but a patch
+    # release alone does not change the bytes or split configuration.
+    cache_config = {key: value for key, value in config.items() if key != "tool_version"}
+    config_sig = sha256_bytes(json.dumps(cache_config, sort_keys=True).encode("utf-8"))
+    if _part_dir_cache_valid(part_dir, source_sha, config_sig, expected_config=cache_config) and not args.force:
         cached_parts = len(load_part_manifest(part_dir).get("parts", []))
         return finish({"status": "cached", "source": str(source), "parts": cached_parts, "output": str(part_dir),
                        "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
@@ -2891,6 +2927,34 @@ def cmd_split(args: argparse.Namespace) -> int:
         args.duplicate_part_sources = {
             source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
+
+        # Preflight every destination before creating the output marker or writing
+        # any source. This is a final guard against sanitization/hash collisions,
+        # including collisions on case-insensitive Windows filesystems.
+        planned_destinations: dict[str, Path] = {}
+        for source_path in files:
+            destination = _source_part_dir(
+                output_root,
+                source_path,
+                input_root,
+                group_parts=bool(args.group_parts),
+                duplicate_part_sources=args.duplicate_part_sources,
+            )
+            destination_key = os.path.normcase(os.path.abspath(str(destination)))
+            previous_source = planned_destinations.get(destination_key)
+            if previous_source is not None:
+                try:
+                    previous_label = previous_source.relative_to(input_root).as_posix()
+                    current_label = source_path.relative_to(input_root).as_posix()
+                except ValueError:
+                    previous_label, current_label = previous_source.name, source_path.name
+                raise RuntimeError(
+                    "Output directory collision detected before writing: "
+                    f"{previous_label} and {current_label} both map to {destination.name}. "
+                    "No source output was written."
+                )
+            planned_destinations[destination_key] = source_path
+
         def source_display(path: Path) -> str:
             try:
                 relative = path.relative_to(input_root)

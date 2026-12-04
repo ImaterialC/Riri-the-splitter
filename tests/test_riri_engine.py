@@ -862,5 +862,174 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertNotIn(str(output / "subpart" / "src" / "alpha_part"), contents)
 
 
+    def test_long_duplicate_stems_keep_distinct_outputs_with_and_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            stem_prefix = "A" * 90
+            sources = [
+                source_root / f"{stem_prefix}1.py",
+                source_root / f"{stem_prefix}2.py",
+            ]
+            originals = {}
+            for index, source in enumerate(sources):
+                original = "".join(
+                    f"def operation_{index}_{item}():\n    return {item}\n\n"
+                    for item in range(36)
+                ).encode("utf-8")
+                source.write_bytes(original)
+                originals[source.name] = original
+
+            output = base / "output"
+            args = [
+                "split", str(source_root), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--no-subpart",
+            ]
+
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dirs = sorted(output.glob("*_part"))
+            self.assertEqual(len(part_dirs), 2)
+            manifests = {
+                riri_engine.load_part_manifest(part_dir)["source_name"]: part_dir
+                for part_dir in part_dirs
+            }
+            self.assertEqual(set(manifests), set(originals))
+
+            # A forced refresh must refresh two independent destinations, not
+            # replace the first source's output with the second source's output.
+            self.assertEqual(riri_engine.main(args + ["--force"]), 0)
+            refreshed_dirs = sorted(output.glob("*_part"))
+            self.assertEqual(len(refreshed_dirs), 2)
+            self.assertFalse(list(output.glob("*_part.backup-*")))
+            refreshed = {
+                riri_engine.load_part_manifest(part_dir)["source_name"]: part_dir
+                for part_dir in refreshed_dirs
+            }
+            self.assertEqual(set(refreshed), set(originals))
+            for name, part_dir in refreshed.items():
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+                restored = base / f"restored-{name}"
+                self.assertEqual(
+                    riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                    0,
+                )
+                self.assertEqual(restored.read_bytes(), originals[name])
+
+    def test_split_preflights_output_directory_uniqueness_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            for name in ("alpha.py", "beta.py"):
+                (source_root / name).write_text(
+                    "".join(f"value_{index} = {index}\n" for index in range(60)),
+                    encoding="utf-8",
+                )
+            output = base / "output"
+            log = io.StringIO()
+            with patch.object(
+                riri_engine, "_source_part_dir", return_value=output / "same_part"
+            ), contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--no-subpart", "--force",
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("Output directory collision detected before writing", log.getvalue())
+            self.assertIn("No source output was written", log.getvalue())
+            self.assertFalse(output.exists())
+
+
+    def test_patch_version_change_reuses_legacy_cache_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "upgrade.py"
+            output = base / "output"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(36)),
+                encoding="utf-8",
+            )
+            args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+
+            first = riri_engine.split_one(source, output, source.parent, args)
+            self.assertEqual(first["status"], "split")
+            part_dir = Path(first["output"])
+            manifest_path = part_dir / "manifest.json"
+            manifest = riri_engine.load_part_manifest(part_dir)
+
+            # Simulate a cache produced by the previous implementation, whose
+            # signature included tool_version in the complete config dictionary.
+            legacy_signature = riri_engine.sha256_bytes(
+                json.dumps(manifest["config"], sort_keys=True).encode("utf-8")
+            )
+            manifest["config_signature"] = legacy_signature
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+
+            previous_tool_version = manifest["tool_version"]
+            with patch.object(riri_engine, "TOOL_VERSION", "99.0.0"):
+                second = riri_engine.split_one(source, output, source.parent, args)
+
+            self.assertEqual(second["status"], "cached")
+            self.assertEqual(second["output"], str(part_dir))
+            self.assertEqual(manifest["tool_version"], previous_tool_version)
+            self.assertEqual(
+                riri_engine.load_part_manifest(part_dir)["tool_version"],
+                previous_tool_version,
+            )
+
+
+
+    def test_bomless_utf16_and_utf32_with_explicit_encoding_split_and_join(self) -> None:
+        source_text = "".join(
+            f"value_{index:04d} = {index}\n"
+            for index in range(240)
+        )
+        codecs = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+        for codec in codecs:
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "wide.py"
+                output = base / "output"
+                original = source_text.encode(codec)  # Deliberately no BOM.
+                source.write_bytes(original)
+
+                self.assertFalse(
+                    riri_engine._is_binary(original[:8192], codec),
+                    f"explicit {codec} must not be rejected for NUL bytes",
+                )
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--encoding", codec, "--max-lines", "24",
+                    "--max-bytes", "65536", "--max-tokens", "9000",
+                    "--threshold-lines", "1", "--threshold-bytes", "0",
+                    "--compact-output",
+                ])
+                self.assertEqual(code, 0)
+                part_dir = output / "wide_part"
+                self.assertTrue(part_dir.is_dir())
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+                restored = base / "restored.py"
+                self.assertEqual(
+                    riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                    0,
+                )
+                self.assertEqual(restored.read_bytes(), original)
+
+
 if __name__ == "__main__":
     unittest.main()
