@@ -306,6 +306,39 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
             self.assertIn(str(canonical_folder), confirm_log.getvalue())
             self.assertNotIn(str(renamed_folder), confirm_log.getvalue())
+
+    def test_split_reuses_latest_numbered_output_cache_after_source_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n" for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            first_output = output / "module_part"
+            self.assertTrue(first_output.is_dir())
+
+            source.write_text(original + "new_value = 123\\n", encoding="utf-8")
+            self.assertEqual(riri_engine.main(args), 0)
+            latest_output = output / "module_2_part"
+            self.assertTrue(first_output.is_dir())
+            self.assertTrue(latest_output.is_dir())
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args), 0)
+            self.assertIn("[CACHED]", log.getvalue())
+            self.assertIn(str(latest_output), log.getvalue())
+            self.assertFalse((output / "module_3_part").exists())
+
     def test_existing_output_confirmation_check_and_purge_for_standard_folder(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -355,6 +388,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
             self.assertFalse(manual.exists())
             self.assertTrue(part_dir.is_dir())
+
     def test_purge_restores_previous_output_when_replacement_split_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
