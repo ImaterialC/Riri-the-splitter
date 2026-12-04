@@ -4104,7 +4104,13 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 candidate_name,
             ) is not None
             if (is_part_folder or is_refresh_backup) and _owned_part_dir(candidate):
-                if _contains_reparse_point(candidate):
+                try:
+                    contains_reparse = _contains_reparse_point(candidate)
+                except OSError as exc:
+                    walk_errors.append(f"{candidate}: could not complete reparse-point scan: {exc}")
+                    dirs.remove(d)
+                    continue
+                if contains_reparse:
                     print(f"[PRESERVED] {candidate} contains a symbolic link or junction")
                 else:
                     changed, details = _owned_directory_has_manual_changes(candidate)
