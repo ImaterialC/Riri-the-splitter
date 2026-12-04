@@ -1533,9 +1533,13 @@ def _source_part_dir(
     duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
     for sequence in range(1, 10000):
         candidate = parent / _source_part_dir_name(source, disambiguate=duplicate, sequence=sequence)
+        # Check reparse points before exists(): a dangling symlink reports
+        # exists() == False but is still not a free output path.
+        if candidate.is_symlink() or _is_junction(candidate):
+            continue
         if not candidate.exists():
             return candidate
-        if candidate.is_symlink() or _is_junction(candidate) or not _owned_part_dir(candidate):
+        if not _owned_part_dir(candidate):
             continue
         if force or not skip_existing:
             return candidate
