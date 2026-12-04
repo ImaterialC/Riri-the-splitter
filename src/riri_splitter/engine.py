@@ -784,7 +784,7 @@ def analyse_markdown(text: str) -> Analysis:
     fence: tuple[str, int] | None = None
     for line_no, line in enumerate(physical_lines(text), 1):
         if fence is not None:
-            closing = re.match(r"^ {0,3}(`{3,}|~{3,})[ \\t]*$", line)
+            closing = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
             if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
                 fence = None
             continue
@@ -797,7 +797,7 @@ def analyse_markdown(text: str) -> Analysis:
                 fence = (marker[0], len(marker))
                 continue
 
-        m = re.match(r"^ {0,3}(#{1,6})\\s+(.+?)\\s*#*\\s*$", line)
+        m = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
         if m:
             level, title = len(m.group(1)), m.group(2)
             while stack and stack[-1][0] >= level:
