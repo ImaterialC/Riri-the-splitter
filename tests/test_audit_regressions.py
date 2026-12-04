@@ -258,7 +258,7 @@ class AuditRegressionTests(unittest.TestCase):
                 ])
 
             self.assertEqual(code, 2)
-            self.assertIn("symbolic-link/junction Join output path", output.getvalue())
+            self.assertIn("symbolic-link/junction in Join output path", output.getvalue())
             self.assertFalse((external / "restored.py").exists())
             self.assertFalse(list(external.glob(".restored.py.*.tmp")))
 
