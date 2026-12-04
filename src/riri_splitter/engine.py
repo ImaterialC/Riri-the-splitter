@@ -1533,10 +1533,34 @@ def _ensure_safe_output_parent(output_root: Path, output_parent: Path) -> None:
         if not current.is_dir():
             raise RuntimeError(f"Output path component is not a directory: {current}")
 
-def _looks_sensitive(path: Path) -> bool:
-    """Recognize well-known credential files and credential-store directories."""
+def _looks_sensitive(path: Path, input_root: Path) -> bool:
+    """Recognize credentials relative to the user's selected source root.
+
+    Absolute ancestors above the selected root are deliberately excluded: a
+    project nested under a directory named ".ssh" must not make every file in
+    that project look like a credential. The selected root itself remains in
+    scope, as do all descendants, so scanning an actual credential store stays
+    protected.
+    """
     name = path.name.casefold()
-    normalized_parts = tuple(part.casefold() for part in path.parts)
+    try:
+        relative = path.relative_to(input_root)
+        root_parts = tuple(part.casefold() for part in input_root.parts)
+        root_context = (input_root.name.casefold(),)
+    except ValueError:
+        # Be conservative for an out-of-root caller: inspect the leaf only.
+        relative = Path(path.name)
+        root_parts = ()
+        root_context = ()
+
+    # Preserve the two-component credential stores when the selected root is
+    # itself ".config/gh" or ".config/gcloud".
+    for sequence in SENSITIVE_PATH_SEQUENCES:
+        if len(root_parts) >= len(sequence) and root_parts[-len(sequence):] == sequence:
+            root_context = sequence
+            break
+
+    normalized_parts = root_context + tuple(part.casefold() for part in relative.parts)
     if name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.casefold() in SENSITIVE_SUFFIXES:
         return True
     if set(normalized_parts).intersection(SENSITIVE_DIR_NAMES):
@@ -1814,7 +1838,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     phase("Classify and decode")
     if _is_binary(raw, args.encoding):
         return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": "binary file"})
-    if _looks_sensitive(source) and not args.include_sensitive:
+    if _looks_sensitive(source, input_root) and not args.include_sensitive:
         return finish({"status": "skipped", "source": str(source), "bytes": len(raw),
                        "reason": "sensitive filename (use --include-sensitive to opt in)"})
     try:
