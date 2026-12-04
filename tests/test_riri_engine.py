@@ -274,7 +274,12 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(riri_engine.main(args), 0)
             renamed = output / "renamed_output_folder"
             (output / "module_part").rename(renamed)
-            with patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1):
+            with (
+                patch.object(riri_engine, "_owned_part_dir", return_value=True),
+                patch.object(riri_engine, "_contains_reparse_point", return_value=False),
+                patch.object(riri_engine, "load_part_manifest", return_value={}),
+                patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1),
+            ):
                 valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
                 self.assertFalse(valid)
                 self.assertIn("safety limit", detail)
