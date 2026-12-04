@@ -286,6 +286,10 @@ class EngineWorkflowTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
+            with patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1):
+                valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
+                self.assertFalse(valid)
+                self.assertIn("safety limit", detail)
             source.write_text(original + "new_value = 100\n", encoding="utf-8")
             with contextlib.redirect_stdout(log := io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)

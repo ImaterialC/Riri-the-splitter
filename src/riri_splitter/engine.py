@@ -1564,6 +1564,11 @@ def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[
             return False, "part directory contains a symbolic link or junction"
         manifest = load_part_manifest(part_dir)
         source_size = source.stat().st_size
+        if source_size > MAX_RECONSTRUCTION_BYTES:
+            return False, (
+                f"selected monolith exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                "integrity-check safety limit"
+            )
         source_digest = sha256_file(source)
         if source_size != int(manifest.get("source_bytes", -1)):
             return False, "selected monolith byte count differs from the recorded source"
@@ -1578,6 +1583,11 @@ def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[
             if part_path.is_symlink() or _is_junction(part_path) or not part_path.is_file():
                 return False, f"missing or unsafe source part: {filename}"
             part_size = part_path.stat().st_size
+            if reconstructed_bytes + part_size > MAX_RECONSTRUCTION_BYTES:
+                return False, (
+                    f"reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                    "integrity-check safety limit"
+                )
             part_digest = hashlib.sha256()
             with part_path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
