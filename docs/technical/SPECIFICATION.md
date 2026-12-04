@@ -58,7 +58,7 @@ The selected Output is an effective parent directory. For every eligible source 
 
 The output root contains an ownership marker used by safe cleanup. A multi-file scan creates a project navigation index named `0_INDEX_<project>.md` in the effective output root. Every per-source directory contains its own `0_INDEX_<source>.md` plus exact-byte source parts. The index filename sorts before the machine manifest, AI guide, and source parts. The `subpart/` container itself has no third index.
 
-Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. In extended-context mode, each Markdown sidecar uses the exact same basename as its paired source part and changes only the extension, for example `P01L1-60_module.md`. This one-to-one naming keeps each context file visibly attached to the script part it describes.
+Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. In extended-context mode, each Markdown sidecar uses the exact same basename as its paired non-Markdown source part and changes only the extension, for example `P01L1-60_module.md`. When the source part is itself Markdown, the sidecar instead appends `.context.md` to the complete part filename (for example `P01L1-60_notes.md.context.md`) to avoid overwriting the source part.
 
 ### Compact mode (default for new profiles)
 

@@ -187,6 +187,14 @@ class EngineWorkflowTests(unittest.TestCase):
             riri_engine._part_source_filename(source, 1, 1000, 1, 60),
             "P0001L1-60_module.py",
         )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_misora.py"),
+            "P01L1-397_misora.md",
+        )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_notes.md"),
+            "P01L1-397_notes.md.context.md",
+        )
 
     def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -316,6 +324,43 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(b"".join(path.read_bytes() for path in previous_parts), previous_bytes)
             self.assertTrue(self._source_index_file(fresh).is_file())
             self.assertEqual(riri_engine.main(["verify", str(fresh)]), 0)
+
+    def test_markdown_source_parts_keep_unique_extended_context_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "notes.md"
+            output = base / "generated"
+            original = "".join(
+                f"## Section {index}\\n\\nContent for section {index}.\\n\\n"
+                for index in range(24)
+            ).encode("utf-8")
+            source.write_bytes(original)
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dir = output / "notes_part"
+            manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertGreater(len(manifest["parts"]), 1)
+            for item in manifest["parts"]:
+                self.assertNotEqual(item["filename"], item["context_filename"])
+                self.assertEqual(
+                    item["context_filename"],
+                    f'{item["filename"]}.context.md',
+                )
+                self.assertTrue((part_dir / item["filename"]).is_file())
+                self.assertTrue((part_dir / item["context_filename"]).is_file())
+            source_parts = b"".join(
+                (part_dir / item["filename"]).read_bytes()
+                for item in manifest["parts"]
+            )
+            self.assertEqual(source_parts, original)
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
 
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

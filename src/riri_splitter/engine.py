@@ -1510,8 +1510,12 @@ def _part_source_filename(source: Path, part_number: int, total_parts: int, star
 
 
 def _part_context_filename(part_filename: str) -> str:
-    """Name a Markdown sidecar exactly like its paired source part, with .md extension."""
-    return f"{Path(part_filename).stem}.md"
+    """Name a Markdown sidecar from its paired part without colliding with Markdown parts."""
+    part_path = Path(part_filename)
+    if part_path.suffix.lower() == ".md":
+        # A Markdown source part already occupies the exact paired-basename .md name.
+        return f"{part_path.name}.context.md"
+    return f"{part_path.stem}.md"
 
 
 def _matching_owned_part_dirs(
