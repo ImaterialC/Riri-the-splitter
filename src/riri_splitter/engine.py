@@ -3885,7 +3885,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         part_tokens_total = sum(summary["part_tokens"] for _result, summary in part_summaries)
         markdown_tokens_total = sum(
             int(item.get("tokens") or 0) for item in output_artifacts
-            if item.get("kind") in {"AI navigation index", "optional context sidecar", "optional AI guide", "project navigation index"}
+            if item.get("kind") in {"AI navigation index", "AI symbol catalog", "optional context sidecar", "optional AI guide", "project navigation index"}
         )
         counts = {status: sum(1 for item in results if item.get("status") == status) for status in sorted({str(item.get("status", "unknown")) for item in results})}
         _emit("Output inventory:", "FILES")
@@ -3940,11 +3940,13 @@ def cmd_split(args: argparse.Namespace) -> int:
                 )
             else:
                 route_description = "index-only; no source parts were available"
+            catalog_route_tokens = int(route.get("symbol_catalog_tokens", 0)) if route["route_basis"] == "symbol" else 0
+            code_min = max(0, route["route_min"] - root_tokens - summary["index_tokens"] - catalog_route_tokens)
+            code_max = max(0, route["route_max"] - root_tokens - summary["index_tokens"] - catalog_route_tokens)
             _emit(
                 f"AI route for {source_label}: project INDEX ~{root_tokens:,} + source INDEX ~{summary['index_tokens']:,} + "
-                f"required code parts ~{route['route_min'] - root_tokens - summary['index_tokens']:,}–"
-                f"{route['route_max'] - root_tokens - summary['index_tokens']:,} heuristic tokens; average route ~{route['route_average']:,} "
-                f"heuristic tokens ({route_description}).",
+                f"symbol catalog ~{catalog_route_tokens:,} + required code parts ~{code_min:,}–{code_max:,} "
+                f"heuristic tokens; average route ~{route['route_average']:,} heuristic tokens ({route_description}).",
                 "AI ROUTE",
             )
             if route["whole_source_tokens"]:
@@ -3961,7 +3963,7 @@ def cmd_split(args: argparse.Namespace) -> int:
                     f"README_AI.md adds ~{route['readme_tokens']:,} tokens once. These are not included in the default route.",
                     "AI ROUTE",
                 )
-        _emit("Navigation rule: read the project 0_INDEX first (when present), then the selected source 0_INDEX, then only linked P-part files. Do not open 1_MANIFEST.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
+        _emit("Navigation rule: read the project 0_INDEX first (when present), then the selected source 0_INDEX; search 3_SYMBOL_CATALOG for symbol lookup, open only linked P-part files, and read exact linked context notes only when needed. Do not open 1_MANIFEST.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
         elapsed = time.perf_counter() - run_started
         _emit(f"Split run finished in {_format_elapsed(elapsed)}. Output root: {output_root}", "RESULT")
         all_candidates_skipped = bool(results) and skipped_count == len(results)

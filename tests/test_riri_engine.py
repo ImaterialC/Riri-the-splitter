@@ -956,6 +956,15 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertNotIn('"symbols":', index)
             catalog = (part_dir / riri_engine.SYMBOL_CATALOG).read_text(encoding="utf-8")
             machine_manifest = (part_dir / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
+            ai_summary = riri_engine._summarize_part_directory(part_dir)
+            self.assertGreater(ai_summary["symbol_catalog_tokens"], 0)
+            ai_route = riri_engine._simulate_ai_symbol_route(ai_summary, 0)
+            self.assertEqual(ai_route["route_basis"], "symbol")
+            self.assertEqual(ai_route["symbol_catalog_tokens"], ai_summary["symbol_catalog_tokens"])
+            self.assertGreaterEqual(
+                ai_route["route_min"],
+                ai_summary["index_tokens"] + ai_summary["symbol_catalog_tokens"],
+            )
             self.assertIn("## Symbols", catalog)
             self.assertIn("item_0", catalog)
             self.assertIn('"symbols":', machine_manifest)
