@@ -3434,8 +3434,6 @@ def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
             raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
 
 
-            raise RuntimeError(f"Refusing a symbolic-link/junction Join output path: {current}")
-
 
 def cmd_verify(args: argparse.Namespace) -> int:
     requested_part_dir = Path(args.part_dir).expanduser().absolute()
