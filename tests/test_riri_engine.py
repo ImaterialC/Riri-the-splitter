@@ -157,6 +157,93 @@ class EngineWorkflowTests(unittest.TestCase):
         for start, end, _before, _after in ranges:
             self.assertLessEqual(sum(atom.token_estimate for atom in atoms[start:end]), 1000)
 
+    def test_count_aware_part_filename_width(self) -> None:
+        source = Path("module.py")
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 9, 1, 60),
+            "P1L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 10, 10, 541, 600),
+            "P10L541-600_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 10, 1, 60),
+            "P01L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 100, 100, 5941, 6000),
+            "P100L5941-6000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 100, 1, 60),
+            "P001L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1000, 1000, 59941, 60000),
+            "P1000L59941-60000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 1000, 1, 60),
+            "P0001L1-60_module.py",
+        )
+
+    def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            output.mkdir()
+            foreign = output / "module_part"
+            foreign.mkdir()
+            sentinel = foreign / "notes.txt"
+            sentinel.write_text("user-owned content", encoding="utf-8")
+            source.write_text(
+                "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+
+            self.assertEqual(code, 0)
+            generated = output / "module_2_part"
+            self.assertTrue(generated.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "user-owned content")
+            self.assertEqual(list(foreign.iterdir()), [sentinel])
+            self.assertTrue(self._source_index_file(generated).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
+
+    def test_changed_source_uses_new_sibling_and_keeps_previous_result(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24))
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            previous = output / "module_part"
+            previous_parts = sorted(previous.glob("P*.py"))
+            previous_bytes = b"".join(path.read_bytes() for path in previous_parts)
+
+            source.write_text(original + "new_value = 123\\n", encoding="utf-8")
+            self.assertEqual(riri_engine.main(args), 0)
+            fresh = output / "module_2_part"
+            self.assertTrue(previous.is_dir())
+            self.assertEqual(b"".join(path.read_bytes() for path in previous_parts), previous_bytes)
+            self.assertTrue(self._source_index_file(fresh).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(fresh)]), 0)
+
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
