@@ -1376,14 +1376,14 @@ class RiriDashboard:
     def _ask_existing_output_action(self, payload: dict[str, Any]) -> str | None:
         paths = payload.get("paths", []) if isinstance(payload, dict) else []
         safe_paths = [str(item) for item in paths if isinstance(item, str)]
-        path_text = "\\n".join(safe_paths[:6])
+        path_text = "\n".join(safe_paths[:6])
         if len(safe_paths) > 6:
-            path_text += f"\\n… and {len(safe_paths) - 6} more folder(s)"
+            path_text += f"\n… and {len(safe_paths) - 6} more folder(s)"
         message = (
-            "Riri found existing split output for this source.\\n\\n"
-            f"{path_text or '(folder details unavailable)'}\\n\\n"
+            "Riri found existing split output for this source.\n\n"
+            f"{path_text or '(folder details unavailable)'}\n\n"
             "Purge permanently deletes every item inside the listed Riri-owned output folders, "
-            "including extra/manual files, then creates a fresh split. Unrelated or unowned folders are not purged.\\n\\n"
+            "including extra/manual files, then creates a fresh split. Unrelated or unowned folders are not purged.\n\n"
             "Check Integrity compares the reconstructed part bytes with the selected monolith. "
             "Cancel leaves the existing output untouched."
         )

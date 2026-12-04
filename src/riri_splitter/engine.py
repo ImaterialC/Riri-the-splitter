@@ -1584,16 +1584,6 @@ def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[
                 return False, f"byte-count mismatch: {filename}"
             if part_digest.hexdigest() != item.get("sha256"):
                 return False, f"SHA-256 mismatch: {filename}"
-            if extended:
-                context_name = _safe_manifest_filename(item.get("context_filename"))
-                expected_context_name = _part_context_filename(filename)
-                if context_name != expected_context_name:
-                    return False, f"context sidecar name does not match its source part: {context_name}"
-                context_path = part_dir / context_name
-                if context_path.is_symlink() or _is_junction(context_path) or not context_path.is_file():
-                    return False, f"missing or unsafe context sidecar: {context_name}"
-                if sha256_file(context_path) != item.get("context_sha256"):
-                    return False, f"context sidecar SHA-256 mismatch: {context_name}"
         reconstructed_digest = reconstruction.hexdigest()
         if reconstructed_bytes != source_size:
             return False, "reconstructed byte count differs from the selected monolith"
@@ -3179,6 +3169,7 @@ def cmd_split(args: argparse.Namespace) -> int:
                     if source_path.resolve().is_relative_to(input_root.resolve())
                     else source_path.name
                 ),
+                "source_name": source_path.name,
                 "path": str(part_dir),
             }
             for source_path, matches in existing_outputs_by_source.items()
@@ -3244,12 +3235,9 @@ def cmd_split(args: argparse.Namespace) -> int:
                 manifest = load_part_manifest(part_dir)
                 if (
                     manifest.get("source_relative_path") != record["source"]
-                    or manifest.get("source_name") != part_dir.name.removesuffix("_part")
+                    or manifest.get("source_name") != record["source_name"]
                 ):
-                    # Source names may carry a sequence/hash suffix or a manually
-                    # renamed folder; only the source-relative identity is authoritative.
-                    if manifest.get("source_relative_path") != record["source"]:
-                        raise RuntimeError(f"Output identity changed before purge; refusing to delete: {part_dir}")
+                    raise RuntimeError(f"Output identity changed before purge; refusing to delete: {part_dir}")
             for record in purge_records:
                 part_dir = Path(record["path"])
                 _rmtree_writable(part_dir)
