@@ -218,7 +218,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             root = Path(folder)
             source = root / "module.py"
             source.write_text(
-                "".join(f"value_{index} = {index}\\n" for index in range(40)),
+                "".join(f"value_{index} = {index}\n" for index in range(40)),
                 encoding="utf-8",
             )
             output = root / "output"
@@ -233,7 +233,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             part_dir = output / "module_part"
             manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["parts"][0]["filename"] = "bad\\x00name.py"
+            manifest["parts"][0]["filename"] = "bad\x00name.py"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             clean_code = riri_engine.cmd_clean(SimpleNamespace(
