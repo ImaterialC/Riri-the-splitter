@@ -287,7 +287,7 @@ class EngineWorkflowTests(unittest.TestCase):
             integrity_log = io.StringIO()
             with contextlib.redirect_stdout(integrity_log):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
-            self.assertIn("[PASS]", integrity_log.getvalue())
+            self.assertIn("PASS: misora.py", integrity_log.getvalue())
             self.assertIn(renamed_folder.name, integrity_log.getvalue())
 
             log = io.StringIO()
