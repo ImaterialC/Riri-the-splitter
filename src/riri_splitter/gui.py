@@ -364,7 +364,7 @@ class RiriDashboard:
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
         open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
         open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
-        self._tip(open_output, "Open the effective output folder in your file manager. If the subfolder does not exist yet, open its parent.")
+        self._tip(open_output, "Open the selected output parent/effective container. Use the bottom-right Open Folder after Split Now to jump directly to the generated index folder.")
         self.output_subfolder_check = ttk.Checkbutton(
             box, text="Use subfolder", variable=self.output_subfolder_enabled,
             command=self._update_output_subfolder_state,
@@ -490,13 +490,13 @@ class RiriDashboard:
             output_options.columnconfigure(column, weight=0)
 
         self.extended_context_check = ttk.Checkbutton(
-            output_options, text="Include manifest.json + extended context",
+            output_options, text="Extended AI context",
             variable=self.extended_context,
         )
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self._tip(
             self.extended_context_check,
-            "Off (default): keep source parts and INDEX.md only; Join/Verify metadata is embedded in INDEX.md. On: additionally write manifest.json, README_AI.md, and per-part context sidecars. Source parts remain byte-exact.",
+            "Off (default): keep the 0_INDEX_<source>.md navigation index and exact source parts; compact integrity data is embedded in the index. On: additionally write 1_MANIFEST.json, 2_README_AI.md, and Q-prefixed context sidecars. Source parts remain byte-exact.",
         )
 
         self.group_parts_check = ttk.Checkbutton(
