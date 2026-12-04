@@ -281,7 +281,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source.write_text(original + "new_value = 100\n", encoding="utf-8")
             with contextlib.redirect_stdout(log := io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)
-            self.assertIn("[INTEGRITY FAIL]", log.getvalue())
+            self.assertIn("FAIL: module.py", log.getvalue())
             self.assertTrue(manual.is_file())
 
             with contextlib.redirect_stdout(io.StringIO()):
@@ -730,7 +730,6 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse((part_dir / riri_engine.README_AI).exists())
             integrity_path = part_dir / riri_engine.COMPACT_METADATA
             self.assertFalse(integrity_path.exists())
-            self.assertEqual(list(part_dir.glob("*.context.md")), [])
             part_files = sorted(part_dir.glob("*.py"))
             self.assertGreaterEqual(len(part_files), 2)
             self.assertEqual(b"".join(item.read_bytes() for item in part_files), original)
@@ -738,6 +737,7 @@ class EngineWorkflowTests(unittest.TestCase):
             index_path = self._source_index_file(part_dir)
             index = index_path.read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertTrue(all(not item.get("context_filename") for item in manifest["parts"]))
             ordered_names = sorted(item.name for item in part_dir.iterdir())
             self.assertEqual(ordered_names[0], index_path.name)
             self.assertLess(ordered_names.index(index_path.name), ordered_names.index(min(item["filename"] for item in manifest["parts"])))
