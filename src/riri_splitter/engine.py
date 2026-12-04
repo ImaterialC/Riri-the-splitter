@@ -3475,7 +3475,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             # Treat only this exact generated suffix as a candidate; ownership
             # and manual-change checks below remain mandatory before deletion.
             is_refresh_backup = re.search(
-                r"(?:_part|\\.parts)\\.backup-\\d{8}-\\d{6}-[0-9a-f]{6}$",
+                r"(?:_part|\.parts)\.backup-\d{8}-\d{6}-[0-9a-f]{6}$",
                 candidate_name,
             ) is not None
             if (is_part_folder or is_refresh_backup) and _owned_part_dir(candidate):
