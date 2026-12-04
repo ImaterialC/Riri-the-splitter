@@ -54,25 +54,27 @@ Estimate samples up to 64 KiB per candidate file. Small files may be read in ful
 
 ## Output contract
 
-The selected Output is a parent directory. For every eligible source file, Riri creates a per-source directory named `<source-stem>_part`. Multi-file scans may group those directories under `subpart/`; the independent Use subfolder option can add a container such as `part/` above the result layout.
+The selected Output is an effective parent directory. For every eligible source file, Riri creates a per-source directory named `<source-stem>_part`. Multi-file scans may group those directories under `subpart/`; the independent Use subfolder option can add a container such as `part/` above the result layout. Existing unrelated files and folders are never cleared to make room for output. If a per-source destination is occupied by a foreign folder or a modified previous result, Riri preserves it and selects a free numbered sibling (for example, `module_2_part`). A matching, intact result can still be reused from cache.
 
-The output root contains an ownership marker used by safe cleanup. A project-level `INDEX.md` is created for multi-file folder scans and links to each per-source index. A single-file run does not create a redundant project index. Each per-source directory contains the exact-byte source parts and an `INDEX.md` with part ranges and navigation information. The `subpart/` container itself has no third index.
+The output root contains an ownership marker used by safe cleanup. A multi-file scan creates a project navigation index named `0_INDEX_<project>.md` in the effective output root. Every per-source directory contains its own `0_INDEX_<source>.md` plus exact-byte source parts. The index filename sorts before the machine manifest, AI guide, and source parts. The `subpart/` container itself has no third index.
+
+Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. Optional context sidecars begin with `Q` so they sort after the index and source parts.
 
 ### Compact mode (default for new profiles)
 
-Compact mode keeps the per-source directory focused on source parts and `INDEX.md`, with `.riri-integrity.json` as machine-only metadata. Routine AI navigation is project index (when present) → per-source index → relevant source part(s). The integrity file supports Verify, Join, cache validation, stale-output checks, and safe Clean; do not load it into an AI prompt by default.
+Compact mode keeps the per-source directory focused on its `0_INDEX_<source>.md` navigation file and source parts. The machine integrity record is embedded in the index; no separate JSON metadata sidecar is written by default. Routine AI navigation is project index (when present) → per-source index → relevant source part(s). Do not load embedded machine metadata into an AI prompt.
 
 ### Extended context mode
 
-Extended mode adds `manifest.json`, `README_AI.md`, and per-part `*.context.md` sidecars. These artifacts provide optional AI reading guidance and local scope context. The manifest is also used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
+Extended mode adds `1_MANIFEST.json`, `2_README_AI.md`, and per-part `Q...*.context.md` sidecars. The index and machine metadata sort before the optional AI guide and source parts. The manifest is used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
 
 The optional generated `.gitignore` is a Git convenience only. It must not overwrite an existing `.gitignore`.
 
 ## Actions and integrity
 
 - **Estimate:** read metadata/sample data and compute planning projections; no generated output.
-- **Dry Run:** report source candidates and output plan without publishing parts.
-- **Split Now:** partition and publish generated files after integrity checks.
+- **Dry Run:** optional CLI preflight that applies scan filters and reports candidate files and output placement without publishing parts. It is useful before large or filter-sensitive batches, but is not required for everyday use and does not replace Estimate.
+- **Split Now:** partition and publish generated files after integrity checks; preserve foreign/manual output and allocate a free sibling destination when required.
 - **Verify Parts:** validate source/part digests, metadata, and reconstructability.
 - **Join Parts:** concatenate ordered parts to reconstruct the source; modified parts are rejected unless an explicit override is selected.
 - **Clean Output:** remove only unchanged, verifiably Riri-owned generated part directories and refresh backups. Modified files, extra files, and unowned directories are retained unless the explicit `--delete-modified` option is used.

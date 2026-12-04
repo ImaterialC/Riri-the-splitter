@@ -13,7 +13,7 @@ You can drag one source file or one project folder onto `run_gui.bat`. In the op
 ## 2. Choose the source and destination
 
 - **Source:** choose one source file or a project folder. For a folder, choose whether to include nested folders and filter by the listed extensions.
-- **Output folder:** choose the parent directory for generated results. Riri creates a separate `<source>_part` folder for each source file. The optional subfolder setting adds a container such as `part` before those result folders.
+- **Output folder:** choose the parent directory for generated results. Riri creates a separate `<source>_part` folder for each source file. The optional subfolder setting adds a container such as `part` before those result folders. Existing unrelated folders and files are preserved. If a source's output folder is already occupied by unrelated content or a modified previous result, Riri selects a free numbered sibling folder rather than clearing it.
 
 The source is not modified. Keep the output somewhere convenient to inspect or share.
 
@@ -23,11 +23,11 @@ For most projects, start with **Maximum budgets**. The configured line count is 
 
 Use **Estimate** before a large split. It reports eligible files, likely part counts, estimated size and tokens, and a runtime range. Estimates for larger files are based on a sample and scaling, so they are planning guidance—not exact tokenizer or runtime guarantees.
 
-**Dry Run** previews source selection and output placement without writing parts. It is optional, but useful when scanning a large folder or changing ignore patterns.
+**Dry Run** is an optional preflight (available from the command line) that walks the selected source, applies extension/ignore/sensitivity filters, and reports candidate files plus the destination plan without writing part files. It is useful before a large batch or after changing filters when you want to catch an empty/wrong scan early. It does not perform the actual split or replace Estimate; for everyday use, you can go straight from **Estimate** to **Split Now**.
 
 ## 4. Generate and navigate
 
-Choose **Split Now**. The activity tab reports progress and phase timing. When generation finishes, open the output folder and start with the project-level `INDEX.md` when one is present; then open the per-source `INDEX.md` and follow its links to the relevant part files.
+Choose **Split Now**. The activity tab reports progress and phase timing. The rightmost **Open Folder** action opens the folder containing the navigation index: for one source file it opens that file's part folder; for a multi-file scan it opens the effective output folder (including the selected Use subfolder). Start with the project-level `0_INDEX_<project>.md` when present, then open the relevant per-source `0_INDEX_<source>.md` and follow its links. Source parts use compact sortable names such as `P01L1-60_name.py`; the part number width grows with the total part count. Extended mode places `1_MANIFEST.json` and `2_README_AI.md` after the index and before the part files.
 
 Compact mode keeps output focused on source parts and navigation. Enable **Generate extended AI context (V4)** in the profile settings only when the additional per-part context notes and AI guide are useful.
 

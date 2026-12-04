@@ -119,6 +119,8 @@ class RiriDashboard:
         self._source_kind = "missing"
         self._pending_drop_raw: str | None = None
         self.busy = False
+        self.last_generated_folder: Path | None = None
+        self.open_generated_button: ttk.Button | None = None
         self.output_is_auto = True
         self.loading_profile = False
         self.updating_output = False
@@ -362,7 +364,7 @@ class RiriDashboard:
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
         open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
         open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
-        self._tip(open_output, "Open the effective output folder in your file manager. If the subfolder does not exist yet, open its parent.")
+        self._tip(open_output, "Open the selected output parent/effective container. Use the bottom-right Open Folder after Split Now to jump directly to the generated index folder.")
         self.output_subfolder_check = ttk.Checkbutton(
             box, text="Use subfolder", variable=self.output_subfolder_enabled,
             command=self._update_output_subfolder_state,
@@ -488,13 +490,13 @@ class RiriDashboard:
             output_options.columnconfigure(column, weight=0)
 
         self.extended_context_check = ttk.Checkbutton(
-            output_options, text="Include manifest.json + extended context",
+            output_options, text="Extended AI context",
             variable=self.extended_context,
         )
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self._tip(
             self.extended_context_check,
-            "Off (default): keep source parts and INDEX.md only; Join/Verify metadata is embedded in INDEX.md. On: additionally write manifest.json, README_AI.md, and per-part context sidecars. Source parts remain byte-exact.",
+            "Off (default): keep the 0_INDEX_<source>.md navigation index and exact source parts; compact integrity data is embedded in the index. On: additionally write 1_MANIFEST.json, 2_README_AI.md, and Q-prefixed context sidecars. Source parts remain byte-exact.",
         )
 
         self.group_parts_check = ttk.Checkbutton(
@@ -608,12 +610,12 @@ class RiriDashboard:
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
         actions = [
-            ("Estimate", self._estimate, "Scan eligible files and calculate approximate file-level and per-part line, byte, and token budgets. Does not write output."),
-            ("Dry Run", self._dry_run, "Preview eligible source files and the selected output destination without generating part files."),
-            ("Split Now", self._split, "Generate source parts using the selected strategy and budgets. Source files remain unchanged; output is written to the selected output folder."),
+            ("Estimate", self._estimate, "Planning estimate: approximate files, part counts, size, token load, and duration. It does not write output."),
+            ("Split Now", self._split, "Scan and generate the source parts now. Existing unrelated or manually changed output folders are preserved; Riri chooses a free sibling name when needed."),
             ("Verify Parts", self._verify, "Recheck part SHA-256 digests, metadata, generated sidecars, and byte-exact reconstruction against the source checksum."),
             ("Join Parts", self._join, "Reconstruct a source file by concatenating its numbered parts. Modified parts are rejected unless you explicitly allow them in the join dialog."),
             ("Clean Output", self._clean, "Delete only unchanged Riri-owned part directories under the selected output root. Modified parts, added files, and unowned folders are preserved."),
+            ("Open Folder", self._open_generated_folder, "Open the folder containing the navigation index from the last Split Now. Single file: its part folder. Multi-file: the effective output folder, including Use subfolder."),
         ]
         for index in range(len(actions)):
             bar.columnconfigure(index, weight=1, uniform="actions")
@@ -625,6 +627,9 @@ class RiriDashboard:
             )
             button.grid(row=0, column=index, sticky="ew", padx=(0, 3))
             self.action_buttons.append(button)
+            if label == "Open Folder":
+                self.open_generated_button = button
+                button.configure(state="disabled")
             self._tip(button, tip)
 
 
@@ -993,6 +998,29 @@ class RiriDashboard:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _open_generated_folder(self) -> None:
+        folder = self.last_generated_folder
+        if folder is None:
+            messagebox.showinfo("Open Folder", "Run Split Now or Clean Output first.")
+            return
+        self.status.set("Opening generated result folder...")
+
+        def worker() -> None:
+            try:
+                if not folder.is_dir():
+                    raise ValueError(f"The generated folder no longer exists: {folder}")
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except (OSError, ValueError) as exc:
+                self.messages.put(("open_folder_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _update_default_output(self) -> None:
         raw = self.source.get().strip().strip('"')
         if not raw:
@@ -1122,6 +1150,8 @@ class RiriDashboard:
         self.busy = busy
         for button in self.action_buttons:
             button.configure(state="disabled" if busy else "normal")
+        if self.open_generated_button is not None and not busy and self.last_generated_folder is None:
+            self.open_generated_button.configure(state="disabled")
 
     def _estimate(self) -> None:
         if self.busy:
@@ -1313,6 +1343,11 @@ class RiriDashboard:
                 assert process.stdout is not None
                 history_error = ""
                 for line in process.stdout:
+                    open_marker = "[OPEN] Open folder target: "
+                    if open_marker in line:
+                        target = line.split(open_marker, 1)[1].strip()
+                        if target:
+                            self.messages.put(("open_folder_target", target))
                     if not history_error:
                         try:
                             self.history.append(line.rstrip("\r\n"))
@@ -1334,6 +1369,10 @@ class RiriDashboard:
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
             return
+        if not dry_run:
+            self.last_generated_folder = None
+            if self.open_generated_button is not None:
+                self.open_generated_button.configure(state="disabled")
         self._run_engine(self._engine_args(config, dry_run=dry_run), "dry run" if dry_run else "split")
 
     def _dry_run(self) -> None:
@@ -1389,6 +1428,9 @@ class RiriDashboard:
             "Manually edited part folders will be preserved.",
         )
         if approved:
+            self.last_generated_folder = folder
+            if self.open_generated_button is not None:
+                self.open_generated_button.configure(state="normal")
             self._run_engine(["clean", str(folder), "--yes"], "clean")
 
     def _drain_messages(self) -> None:
@@ -1427,6 +1469,10 @@ class RiriDashboard:
                 self.status.set("Estimate failed.")
                 self._log(f"[ERROR] Estimate failed: {payload}")
                 messagebox.showerror("Estimate Error", str(payload))
+            elif kind == "open_folder_target":
+                self.last_generated_folder = Path(str(payload))
+                if self.open_generated_button is not None and not self.busy:
+                    self.open_generated_button.configure(state="normal")
             elif kind == "process_done":
                 label, code = payload
                 self._set_busy(False)

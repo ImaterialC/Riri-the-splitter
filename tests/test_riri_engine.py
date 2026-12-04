@@ -13,6 +13,16 @@ from riri_splitter import engine as riri_engine
 
 
 class EngineWorkflowTests(unittest.TestCase):
+    @staticmethod
+    def _source_index_file(part_dir: Path) -> Path:
+        candidates = sorted(part_dir.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else part_dir / "INDEX.md"
+
+    @staticmethod
+    def _project_index_file(root: Path) -> Path:
+        candidates = sorted(root.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else root / "INDEX.md"
+
     def test_txt_analysis_materializes_physical_lines_only_once(self) -> None:
         text = "paragraph\n\n" * 250 + "final paragraph\n"
         with patch.object(
@@ -147,6 +157,93 @@ class EngineWorkflowTests(unittest.TestCase):
         for start, end, _before, _after in ranges:
             self.assertLessEqual(sum(atom.token_estimate for atom in atoms[start:end]), 1000)
 
+    def test_count_aware_part_filename_width(self) -> None:
+        source = Path("module.py")
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 9, 1, 60),
+            "P1L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 10, 10, 541, 600),
+            "P10L541-600_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 10, 1, 60),
+            "P01L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 100, 100, 5941, 6000),
+            "P100L5941-6000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 100, 1, 60),
+            "P001L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1000, 1000, 59941, 60000),
+            "P1000L59941-60000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 1000, 1, 60),
+            "P0001L1-60_module.py",
+        )
+
+    def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            output.mkdir()
+            foreign = output / "module_part"
+            foreign.mkdir()
+            sentinel = foreign / "notes.txt"
+            sentinel.write_text("user-owned content", encoding="utf-8")
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+
+            self.assertEqual(code, 0)
+            generated = output / "module_2_part"
+            self.assertTrue(generated.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "user-owned content")
+            self.assertEqual(list(foreign.iterdir()), [sentinel])
+            self.assertTrue(self._source_index_file(generated).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
+
+    def test_changed_source_uses_new_sibling_and_keeps_previous_result(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24))
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            previous = output / "module_part"
+            previous_parts = sorted(previous.glob("P*.py"))
+            previous_bytes = b"".join(path.read_bytes() for path in previous_parts)
+
+            source.write_text(original + "new_value = 123\n", encoding="utf-8")
+            self.assertEqual(riri_engine.main(args), 0)
+            fresh = output / "module_2_part"
+            self.assertTrue(previous.is_dir())
+            self.assertEqual(b"".join(path.read_bytes() for path in previous_parts), previous_bytes)
+            self.assertTrue(self._source_index_file(fresh).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(fresh)]), 0)
+
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -165,12 +262,18 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(split_code, 0)
             part_dirs = list(output.glob("*_part"))
             self.assertEqual(len(part_dirs), 1)
-            self.assertTrue((part_dirs[0] / "manifest.json").is_file())
-            self.assertTrue((part_dirs[0] / "README_AI.md").is_file())
+            self.assertTrue((part_dirs[0] / riri_engine.SOURCE_MANIFEST).is_file())
+            self.assertTrue((part_dirs[0] / riri_engine.README_AI).is_file())
             self.assertGreaterEqual(len(list(part_dirs[0].glob("*.context.md"))), 2)
-            extended_index = (part_dirs[0] / "INDEX.md").read_text(encoding="utf-8")
             extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
-            extended_machine_manifest = (part_dirs[0] / "manifest.json").read_text(encoding="utf-8")
+            source_index_path = self._source_index_file(part_dirs[0])
+            extended_index = source_index_path.read_text(encoding="utf-8")
+            extended_machine_manifest = (part_dirs[0] / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
+            ordered_names = sorted(item.name for item in part_dirs[0].iterdir())
+            self.assertEqual(ordered_names[0], source_index_path.name)
+            self.assertLess(ordered_names.index(riri_engine.SOURCE_MANIFEST), ordered_names.index(riri_engine.README_AI))
+            first_part_name = min(item["filename"] for item in extended_manifest["parts"])
+            self.assertLess(ordered_names.index(riri_engine.README_AI), ordered_names.index(first_part_name))
             self.assertIn(riri_engine.sha256_bytes(source_bytes), extended_machine_manifest)
             for part in extended_manifest["parts"]:
                 self.assertIn(part["sha256"], extended_machine_manifest)
@@ -178,8 +281,8 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("## Symbols", extended_index)
             self.assertIn("item_0", extended_index)
             self.assertNotIn("  - Source:", extended_index)
-            extended_readme = (part_dirs[0] / "README_AI.md").read_text(encoding="utf-8")
-            self.assertIn("Search `INDEX.md`", extended_readme)
+            extended_readme = (part_dirs[0] / riri_engine.README_AI).read_text(encoding="utf-8")
+            self.assertIn(f"Open `{extended_manifest['index_filename']}` first.", extended_readme)
             self.assertIn("machine-only integrity data", extended_readme)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
@@ -248,11 +351,12 @@ class EngineWorkflowTests(unittest.TestCase):
 
             part_dirs = sorted((output / "subpart").rglob("*_part"))
             self.assertEqual(len(part_dirs), 2)
-            self.assertTrue((output / "INDEX.md").is_file())
-            self.assertFalse((output / "subpart" / "INDEX.md").exists())
-            project_index = (output / "INDEX.md").read_text(encoding="utf-8")
+            project_index_path = self._project_index_file(output)
+            self.assertTrue(project_index_path.is_file())
+            self.assertEqual(list((output / "subpart").glob("0_INDEX_*.md")), [])
+            project_index = project_index_path.read_text(encoding="utf-8")
             for part_dir in part_dirs:
-                self.assertTrue((part_dir / "INDEX.md").is_file())
+                self.assertTrue(self._source_index_file(part_dir).is_file())
                 self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
             self.assertFalse((output / ".gitignore").exists())
@@ -277,14 +381,15 @@ class EngineWorkflowTests(unittest.TestCase):
             part_dirs = sorted(output.glob("*_part"))
             self.assertEqual({path.name for path in part_dirs}, {"alpha_part", "beta_part"})
             self.assertFalse((output / "subpart").exists())
-            self.assertTrue((output / "INDEX.md").is_file())
-            self.assertIn("alpha_part", (output / "INDEX.md").read_text(encoding="utf-8"))
+            project_index_path = self._project_index_file(output)
+            self.assertTrue(project_index_path.is_file())
+            self.assertIn("alpha_part", project_index_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 (output / ".gitignore").read_text(encoding="utf-8"),
                 "# Generated by Riri Splitter. Optional Git ignore policy.\n*_part/\n# Legacy Riri output folders\n*.parts/\n",
             )
             for part_dir in part_dirs:
-                self.assertTrue((part_dir / "INDEX.md").is_file())
+                self.assertTrue(self._source_index_file(part_dir).is_file())
                 self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
     def test_optional_gitignore_never_overwrites_existing_user_file(self) -> None:
@@ -325,8 +430,8 @@ class EngineWorkflowTests(unittest.TestCase):
             ])
             self.assertEqual(code, 0)
             part_dir = next(output.glob("*_part"))
-            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
-            readme = (part_dir / "README_AI.md").read_text(encoding="utf-8")
+            index = self._source_index_file(part_dir).read_text(encoding="utf-8")
+            readme = (part_dir / riri_engine.README_AI).read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
             self.assertIn("long_work", index)
             self.assertIn("## Cross-part symbols", index)
@@ -356,7 +461,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(code, 0)
             part_dirs = list(output.glob("*_part"))
             self.assertEqual({path.name for path in part_dirs}, {"Monolit_part"})
-            self.assertTrue((part_dirs[0] / "INDEX.md").is_file())
+            self.assertTrue(self._source_index_file(part_dirs[0]).is_file())
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
             self.assertFalse((output / ".gitignore").exists())
             self.assertTrue(source.is_file())
@@ -379,7 +484,7 @@ class EngineWorkflowTests(unittest.TestCase):
             part_dir = base / "module_part"
             self.assertTrue(part_dir.is_dir())
             self.assertFalse("." in part_dir.name)
-            self.assertTrue((part_dir / "INDEX.md").is_file())
+            self.assertTrue(self._source_index_file(part_dir).is_file())
             self.assertTrue((base / ".ai-code-splitter-root.json").is_file())
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
@@ -397,7 +502,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0", "--all-extensions",
             ]
             self.assertEqual(riri_engine.main(args), 0)
-            self.assertTrue((source / "alpha_part" / "INDEX.md").is_file())
+            self.assertTrue(self._source_index_file(source / "alpha_part").is_file())
 
             scan_args = riri_engine.build_parser().parse_args(args)
             files, input_root = riri_engine.collect_targets(source, source, scan_args)
@@ -537,10 +642,10 @@ class EngineWorkflowTests(unittest.TestCase):
 
             self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
             self.assertFalse((output / ".gitignore").exists())
-            self.assertFalse((output / "INDEX.md").exists(), "single-file runs must not create a duplicate root index")
-            self.assertTrue((part_dir / "INDEX.md").is_file())
-            self.assertFalse((part_dir / "manifest.json").exists())
-            self.assertFalse((part_dir / "README_AI.md").exists())
+            self.assertEqual(list(output.glob("0_INDEX_*.md")), [], "single-file runs must not create a duplicate root index")
+            self.assertTrue(self._source_index_file(part_dir).is_file())
+            self.assertFalse((part_dir / riri_engine.SOURCE_MANIFEST).exists())
+            self.assertFalse((part_dir / riri_engine.README_AI).exists())
             integrity_path = part_dir / riri_engine.COMPACT_METADATA
             self.assertFalse(integrity_path.exists())
             self.assertEqual(list(part_dir.glob("*.context.md")), [])
@@ -548,8 +653,12 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertGreaterEqual(len(part_files), 2)
             self.assertEqual(b"".join(item.read_bytes() for item in part_files), original)
 
-            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            index_path = self._source_index_file(part_dir)
+            index = index_path.read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
+            ordered_names = sorted(item.name for item in part_dir.iterdir())
+            self.assertEqual(ordered_names[0], index_path.name)
+            self.assertLess(ordered_names.index(index_path.name), ordered_names.index(min(item["filename"] for item in manifest["parts"])))
             self.assertFalse(manifest["extended_output"])
             self.assertIn(riri_engine.sha256_bytes(original), index)
             self.assertIn("## Symbols", index)
@@ -597,7 +706,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 0,
             )
             part_dir = next(output.glob("*_part"))
-            index_path = part_dir / "INDEX.md"
+            index_path = self._source_index_file(part_dir)
             index_text = index_path.read_text(encoding="utf-8")
             index_path.write_text(index_text.replace('"source_bytes":', '"source_bytes_broken":', 1), encoding="utf-8")
             with self.assertRaises(RuntimeError):
@@ -620,6 +729,7 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest = riri_engine.load_part_manifest(part_dir)
             manifest.pop("index_format", None)
             index = riri_engine._render_compact_source_index_legacy(manifest)
+            self._source_index_file(part_dir).unlink()
             (part_dir / "INDEX.md").write_bytes(index.encode("utf-8"))
             loaded = riri_engine.load_part_manifest(part_dir)
             self.assertTrue(loaded.get("_legacy_embedded_metadata"))
@@ -641,17 +751,21 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0",
             ]), 0)
             part_dir = next(output.glob("*_part"))
-            manifest_path = part_dir / "manifest.json"
+            manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
             manifest = riri_engine.load_part_manifest(part_dir)
             manifest.pop("index_format", None)
-            manifest_path.write_text(
+            manifest.pop("index_filename", None)
+            manifest_path.rename(part_dir / riri_engine.LEGACY_SOURCE_MANIFEST)
+            self._source_index_file(part_dir).rename(part_dir / riri_engine.LEGACY_INDEX_MD)
+            (part_dir / riri_engine.README_AI).rename(part_dir / riri_engine.LEGACY_README_AI)
+            (part_dir / riri_engine.LEGACY_SOURCE_MANIFEST).write_text(
                 json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
                 encoding="utf-8",
             )
-            (part_dir / "INDEX.md").write_bytes(
+            (part_dir / riri_engine.LEGACY_INDEX_MD).write_bytes(
                 riri_engine._render_source_index_legacy(manifest).encode("utf-8")
             )
-            (part_dir / "README_AI.md").write_bytes(
+            (part_dir / riri_engine.LEGACY_README_AI).write_bytes(
                 riri_engine._render_ai_readme_legacy(manifest).encode("utf-8")
             )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
@@ -673,7 +787,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0", "--compact-output",
             ]), 0)
             part_dir = next(output.glob("*_part"))
-            index = (part_dir / "INDEX.md").read_text(encoding="utf-8")
+            index = self._source_index_file(part_dir).read_text(encoding="utf-8")
             class_row = next(line for line in index.splitlines() if "`WideClass`" in line)
             self.assertGreater(class_row.count("[P"), 1)
             self.assertIn("Cross-part symbols", index)
@@ -728,7 +842,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 extra = part_dir / "my-notes.txt"
                 extra.write_text("keep this user file", encoding="utf-8")
                 if extended:
-                    protected = part_dir / "README_AI.md"
+                    protected = part_dir / riri_engine.README_AI
                     protected.write_text(protected.read_text(encoding="utf-8") + "\nUser note.\n", encoding="utf-8")
                 else:
                     protected = sorted(part_dir.glob("*.py"))[0]
@@ -757,24 +871,26 @@ class EngineWorkflowTests(unittest.TestCase):
                 if not extended:
                     args.append("--compact-output")
                 self.assertEqual(riri_engine.main(args), 0)
-                self.assertTrue((output / "INDEX.md").is_file())
+                project_index_path = self._project_index_file(output)
+                self.assertTrue(project_index_path.is_file())
+                self.assertEqual(project_index_path.name, "0_INDEX_project.md")
                 part_dirs = sorted((output / "subpart").rglob("*_part"))
                 self.assertEqual(len(part_dirs), 2)
-                self.assertFalse((output / "subpart" / "INDEX.md").exists())
-                project_index = (output / "INDEX.md").read_text(encoding="utf-8")
+                self.assertEqual(list((output / "subpart").glob("0_INDEX_*.md")), [])
+                project_index = project_index_path.read_text(encoding="utf-8")
                 self.assertIn("Source index", project_index)
                 for part_dir in part_dirs:
-                    self.assertTrue((part_dir / "INDEX.md").is_file())
+                    self.assertTrue(self._source_index_file(part_dir).is_file())
                     self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
                     manifest = riri_engine.load_part_manifest(part_dir)
                     self.assertEqual(manifest["extended_output"], extended)
                     if extended:
-                        self.assertTrue((part_dir / "manifest.json").is_file())
-                        self.assertTrue((part_dir / "README_AI.md").is_file())
+                        self.assertTrue((part_dir / riri_engine.SOURCE_MANIFEST).is_file())
+                        self.assertTrue((part_dir / riri_engine.README_AI).is_file())
                         self.assertGreaterEqual(len(list(part_dir.glob("*.context.md"))), 2)
                     else:
-                        self.assertFalse((part_dir / "manifest.json").exists())
-                        self.assertFalse((part_dir / "README_AI.md").exists())
+                        self.assertFalse((part_dir / riri_engine.SOURCE_MANIFEST).exists())
+                        self.assertFalse((part_dir / riri_engine.README_AI).exists())
                         self.assertEqual(list(part_dir.glob("*.context.md")), [])
                     self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
@@ -803,7 +919,7 @@ class EngineWorkflowTests(unittest.TestCase):
                     edited = sorted(part_dir.glob("*.py"))[0]
                     edited.write_bytes(edited.read_bytes() + b"\n# user edit\n")
                 else:
-                    edited = part_dir / "INDEX.md"
+                    edited = self._source_index_file(part_dir)
                     edited.write_text(edited.read_text(encoding="utf-8") + "\nUser note.\n", encoding="utf-8")
                 edited_content = edited.read_bytes()
 
@@ -962,7 +1078,7 @@ class EngineWorkflowTests(unittest.TestCase):
             first = riri_engine.split_one(source, output, source.parent, args)
             self.assertEqual(first["status"], "split")
             part_dir = Path(first["output"])
-            manifest_path = part_dir / "manifest.json"
+            manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
             manifest = riri_engine.load_part_manifest(part_dir)
 
             # Simulate a cache produced by the previous implementation, whose

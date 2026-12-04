@@ -1,0 +1,15 @@
+Saya tetap pilih **v4**. Folder yang sekarang, `misora_part`, adalah riri **4.0.1**, bukan paket 4.0.0 yang kemarin. v1 di `misora_parts` tidak berubah. Kali ini saya mau memakainya untuk **membaca**. Untuk **mengedit**, belum.
+
+Review ada di [GitHub](https://github.com/ImaterialC/Misora-Reference/blob/main/20261203-1945-Grok-Review%20Splitter%20v1%20vs%20v4.0.1.md) dan [Drive](https://docs.google.com/document/d/1ejw_Lx7GEoMj-KhPMEgXOQ55virPl3Dp/edit).
+
+Yang benar-benar membaik:
+
+- Sidecar tidak lagi menyalin import dan variabel lokal. Part 001 sekarang signature, `calls`, dan `called by` yang dipotong.
+- `INDEX.md` punya Symbol jump map.
+- Hanya tiga simbol yang menyeberang part: `__init__` (P002–P003), `_build_main_panels` 1.578 baris (P009–P012), `on_replace_all` (P032–P033). Pemotongnya sebagian besar sudah atomik per method.
+
+Yang masih saya tolak:
+
+- `## Warnings` berisi `None`. Tiga simbol itu warning. `on_replace_all` masih putus di tengah `control_statement`. Seharusnya satu part `OVERSIZE`, seperti naluri v1 yang membiarkannya utuh meski 636 baris.
+- `valid_python_unit` hanya berarti `ast.parse` lolos. Part 002 lolos parse padahal ekornya masih di dalam `__init__`.
+- Hash di indeks tetap hash CRLF. Blob GitHub part 001 19.870 byte, indeks menulis 20.375. Selisihnya tepat 505 CR, karena `*.py text eol=lf`.

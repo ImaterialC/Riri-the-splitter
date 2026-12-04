@@ -1,0 +1,62 @@
+Secara arsitektur, konsep **Smart Code Splitter v2.0** ini sudah sangat matang untuk kebutuhan *AI-assisted coding*: format polyglot `.bat` + `py -3 -x` praktis untuk Windows, verifikasi *lossless* (`reconstructed != source_text`) menjamin tidak ada karakter yang hilang, pengecekan `_is_tool_part_dir()` mencegah penghapusan folder penting secara tidak sengaja, dan metadata `INDEX.md` + `SCOPE` + `PREV/NEXT` sangat membantu navigasi konteks LLM.
+
+Namun, jika dibedah lebih dalam dari sisi *edge case*, algoritma partisi, dan *parsing* lintas bahasa, ada beberapa **celah logika (bug)** dan **kekurangan desain** yang perlu diperbaiki.
+
+---
+
+## 1. Celah & Bug Logika (Perlu Diperbaiki)
+
+### A. Kontrak `--max-lines` Bisa Dilanggar Diam-Diam (Greedy Drift + Soft Limit 1.35x)
+
+* **Penyebab 1 (`soft_limit` 1.35x):** Di `_partition_balanced_target()`, ketika tidak ada batas aman di dalam `hard_cap` (`max_lines`), kode mengizinkan batas melar hingga `int(hard_cap * 1.35)`. Akibatnya, jika Anda menetapkan `--max-lines 1000` dan ada blok kode sepanjang 1.300 baris, fungsi `partition_by_max_lines()` menganggap hasil 1.300 baris tersebut sudah sah dan **tidak pernah memecahnya**, sehingga melanggar batas maksimum hingga +35%.
+* **Penyebab 2 (Akumulasi *Greedy* di Part Terakhir):** Loop partisi berjalan searah dari kiri ke kanan (`for part_idx in range(1, desired_parts)`), lalu sisa baris di akhir langsung dibuang ke bagian terakhir (`ranges.append((cur_start, total_lines))`) tanpa pengecekan batas atas. Jika 3 part pertama kebetulan memotong lebih awal demi mengejar batas *Tier 1*, part ke-4 akan menanggung sisa baris yang menumpuk dan bisa jauh melebihi `max_lines`.
+
+### B. Folder `*_part` Menjadi Yatim (*Orphaned*) Saat File Menyusut
+
+* Di `run_scanner()`, file yang ukurannya sudah turun di bawah `threshold_lines` dan `threshold_kb` (misalnya setelah *refactoring*) langsung dimasukkan ke `intact_files` dan **tidak pernah masuk ke `split_single_file()**`.
+* Padahal, logika pembersihan folder lama (`shutil.rmtree(part_dir)`) hanya ada di dalam `split_single_file()`. Akibatnya, folder `{nama}_part/` versi lama yang sudah usang tetap tertinggal di disk dan berpotensi dibaca oleh AI.
+
+### C. Celah Deteksi Komentar & String (Python maupun Non-Python)
+
+* **False-positive `*` di Python (`_attach_leading_comments`):** Baris `stripped.startswith("*")` dicek untuk semua bahasa, termasuk Python (`prefix == "#"`). Jika tepat di atas `def foo():` terdapat baris lanjutan ekspresi yang diawali operator perkalian atau *unpacking* (`*args`), baris kode tersebut akan dianggap sebagai komentar dan ikut ditarik ke chunk berikutnya.
+* **Komentar Blok C-Style Terpotong Tengah:** Masih di `_attach_leading_comments()`, untuk bahasa seperti JS/TS/C++/Java, pengecekan hanya melihat `startswith("/*")` atau `startswith("*")`. Jika ada komentar multi-baris `/* ... */` yang baris tengahnya tidak diawali tanda `*`, fungsi berhenti tepat di tengah komentar dan membelahnya menjadi dua file.
+* **String yang Mengandung `"/*"` Melumpuhkan Parser (`_c_style_block_comment_lines`):** Jika file JS/TS memiliki literal string seperti `const x = "/* bukan komentar";`, `in_block` berubah menjadi `True` hingga akhir file dan **mematikan seluruh deteksi batas fungsi/kelas** di sisa file tersebut.
+* **Tidak Ada Proteksi *Multiline Template String* (JS/TS/Go/Rust):** `_python_forbidden_lines()` sudah cerdas melindungi *multiline string* dan kurung buka-tutup di Python, tetapi bahasa lain tidak punya proteksi serupa. Template literal JS/TS (``...``) atau *raw string* Rust/Go yang berisi baris kosong atau kata kunci `function` di dalamnya akan terpotong di tengah string.
+
+### D. `SCOPE:` Breadcrumb Tidak Mendukung Fungsi/Method Raksasa
+
+* Di `collect_safe_boundaries()`, objek `ScopeSpan` hanya dicatat untuk `ast.ClassDef`. Jika sebuah file monolit memiliki satu *method* atau fungsi raksasa sepanjang 1.200 baris (misalnya fungsi inisialisasi UI) yang terpaksa dibelah di baris kosong pada baris ke-600, `enclosing_scopes` akan kosong—AI yang membaca Part 2 tidak mendapat info `SCOPE:` bahwa kode tersebut masih berada di dalam fungsi/method tertentu. Selain itu, *nested function* (`def _helper():` di dalam fungsi) tidak terindeks sama sekali.
+
+### E. Injeksi Header Merusak Sintaks File Tertentu (mis. `.php`)
+
+* `COMMENT_PREFIX` mendaftarkan `".php": "//"`. Karena header disisipkan di baris paling atas (baris 1) sebelum konten asli, file PHP yang diawali tag `<?php` akan didahului teks `// nama.php PART 01/04...` di luar tag PHP, yang langsung merusak eksekusi dan *HTTP headers* PHP.
+
+### F. Bug Kecil pada Wrapper `.bat` (Baris 1)
+
+* Perintah diakhiri dengan `& (if "%~1"=="" pause) & exit /b` tanpa menangkap kode error dari Python (`exit /b %ERRORLEVEL%`). Jika script dipanggil dari PowerShell atau otomasi lain dan gagal (`return 1`), `.bat` tetap mengembalikan exit code `0` (sukses).
+* Selain itu, jika Anda melakukan *drag-and-drop* file ke ikon `.bat` di Windows Explorer, `%~1` terisi path file sehingga `pause` dilewati; jika terjadi error, jendela CMD langsung tertutup sebelum pesan error sempat terbaca.
+
+---
+
+## 2. Kekurangan Desain & Arsitektural
+
+* **Partisi Hanya Berbasis Jumlah Baris, Bukan Byte/Token:** File JSON ter-minify atau skrip dengan *payload* teks sangat panjang per baris bisa berukuran 150 KB (~40.000 token) hanya dalam 50 baris. Karena algoritma partisi murni menghitung baris (`line_count`), chunk semacam ini tetap lolos dan berisiko memenuhi *context window* AI.
+* **Nilai Default `threshold_lines = 500` vs `max_lines = 1000` Kurang Selaras:** Pada mode folder default, setiap file berukuran 500–999 baris akan dibaca, di-decode UTF-8, lalu dikirim ke `split_single_file()` hanya untuk dikembalikan sebagai `None` (karena `<= 1000` baris, sehingga hanya menghasilkan 1 part).
+* **Pembacaan File Ganda pada Mode Folder:** `run_scanner()` membaca seluruh isi file untuk menghitung jumlah baris (`raw_b = fpath.read_bytes()`), lalu `split_single_file()` membaca ulang file yang sama dari disk.
+* **Nomor Baris Lokal vs Asli pada Jump Map:** Ketika `--no-header` tidak dipakai, setiap file part ketambahan 3–4 baris header di atasnya. `INDEX.md` hanya mencantumkan `Orig Line` (`L512`), sehingga jika AI menggunakan *tool* pembaca file yang menampilkan nomor baris lokal (`L16`), AI harus menghitung selisih offset header secara manual.
+
+---
+
+## 3. Rekomendasi Perbaikan Utama
+
+1. **Ganti Partisi *Greedy* dengan 1D *Dynamic Programming* (DP):** Karena jumlah titik batas aman (`boundaries`) per file biasanya hanya puluhan hingga beberapa ratus titik, DP sederhana dapat mencari kombinasi titik potong global dengan penalti deviasi ukuran + *tier* paling optimal dalam hitungan milidetik—sekaligus menjamin part terakhir tidak pernah membengkak.
+2. **Bersihkan `*_part` Yatim di `run_scanner()`:** Untuk file yang masuk daftar `intact_files`, cek apakah folder `{stem}_part` sudah ada dan memiliki penanda `_is_tool_part_dir()`; jika ada, hapus otomatis.
+3. **Perbaiki Guard Komentar & String:**
+* Hanya izinkan `startswith("*")` di `_attach_leading_comments()` jika `ext_l` termasuk bahasa bergaya C.
+* Gunakan tokenizer/scanner ringan berbasis *state* (mengabaikan isi `"..."`, `'...'`, dan ``...``) saat mendeteksi `/* ... */` pada bahasa non-Python.
+* Kecualikan `.php` dari injeksi header baris-1 (atau sisipkan setelah baris `<?php`).
+
+
+4. **Catat `FunctionDef` ke `ScopeSpan` & Perbaiki `.bat` Exit Code:** Tambahkan `FunctionDef`/`AsyncFunctionDef` (minimal yang panjangnya > 80 baris) ke `scopes`, dan ubah ujung baris `.bat` menjadi menyimpan `%ERRORLEVEL%` agar kegagalan tetap terlihat saat *drag-and-drop* maupun saat dipanggil dari skrip lain.
+
+Apakah Anda ingin saya buatkan revisi lengkap versi v2.1 yang sudah menerapkan perbaikan *Dynamic Programming* partitioner, pembersihan folder yatim, dan perbaikan parser komentar/string tersebut?

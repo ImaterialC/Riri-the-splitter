@@ -39,6 +39,22 @@ def estimate_settings(**overrides):
 
 
 class AuditRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _source_index_file(part_dir: Path) -> Path:
+        candidates = sorted(part_dir.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else part_dir / "INDEX.md"
+
+    @staticmethod
+    def _project_index_file(root: Path) -> Path:
+        marker_path = root / riri_engine.ROOT_MARKER
+        if marker_path.is_file():
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            recorded = marker.get("project_index", {}).get("filename")
+            if isinstance(recorded, str) and Path(recorded).name == recorded:
+                return root / recorded
+        candidates = sorted(root.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else root / "INDEX.md"
+
     def _split(self, source: Path, output: Path) -> Path:
         source.write_text(
             "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
@@ -120,7 +136,7 @@ class AuditRegressionTests(unittest.TestCase):
             source = base / "module.py"
             output_root = base / "generated"
             part_dir = self._split(source, output_root)
-            manifest_path = part_dir / "manifest.json"
+            manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
             first = manifest["parts"][0]
@@ -149,7 +165,7 @@ class AuditRegressionTests(unittest.TestCase):
                     "join", str(part_dir), "--output", str(restored),
                 ])
             self.assertNotEqual(code, 0)
-            self.assertIn("INDEX.md differs from the manifest", output.getvalue())
+            self.assertIn("differs from the manifest", output.getvalue())
             self.assertFalse(restored.exists())
 
     def test_join_rejects_symlink_output_without_overwriting_its_target(self) -> None:
@@ -207,10 +223,41 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(index.read_text(encoding="utf-8"), "user index\n")
             self.assertEqual(fallback.read_text(encoding="utf-8"), "user fallback\n")
             generated = [
-                path for path in root.glob("AI_SPLIT_INDEX.generated-*.md")
+                path for path in root.glob("0_INDEX_*.md")
                 if "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->" in path.read_text(encoding="utf-8")
             ]
             self.assertEqual(len(generated), 1)
+
+    def test_split_does_not_reuse_a_dangling_symlink_part_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            output.mkdir()
+            broken_target = base / "missing-target"
+            link = output / "module_part"
+            try:
+                link.symlink_to(broken_target, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+            source.write_text(
+                "".join(f"value_{index} = {index}\n" for index in range(60)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+
+            self.assertEqual(code, 0)
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(broken_target.exists())
+            generated = output / "module_2_part"
+            self.assertTrue(generated.is_dir())
+            self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
 
     def test_clean_recognizes_preserved_refresh_backups(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -219,7 +266,7 @@ class AuditRegressionTests(unittest.TestCase):
             output = base / "generated"
             part_dir = self._split(source, output)
 
-            manifest = json.loads((part_dir / "manifest.json").read_text(encoding="utf-8"))
+            manifest = json.loads((part_dir / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8"))
             source_part = part_dir / manifest["parts"][0]["filename"]
             source_part.write_bytes(source_part.read_bytes() + b"\\n# manual edit\\n")
 
@@ -512,10 +559,11 @@ class AuditRegressionTests(unittest.TestCase):
                 "--threshold-bytes", "0",
             ]
             self.assertEqual(riri_engine.main(args), 0)
-            index = output / "INDEX.md"
+            index = self._project_index_file(output)
             self.assertTrue(index.is_file())
             marker = json.loads((output / riri_engine.ROOT_MARKER).read_text(encoding="utf-8"))
-            self.assertEqual(marker["project_index"]["filename"], "INDEX.md")
+            self.assertEqual(marker["project_index"]["filename"], index.name)
+            self.assertTrue(index.name.startswith("0_INDEX_"))
 
             (source / "two.py").unlink()
             self.assertEqual(riri_engine.main(args), 0)
@@ -536,7 +584,7 @@ class AuditRegressionTests(unittest.TestCase):
                 "--threshold-bytes", "0",
             ]
             self.assertEqual(riri_engine.main(args), 0)
-            index = output / "INDEX.md"
+            index = self._project_index_file(output)
             index.write_text(index.read_text(encoding="utf-8") + "\nUser notes.\n", encoding="utf-8")
             (source / "two.py").unlink()
             self.assertEqual(riri_engine.main(args), 0)
