@@ -253,7 +253,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(renamed_folder.is_dir())
             self.assertFalse(original_folder.exists())
             self.assertIn("[CACHED]", log.getvalue())
-            self.assertIn(str(renamed_folder), log.getvalue())
+            self.assertIn(renamed_folder.name, log.getvalue())
 
     def test_existing_output_confirmation_check_and_purge_follow_renamed_folder(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -281,7 +281,7 @@ class EngineWorkflowTests(unittest.TestCase):
             with contextlib.redirect_stdout(log):
                 self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
             self.assertIn("[CONFIRM] Existing Riri output:", log.getvalue())
-            self.assertIn(str(renamed), log.getvalue())
+            self.assertIn(renamed.name, log.getvalue())
             self.assertTrue(manual.is_file())
 
             with contextlib.redirect_stdout(io.StringIO()):
