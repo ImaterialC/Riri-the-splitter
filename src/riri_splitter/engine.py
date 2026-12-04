@@ -1533,7 +1533,7 @@ def _ensure_safe_output_parent(output_root: Path, output_parent: Path) -> None:
         if not current.is_dir():
             raise RuntimeError(f"Output path component is not a directory: {current}")
 
-def _looks_sensitive(path: Path, input_root: Path) -> bool:
+def _looks_sensitive(path: Path, input_root: Optional[Path] = None) -> bool:
     """Recognize credentials relative to the user's selected source root.
 
     Absolute ancestors above the selected root are deliberately excluded: a
@@ -1542,6 +1542,8 @@ def _looks_sensitive(path: Path, input_root: Path) -> bool:
     scope, as do all descendants, so scanning an actual credential store stays
     protected.
     """
+    if input_root is None:
+        input_root = path.parent
     name = path.name.casefold()
     try:
         relative = path.relative_to(input_root)
