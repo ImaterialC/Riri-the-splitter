@@ -196,6 +196,44 @@ class EngineWorkflowTests(unittest.TestCase):
             "P01L1-397_notes.md.context.md",
         )
 
+    def test_large_default_budget_partition_uses_bounded_candidate_planner(self) -> None:
+        line_count = 26_543
+        source_text = "value = 1\n" * line_count
+        lines = riri_engine.physical_lines(source_text)
+        atoms = riri_engine.make_atoms(
+            source_text, "utf-8", b"", max_bytes=64 * 1024, max_tokens=20_000,
+            lines=lines,
+        )
+        analysis = riri_engine.analyse_source(source_text, Path("large.txt"))
+        progress: list[str] = []
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=1_400, max_bytes=64 * 1024,
+            max_tokens=20_000, progress=progress.append,
+        )
+
+        self.assertGreater(len(ranges), 1)
+        self.assertTrue(any("Large-source planner enabled" in item for item in progress))
+        completion = next(item for item in progress if "bounded planner complete" in item)
+        transitions = int(completion.split(": ", 1)[1].split(" ", 1)[0].replace(",", ""))
+        self.assertLessEqual(
+            transitions,
+            line_count * riri_engine.MAX_BUDGET_DP_CANDIDATES_PER_END,
+        )
+        reconstructed = b"".join(
+            b"".join(atom.data for atom in atoms[start:end])
+            for start, end, _before, _after in ranges
+        )
+        self.assertEqual(reconstructed, source_text.encode("utf-8"))
+        for start, end, _before, _after in ranges:
+            part_atoms = atoms[start:end]
+            self.assertLessEqual(
+                part_atoms[-1].line_end - part_atoms[0].line_start + 1,
+                1_400 + (1_400 * riri_engine.SEMANTIC_LINE_OVERSHOOT_PERCENT // 100),
+            )
+            self.assertLessEqual(sum(len(atom.data) for atom in part_atoms), 64 * 1024)
+            self.assertLessEqual(sum(atom.token_estimate for atom in part_atoms), 20_000)
+
     def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -307,6 +345,55 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse(manual.exists())
             self.assertTrue((output / "module_part").is_dir())
             self.assertFalse((output / "module_part" / "manual-note.txt").exists())
+
+    def test_purge_restores_previous_output_when_replacement_split_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n"
+                for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            original_output = output / "module_part"
+            renamed_output = output / "renamed_previous_output"
+            original_output.rename(renamed_output)
+            sentinel = renamed_output / "manual-note.txt"
+            sentinel.write_text("preserve this until replacement is complete", encoding="utf-8")
+            original_parts = sorted(renamed_output.glob("P*.py"))
+            original_part_bytes = [item.read_bytes() for item in original_parts]
+
+            log = io.StringIO()
+            with patch.object(
+                riri_engine, "make_partition",
+                side_effect=RuntimeError("simulated partition safe work limit"),
+            ), contextlib.redirect_stdout(log):
+                code = riri_engine.main(args + ["--purge-existing"])
+
+            self.assertEqual(code, 1)
+            self.assertTrue(renamed_output.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve this until replacement is complete")
+            self.assertEqual(
+                [item.read_bytes() for item in sorted(renamed_output.glob("P*.py"))],
+                original_part_bytes,
+            )
+            self.assertFalse(original_output.exists())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
+            self.assertIn("Restored previous output", log.getvalue())
+            self.assertIn("simulated partition safe work limit", log.getvalue())
+
+    def test_interrupted_purge_staging_directories_are_ignored_by_scans_and_matching(self) -> None:
+        stage_name = ".riri-purge-stage-" + "a" * 32
+        self.assertTrue(riri_engine._is_interrupted_part_stage(stage_name))
+        self.assertFalse(riri_engine._is_interrupted_part_stage("my-project-folder"))
 
     def test_changed_source_uses_new_sibling_and_keeps_previous_result(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import ast
 import fnmatch
 import hashlib
@@ -65,6 +65,8 @@ SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 MAX_EXACT_DP_CELLS = 8_000_000
 MAX_EXACT_DP_TRANSITIONS = 30_000_000
 MAX_BUDGET_DP_TRANSITIONS = 30_000_000
+BOUNDED_BUDGET_DP_ATOM_THRESHOLD = 12_000
+MAX_BUDGET_DP_CANDIDATES_PER_END = 80
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_RECONSTRUCTION_BYTES = 4 * 1024 * 1024 * 1024
 
@@ -1097,11 +1099,73 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         prev_idx = [-1] * (n + 1)
         dp[0] = 0.0
         transitions = 0
+        bounded_search = n >= BOUNDED_BUDGET_DP_ATOM_THRESHOLD
+        semantic_starts = sorted(
+            index for index, boundary in boundary_at.items()
+            if boundary.tier <= 1
+        )
+        if bounded_search and progress:
+            progress(
+                f"Large-source planner enabled: at most {MAX_BUDGET_DP_CANDIDATES_PER_END} "
+                f"candidate starts per end across {n:,} atoms."
+            )
+
+        def segment_max_ratio(start: int, end: int) -> float:
+            lc, bc, tc = segment_metrics(start, end)
+            return max(lc / max_lines, bc / max_bytes, tc / max_tokens)
+
+        ratio_targets = (0.60, 0.70, 0.78, 0.88, 0.96)
         for end in range(1, n + 1):
-            for start in range(end - 1, -1, -1):
+            if bounded_search:
+                # Prefix sums and monotonic line positions locate the feasible
+                # start interval in logarithmic time.
+                end_atom = atoms[end - 1]
+                min_start = max(
+                    bisect_left(pbytes, pbytes[end] - max_bytes, 0, end),
+                    bisect_left(ptokens, ptokens[end] - max_tokens, 0, end),
+                    bisect_left(atom_lines, end_atom.line_end - soft_max_lines + 1, 0, end),
+                )
+                min_start = min(max(0, min_start), end - 1)
+                last_start = end - 1
+                span = last_start - min_start
+                candidates: set[int] = set()
+                sample_steps = 32
+                if span <= sample_steps:
+                    candidates.update(range(min_start, end))
+                else:
+                    for sample in range(sample_steps + 1):
+                        candidates.add(min_start + (span * sample) // sample_steps)
+
+                # Add starts around utilization targets, then nearby semantic
+                # boundaries, while retaining the existing DP cost function.
+                for target_ratio in ratio_targets:
+                    low, high = min_start, last_start
+                    while low < high:
+                        middle = (low + high) // 2
+                        if segment_max_ratio(middle, end) <= target_ratio:
+                            high = middle
+                        else:
+                            low = middle + 1
+                    for offset in range(-2, 3):
+                        candidate = low + offset
+                        if min_start <= candidate <= last_start:
+                            candidates.add(candidate)
+                    semantic_pos = bisect_left(semantic_starts, low)
+                    for candidate in semantic_starts[max(0, semantic_pos - 1):semantic_pos + 2]:
+                        if min_start <= candidate <= last_start:
+                            candidates.add(candidate)
+                candidates.add(last_start)
+                start_candidates = sorted(candidates, reverse=True)
+            else:
+                start_candidates = range(end - 1, -1, -1)
+
+            for start in start_candidates:
                 transitions += 1
                 if progress and transitions % 250_000 == 0:
-                    progress(f"Partition planning: {transitions:,} candidate transitions; atom {end:,}/{n:,}.")
+                    progress(
+                        f"Partition planning: {transitions:,} candidate transitions; "
+                        f"atom {end:,}/{n:,}."
+                    )
                 if transitions > MAX_BUDGET_DP_TRANSITIONS:
                     raise RuntimeError(
                         "Partition planning exceeded its safe work limit "
@@ -1111,11 +1175,10 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                 if dp[start] == inf:
                     continue
                 if not within_budgets(start, end, allow_semantic_overrun=True):
-                    lc, bc, tc = segment_metrics(start, end)
-                    # Byte/token/soft-line overflow is monotonic as start moves left.
-                    if bc > max_bytes or tc > max_tokens or lc > soft_max_lines:
-                        break
-                    # A non-semantic start edge may become valid at an earlier AST edge.
+                    if not bounded_search:
+                        lc, bc, tc = segment_metrics(start, end)
+                        if bc > max_bytes or tc > max_tokens or lc > soft_max_lines:
+                            break
                     continue
                 lc, bc, tc = segment_metrics(start, end)
                 max_ratio = max(lc / max_lines, bc / max_bytes, tc / max_tokens)
@@ -1136,6 +1199,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
                     prev_idx[end] = start
         if prev_idx[n] < 0:
             raise RuntimeError("Could not partition source within configured budgets.")
+        if bounded_search and progress:
+            progress(f"Large-source bounded planner complete: {transitions:,} candidate transitions.")
         ranges = []
         cursor = n
         while cursor > 0:
@@ -1537,6 +1602,8 @@ def _matching_owned_part_dirs(
     _assert_no_output_reparse_points(output_root, parent)
     matches: list[Path] = []
     for candidate in sorted(parent.iterdir(), key=lambda item: item.name.casefold()):
+        if _is_interrupted_part_stage(candidate.name):
+            continue
         if not candidate.is_dir() or candidate.is_symlink() or _is_junction(candidate):
             continue
         if not _owned_part_dir(candidate):
@@ -2791,8 +2858,11 @@ def _is_generated_root_artifact(path: Path) -> bool:
 
 
 def _is_interrupted_part_stage(name: str) -> bool:
-    """Recognize an interrupted staging directory without matching user folders."""
-    return bool(re.search(r"(?:_part|\.parts)\.tmp-[A-Za-z0-9_-]{8,}$", name, flags=re.IGNORECASE))
+    """Recognize interrupted split/purge staging directories without matching user folders."""
+    return bool(
+        re.search(r"(?:_part|\.parts)\.tmp-[A-Za-z0-9_-]{8,}$", name, flags=re.IGNORECASE)
+        or re.fullmatch(r"\.riri-purge-stage-[0-9a-f]{32}", name, flags=re.IGNORECASE)
+    )
 
 
 def _is_junction(path: Path) -> bool:
@@ -3115,6 +3185,8 @@ def cmd_split(args: argparse.Namespace) -> int:
     part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
     output_artifacts: list[dict[str, Any]] = []
     root_index_path: Path | None = None
+    purge_backups: list[tuple[Path, Path, dict[str, Any]]] = []
+    purge_rolled_back = False
     requested_target = Path(args.target).expanduser().absolute()
     if requested_target.is_symlink() or _is_junction(requested_target):
         _emit("Split started", "SPLIT")
@@ -3128,6 +3200,99 @@ def cmd_split(args: argparse.Namespace) -> int:
         _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
         return 2
     output_root = Path(args.output).expanduser().absolute() if args.output else target.parent
+
+    def rollback_staged_purge() -> None:
+        nonlocal purge_rolled_back
+        if not purge_backups:
+            purge_rolled_back = True
+            return
+        identities = {
+            (str(record.get("source", "")), str(record.get("source_name", "")))
+            for _original, _backup, record in purge_backups
+        }
+        source_identities: dict[str, tuple[str, str]] = {}
+        for source_path in files:
+            relative_name = (
+                source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                if source_path.resolve().is_relative_to(input_root.resolve())
+                else source_path.name
+            )
+            source_identities[str(source_path)] = (relative_name, source_path.name)
+
+        # Remove only new output from this failed attempt and only after the
+        # published folder still passes ownership and source-identity checks.
+        for result in results:
+            if result.get("status") not in {"split", "cached"} or not result.get("output"):
+                continue
+            identity = source_identities.get(str(result.get("source", "")))
+            if identity not in identities:
+                continue
+            candidate = Path(str(result["output"]))
+            try:
+                candidate.resolve().relative_to(output_root.resolve())
+                _assert_no_reparse_points_in_path(candidate.parent, "rollback output parent")
+                if not _owned_part_dir(candidate) or _contains_reparse_point(candidate):
+                    raise RuntimeError("new output is no longer a safe tool-owned directory")
+                manifest = load_part_manifest(candidate)
+                if (
+                    manifest.get("source_relative_path") != identity[0]
+                    or manifest.get("source_name") != identity[1]
+                ):
+                    raise RuntimeError("new output manifest no longer matches the selected source")
+                changed, details = _owned_directory_has_manual_changes(candidate)
+                if changed:
+                    raise RuntimeError(
+                        "new output contains manual changes; preserved it and kept the prior backup: "
+                        + ", ".join(details[:5])
+                    )
+                _rmtree_writable(candidate)
+                _emit(f"Removed incomplete replacement output: {candidate}", "ROLLBACK")
+            except (OSError, RuntimeError, ValueError) as exc:
+                _emit(f"Could not safely remove incomplete output {candidate}: {exc}", "WARN")
+
+        restored_all = True
+        for original, backup, _record in reversed(purge_backups):
+            try:
+                if not backup.exists():
+                    raise FileNotFoundError(f"staged previous output is missing: {backup}")
+                if original.exists() or original.is_symlink() or _is_junction(original):
+                    raise FileExistsError(
+                        f"original output path is occupied; previous output preserved at {backup}"
+                    )
+                backup.rename(original)
+                _emit(f"Restored previous output: {original}", "ROLLBACK")
+            except (OSError, RuntimeError) as exc:
+                restored_all = False
+                _emit(f"Could not restore previous output {original}: {exc}", "ERROR")
+        purge_rolled_back = True
+        if restored_all:
+            purge_backups.clear()
+            _emit("Previous output restored; the failed replacement did not consume the old files.", "ROLLBACK")
+        else:
+            _emit(
+                "Some previous output remains in hidden .riri-purge-stage-* folders; "
+                "do not delete those folders until the preserved results are recovered.",
+                "WARN",
+            )
+
+    def commit_staged_purge() -> bool:
+        for original, backup, record in list(purge_backups):
+            if not backup.exists():
+                continue
+            if backup.is_symlink() or _is_junction(backup) or _contains_reparse_point(backup):
+                _emit(f"Refusing to purge staged output containing a reparse point: {backup}", "WARN")
+                continue
+            try:
+                _rmtree_writable(backup)
+                _emit(f"Purged previous output after successful replacement: {original}", "PURGE")
+                purge_backups.remove((original, backup, record))
+            except (OSError, RuntimeError) as exc:
+                _emit(f"Could not remove staged previous output; preserved at {backup}: {exc}", "WARN")
+        if not purge_backups:
+            _emit("Confirmed Purge completed after the replacement output was published.", "PURGE")
+            return True
+        return False
+
     mode = "Extended AI context" if not args.compact_output else "Compact index"
     strategy = "Exact parts" if args.target_parts is not None else "Maximum budgets"
     _emit(
@@ -3240,7 +3405,8 @@ def cmd_split(args: argparse.Namespace) -> int:
 
         if getattr(args, "purge_existing", False) and existing_records:
             purge_records = list(existing_records)
-            # Validate every destination and its manifest identity before deleting any.
+            # Validate every target before moving any of them. Same-parent renames
+            # make the destructive choice reversible and keep backups on one volume.
             for record in purge_records:
                 part_dir = Path(record["path"])
                 _assert_no_output_reparse_points(output_root, part_dir.parent)
@@ -3253,21 +3419,19 @@ def cmd_split(args: argparse.Namespace) -> int:
                     manifest.get("source_relative_path") != record["source"]
                     or manifest.get("source_name") != record["source_name"]
                 ):
-                    raise RuntimeError(f"Output identity changed before purge; refusing to delete: {part_dir}")
-            for record in purge_records:
-                part_dir = Path(record["path"])
-                _rmtree_writable(part_dir)
+                    raise RuntimeError(f"Output identity changed before purge; refusing to stage: {part_dir}")
+                backup_path = part_dir.with_name(f".riri-purge-stage-{uuid.uuid4().hex}")
+                if backup_path.exists() or backup_path.is_symlink() or _is_junction(backup_path):
+                    raise RuntimeError(f"Refusing to reuse an existing purge staging path: {backup_path}")
+                part_dir.rename(backup_path)
+                purge_backups.append((part_dir, backup_path, record))
                 _emit(
-                    f"Purged all contents of the confirmed Riri output folder: {part_dir}",
-                    "PURGE",
+                    f"Temporarily staged previous output for reversible Purge: {part_dir} -> {backup_path}",
+                    "PURGE STAGE",
                 )
         elif getattr(args, "purge_existing", False):
             _emit("No existing manifest-matched Riri output folders were found to purge.", "PURGE")
 
-        if target.is_dir() and len(files) <= 1:
-            obsolete_index = _remove_verified_project_index(output_root)
-            if obsolete_index:
-                _emit(obsolete_index, "OUTPUT")
 
         # Preflight every destination before creating the output marker or writing
         # any source. This is a final guard against sanitization/hash collisions,
@@ -3374,7 +3538,39 @@ def cmd_split(args: argparse.Namespace) -> int:
                     )
             for warning in result.get("warnings", []):
                 _emit(str(warning), "WARN")
-        if target.is_dir() and len(files) > 1:
+
+        if purge_backups:
+            failed_replacements = [
+                item for item in results
+                if item.get("status") not in {"split", "cached"}
+            ]
+            if scan_report.get("errors") or failed_replacements:
+                reasons = ", ".join(
+                    f"{Path(str(item.get('source', '?'))).name}: {item.get('status', 'unknown')}"
+                    for item in failed_replacements[:8]
+                )
+                _emit(
+                    "Replacement Split did not complete for every source"
+                    + (f" ({reasons})" if reasons else "")
+                    + "; restoring the previous output instead of completing Purge.",
+                    "ROLLBACK",
+                )
+                rollback_staged_purge()
+            else:
+                _emit(
+                    "All replacement source folders were published; old results remain staged "
+                    "until run finalization completes.",
+                    "PURGE STAGE",
+                )
+
+        # Do not remove the previous project index before a purge replacement
+        # succeeds; rollback must leave the old navigation chain available.
+        if target.is_dir() and len(files) <= 1 and not purge_rolled_back:
+            obsolete_index = _remove_verified_project_index(output_root)
+            if obsolete_index:
+                _emit(obsolete_index, "OUTPUT")
+
+        if target.is_dir() and len(files) > 1 and not purge_rolled_back:
             root_index_path = _write_root_index(output_root, results, project_name=target.name)
             _emit(f"Project navigation index: {output_display(root_index_path)}", "OUTPUT")
         # Tell the GUI exactly where the first navigation index lives.
@@ -3499,12 +3695,21 @@ def cmd_split(args: argparse.Namespace) -> int:
                 "No eligible source files were processed; all candidate files were skipped.",
                 "RESULT",
             )
-        return 1 if (
+        result_code = 1 if (
             scan_report.get("errors")
             or error_count
             or all_candidates_skipped
         ) else 0
+        if purge_backups and not purge_rolled_back:
+            if result_code == 0:
+                if not commit_staged_purge():
+                    result_code = 1
+            else:
+                rollback_staged_purge()
+        return result_code
     except Exception as exc:
+        if purge_backups and not purge_rolled_back:
+            rollback_staged_purge()
         _emit(f"{type(exc).__name__}: {exc}", "ERROR")
         _emit(f"Run failed after {_format_elapsed(time.perf_counter() - run_started)}; check the preceding phase for the failure point.", "RESULT")
         return 2
@@ -3986,7 +4191,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true", help="Refresh an existing tool-owned output directory; a backup is kept until new output is published")
     existing_action = sp.add_mutually_exclusive_group()
     existing_action.add_argument("--confirm-existing", action="store_true", help="Read-only preflight; return exit code 3 when existing Riri output folders need a GUI decision")
-    existing_action.add_argument("--purge-existing", action="store_true", help="Delete all contents of manifest-matched Riri output folders before splitting")
+    existing_action.add_argument("--purge-existing", action="store_true", help="Replace manifest-matched Riri outputs; old folders remain staged until every replacement succeeds")
     existing_action.add_argument("--check-integrity", action="store_true", help="Check whether existing split parts reconstruct byte-for-byte to the selected source; do not split")
     sp.add_argument("--dry-run", action="store_true", help="List candidates without writing output")
     sp.set_defaults(func=cmd_split)

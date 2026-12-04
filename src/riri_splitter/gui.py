@@ -28,6 +28,24 @@ MAX_LOG_LINES = 10000
 DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
 
 
+def _centered_window_origin(
+    parent_x: int,
+    parent_y: int,
+    parent_width: int,
+    parent_height: int,
+    window_width: int,
+    window_height: int,
+    screen_width: int,
+    screen_height: int,
+) -> tuple[int, int]:
+    """Center a dialog over its parent while keeping it inside the current screen."""
+    x = parent_x + (parent_width - window_width) // 2
+    y = parent_y + (parent_height - window_height) // 2
+    max_x = max(0, screen_width - window_width)
+    max_y = max(0, screen_height - window_height)
+    return min(max(0, x), max_x), min(max(0, y), max_y)
+
+
 class ToolTip:
     """Small native Tk tooltip that does not intercept widget interaction."""
 
@@ -1382,13 +1400,15 @@ class RiriDashboard:
         message = (
             "Riri found existing split output for this source.\n\n"
             f"{path_text or '(folder details unavailable)'}\n\n"
-            "Purge permanently deletes every item inside the listed Riri-owned output folders, "
-            "including extra/manual files, then creates a fresh split. Unrelated or unowned folders are not purged.\n\n"
+            "Purge stages the listed Riri-owned output folders, creates and verifies replacement output, "
+            "then permanently removes the previous contents only after every selected source succeeds. "
+            "If splitting fails, the previous folders are restored. Unrelated or unowned folders are not purged.\n\n"
             "Check Integrity compares the reconstructed part bytes with the selected monolith. "
             "Cancel leaves the existing output untouched."
         )
         result: dict[str, str | None] = {"choice": None}
         window = tk.Toplevel(self.root)
+        window.withdraw()
         window.title("Existing Split Output")
         window.transient(self.root)
         window.resizable(False, False)
@@ -1410,6 +1430,20 @@ class RiriDashboard:
         ttk.Button(buttons, text="Check Integrity", command=lambda: choose("check")).pack(side="right")
         window.protocol("WM_DELETE_WINDOW", lambda: choose(None))
         window.bind("<Escape>", lambda _event: choose(None))
+        window.update_idletasks()
+        x, y = _centered_window_origin(
+            self.root.winfo_rootx(),
+            self.root.winfo_rooty(),
+            max(1, self.root.winfo_width()),
+            max(1, self.root.winfo_height()),
+            max(1, window.winfo_reqwidth()),
+            max(1, window.winfo_reqheight()),
+            window.winfo_screenwidth(),
+            window.winfo_screenheight(),
+        )
+        window.geometry(f"+{x}+{y}")
+        window.deiconify()
+        window.lift()
         window.grab_set()
         window.focus_set()
         self.root.wait_window(window)
