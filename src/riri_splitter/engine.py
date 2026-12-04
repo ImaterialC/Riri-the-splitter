@@ -1303,6 +1303,9 @@ def _ensure_output_root(root: Path) -> None:
     Riri-owned part directories. A conflicting ownership-marker filename is
     never overwritten.
     """
+    # Keep the lexical path so a selected symlink/junction is not silently followed.
+    if root.is_symlink() or _is_junction(root):
+        raise RuntimeError(f"Refusing a symbolic-link/junction output root: {root}")
     if root.exists() and not root.is_dir():
         raise RuntimeError(f"Output path exists and is not a directory: {root}")
     root.mkdir(parents=True, exist_ok=True)
@@ -2884,7 +2887,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         _emit(f"Target does not exist: {target}", "ERROR")
         _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
         return 2
-    output_root = Path(args.output).expanduser().resolve() if args.output else target.parent
+    output_root = Path(args.output).expanduser().absolute() if args.output else target.parent
     mode = "Extended AI context" if not args.compact_output else "Compact index"
     strategy = "Exact parts" if args.target_parts is not None else "Maximum budgets"
     _emit(
