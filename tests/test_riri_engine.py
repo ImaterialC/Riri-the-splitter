@@ -702,7 +702,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
     def test_markdown_table_cells_escape_user_controlled_names(self) -> None:
         self.assertEqual(
-            riri_engine._markdown_cell("folder\\name|part`x\nnext"),
+            riri_engine._markdown_cell("folder\name|part`x\nnext"),
             "folder&#92;name&#124;part&#96;x&#92;x0anext",
         )
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
@@ -1052,7 +1052,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source_root.mkdir(parents=True)
             source = source_root / "module.py"
             original = "".join(
-                f"def item_{index}():\\n    return {index}\\n\\n"
+                f"def item_{index}():\n    return {index}\n\n"
                 for index in range(30)
             ).encode("utf-8")
             source.write_bytes(original)
