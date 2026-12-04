@@ -702,7 +702,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
     def test_markdown_table_cells_escape_user_controlled_names(self) -> None:
         self.assertEqual(
-            riri_engine._markdown_cell("folder\name|part`x\nnext"),
+            riri_engine._markdown_cell("folder\\name|part`x\nnext"),
             "folder&#92;name&#124;part&#96;x&#92;x0anext",
         )
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
