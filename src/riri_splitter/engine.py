@@ -2923,7 +2923,7 @@ def _remove_verified_project_index(root: Path) -> str:
     return f"Removed unchanged obsolete project index: {index_path}"
 
 
-def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
+def _write_root_index(root: Path, results: list[dict[str, Any]], project_name: str | None = None) -> Path:
     lines = [
         "<!-- AI_CODE_SPLITTER_GENERATED_INDEX -->",
         "# Riri Splitter — project index",
@@ -2962,7 +2962,7 @@ def _write_root_index(root: Path, results: list[dict[str, Any]]) -> Path:
     candidates: list[Path] = []
     if isinstance(recorded_name, str) and Path(recorded_name).name == recorded_name:
         candidates.append(root / recorded_name)
-    project_stem = _safe_filename(root.name or "project", 56)
+    project_stem = _safe_filename(project_name or root.name or "project", 56)
     candidates.extend([root / f"0_INDEX_{project_stem}.md", root / INDEX_MD, root / LEGACY_INDEX_MD, root / "AI_SPLIT_INDEX.generated.md"])
     for candidate in dict.fromkeys(candidates):
         if candidate.exists():
@@ -3159,7 +3159,7 @@ def cmd_split(args: argparse.Namespace) -> int:
             for warning in result.get("warnings", []):
                 _emit(str(warning), "WARN")
         if target.is_dir() and len(files) > 1:
-            root_index_path = _write_root_index(output_root, results)
+            root_index_path = _write_root_index(output_root, results, project_name=target.name)
             _emit(f"Project navigation index: {output_display(root_index_path)}", "OUTPUT")
         # Tell the GUI exactly where the first navigation index lives.
         successful_outputs = [
