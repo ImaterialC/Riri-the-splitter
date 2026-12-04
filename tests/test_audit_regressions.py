@@ -188,7 +188,7 @@ class AuditRegressionTests(unittest.TestCase):
                 ])
 
             self.assertEqual(code, 2)
-            self.assertIn("symbolic-link/junction Join output", output.getvalue())
+            self.assertIn("symbolic-link/junction in Join output path", output.getvalue())
             self.assertEqual(target.read_bytes(), original)
             self.assertTrue(output_link.is_symlink())
             self.assertFalse(list(base.glob(".joined.py.*.tmp")))
