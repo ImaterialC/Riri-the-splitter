@@ -28,6 +28,22 @@ class DropPathTests(unittest.TestCase):
             self.assertEqual(resolved, source.resolve())
             self.assertEqual(source_kind(resolved), "folder")
 
+    def test_resolve_single_drop_preserves_symlink_for_engine_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "real-source.py"
+            target.write_text("value = 1\\n", encoding="utf-8")
+            link = root / "source-link.py"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a file symlink: {exc}")
+
+            selected = resolve_single_drop([str(link)])
+
+            self.assertEqual(selected, link.absolute())
+            self.assertTrue(selected.is_symlink())
+
     def test_rejects_multiple_dropped_items(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
