@@ -3815,7 +3815,7 @@ def _browse_path(kind: str, initial_dir: Optional[Path] = None) -> Optional[Path
         else:
             chosen = filedialog.askdirectory(title="Choose folder", initialdir=start, mustexist=True)
         root.destroy()
-        return Path(chosen).expanduser().resolve() if chosen else None
+        return Path(chosen).expanduser().absolute() if chosen else None
     except Exception:
         return None
 
@@ -3825,11 +3825,11 @@ def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
         print(f"[SOURCE] Drag-and-drop / supplied path: {preselected}")
         answer = input("Press Enter to use it, or type B to browse/change path: ").strip().strip('"')
         if not answer:
-            candidate = preselected.expanduser().resolve()
+            candidate = preselected.expanduser().absolute()
         elif answer.lower() in {"b", "browse"}:
             candidate = None
         else:
-            candidate = Path(answer).expanduser().resolve()
+            candidate = Path(answer).expanduser().absolute()
         if candidate is not None:
             if candidate.exists():
                 return candidate
@@ -3851,7 +3851,7 @@ def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
             candidate = _browse_path("file")
         elif choice == "3":
             raw = input("Source file or folder path: ").strip().strip('"')
-            candidate = Path(raw).expanduser().resolve() if raw else None
+            candidate = Path(raw).expanduser().absolute() if raw else None
         else:
             print("[WARN] Choose 1, 2, 3, or Q.")
             continue
@@ -3879,9 +3879,9 @@ def _choose_output(source: Path) -> Optional[Path]:
                 continue
             output = selected
         elif raw:
-            output = Path(raw).expanduser().resolve()
+            output = Path(raw).expanduser().absolute()
         else:
-            output = default.resolve()
+            output = default.absolute()
         if output.exists() and not output.is_dir():
             print("[ERROR] Output path exists but is not a directory.")
             continue
