@@ -193,6 +193,51 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertTrue(output_link.is_symlink())
             self.assertFalse(list(base.glob(".joined.py.*.tmp")))
 
+    def test_verify_and_join_reject_symlinked_part_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            part_dir = self._split(base / "module.py", base / "generated")
+            part_link = base / "part-directory-link"
+            try:
+                part_link.symlink_to(part_dir, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+
+            for command, arguments in (
+                ("verify", [ "verify", str(part_link) ]),
+                ("join", [ "join", str(part_link), "--output", str(base / "restored.py") ]),
+            ):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = riri_engine.main(arguments)
+                self.assertEqual(code, 2, command)
+                self.assertIn("symbolic-link/junction part directory", output.getvalue(), command)
+            self.assertFalse((base / "restored.py").exists())
+
+    def test_join_rejects_symlinked_output_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            part_dir = self._split(base / "module.py", base / "generated")
+            external = base / "external"
+            external.mkdir()
+            output_parent_link = base / "output-parent-link"
+            try:
+                output_parent_link.symlink_to(external, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+            restored = output_parent_link / "restored.py"
+
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = riri_engine.main([
+                    "join", str(part_dir), "--output", str(restored),
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("symbolic-link/junction Join output path", output.getvalue())
+            self.assertFalse((external / "restored.py").exists())
+            self.assertFalse(list(external.glob(".restored.py.*.tmp")))
+
     def test_extended_manifest_size_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
