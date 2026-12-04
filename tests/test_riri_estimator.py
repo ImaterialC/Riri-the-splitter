@@ -79,6 +79,23 @@ class EstimateTests(unittest.TestCase):
             self.assertGreater(result["tokens"], 0)
             self.assertEqual(result["split_candidates"], 1)
 
+    def test_estimator_scopes_sensitive_paths_to_selected_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / ".ssh" / "projects" / "demo"
+            root.mkdir(parents=True)
+            (root / "safe.py").write_text("safe = 1\\n", encoding="utf-8")
+            nested_credentials = root / ".aws"
+            nested_credentials.mkdir()
+            (nested_credentials / "credentials.py").write_text(
+                "secret = 1\\n", encoding="utf-8"
+            )
+
+            result = estimate_source(root, base / "output", settings())
+
+            self.assertEqual(result["files"], 1)
+            self.assertEqual(result["skipped_sensitive"], 1)
+
     def test_folder_scan_controls_change_file_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
