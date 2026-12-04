@@ -45,6 +45,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
     # Preserve the path spelling used by os.walk(); Windows resolve() may
     # canonicalize a long path to its 8.3 alias and break relative_to().
     source_path = Path(source).expanduser().absolute()
+    input_root = source_path if source_path.is_dir() else source_path.parent
     output_path = Path(output).expanduser().absolute()
     output_resolved = output_path.resolve()
     raw_extensions = str(settings.get("extensions", "")).strip()
@@ -110,7 +111,7 @@ def estimate_source(source: str | Path, output: str | Path, settings: dict[str, 
             if max_file_bytes and size > max_file_bytes:
                 skipped_large += 1
                 continue
-            if not include_sensitive and engine._looks_sensitive(path):
+            if not include_sensitive and engine._looks_sensitive(path, input_root):
                 skipped_sensitive += 1
                 continue
             with path.open("rb") as stream:
