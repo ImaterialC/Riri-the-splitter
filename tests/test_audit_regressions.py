@@ -228,6 +228,37 @@ class AuditRegressionTests(unittest.TestCase):
             ]
             self.assertEqual(len(generated), 1)
 
+    def test_split_does_not_reuse_a_dangling_symlink_part_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            output.mkdir()
+            broken_target = base / "missing-target"
+            link = output / "module_part"
+            try:
+                link.symlink_to(broken_target, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+            source.write_text(
+                "".join(f"value_{index} = {index}\\n" for index in range(60)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+
+            self.assertEqual(code, 0)
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(broken_target.exists())
+            generated = output / "module_2_part"
+            self.assertTrue(generated.is_dir())
+            self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
+
     def test_clean_recognizes_preserved_refresh_backups(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
