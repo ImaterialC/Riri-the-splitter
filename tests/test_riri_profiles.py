@@ -4,10 +4,11 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from riri_splitter.profiles import DEFAULT_PROFILE, normalize_profile, save_store
+from riri_splitter.profiles import DEFAULT_PROFILE, load_store, normalize_profile, save_store
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
@@ -85,6 +86,20 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
             self.assertTrue(old_temp.is_symlink())
             self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["profiles"][0]["name"], "Fresh")
+
+
+    def test_oversized_profile_store_is_read_only_and_left_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "profiles.json"
+            original = b'{"store_version":1,"profiles":[' + (b" " * 256)
+            target.write_bytes(original)
+
+            with mock.patch("riri_splitter.profiles.MAX_PROFILE_STORE_BYTES", 128):
+                loaded = load_store(target)
+
+            self.assertFalse(loaded["_store_writable"])
+            self.assertIn("safety limit", loaded["_store_error"])
+            self.assertEqual(target.read_bytes(), original)
 
 
 if __name__ == "__main__":
