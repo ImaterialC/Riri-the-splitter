@@ -2078,9 +2078,20 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             context_tokens += token_count
             kind = "optional context sidecar"
         elif path.name == INDEX_MD:
-            token_count = rough_tokens(_read_text_limited(path))
+            index_text = _read_text_limited(path)
+            embedded = re.search(
+                re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END),
+                index_text,
+                flags=re.DOTALL,
+            )
+            if embedded:
+                machine_bytes += len(embedded.group(1).encode("utf-8"))
+                ai_index_text = index_text[:embedded.start()] + index_text[embedded.end():]
+            else:
+                ai_index_text = index_text
+            token_count = rough_tokens(ai_index_text)
             index_tokens = token_count
-            kind = "AI navigation index"
+            kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
         elif path.name == README_AI:
             token_count = rough_tokens(_read_text_limited(path))
             readme_tokens = token_count
