@@ -3370,10 +3370,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_join(args: argparse.Namespace) -> int:
     part_dir = Path(args.part_dir).expanduser().resolve()
-    output = Path(args.output).expanduser().resolve()
+    output = Path(args.output).expanduser().absolute()
     temp_path: Path | None = None
     try:
-        if output == part_dir or part_dir in output.parents:
+        # Never resolve the selected output leaf before checking it: resolve()
+        # follows a symlink and can turn --overwrite into an overwrite of its target.
+        if output.is_symlink() or _is_junction(output):
+            raise RuntimeError(f"Refusing a symbolic-link/junction Join output: {output}")
+        resolved_output = output.resolve()
+        if resolved_output == part_dir or part_dir in resolved_output.parents:
             raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"Output already exists: {output}; use --overwrite.")

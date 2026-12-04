@@ -126,6 +126,31 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("INDEX.md differs from the manifest", output.getvalue())
             self.assertFalse(restored.exists())
 
+    def test_join_rejects_symlink_output_without_overwriting_its_target(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            part_dir = self._split(base / "module.py", base / "generated")
+            target = base / "important-user-file.py"
+            original = b"do not overwrite this file\\n"
+            target.write_bytes(original)
+            output_link = base / "joined.py"
+            try:
+                output_link.symlink_to(target)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a file symlink: {exc}")
+
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = riri_engine.main([
+                    "join", str(part_dir), "--output", str(output_link), "--overwrite",
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("symbolic-link/junction Join output", output.getvalue())
+            self.assertEqual(target.read_bytes(), original)
+            self.assertTrue(output_link.is_symlink())
+            self.assertFalse(list(base.glob(".joined.py.*.tmp")))
+
     def test_extended_manifest_size_is_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
