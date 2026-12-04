@@ -2854,11 +2854,11 @@ def cmd_split(args: argparse.Namespace) -> int:
     _emit(
         f"Configuration: {strategy}; output={mode}; budgets={args.max_lines:,} lines / "
         f"{_format_size(args.max_bytes)} / ~{args.max_tokens:,} estimated tokens; "
-        f"neighbor context={args.context_lines} lines; output root={output_root}",
+        f"neighbor context={args.context_lines} lines; source root={target}; output root={output_root}",
         "CONFIG",
     )
     try:
-        _emit(f"Starting target scan: {target}", "SCAN")
+        _emit(f"Starting target scan: {target.name or target}", "SCAN")
         scan_report: dict[str, Any] = {}
         files, input_root = collect_targets(
             target, output_root, args,
@@ -2891,24 +2891,40 @@ def cmd_split(args: argparse.Namespace) -> int:
         args.duplicate_part_sources = {
             source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
+        def source_display(path: Path) -> str:
+            try:
+                relative = path.relative_to(input_root)
+            except ValueError:
+                return path.name
+            return relative.as_posix()
+
+        def output_display(path: Path | str) -> str:
+            candidate = Path(path)
+            try:
+                return candidate.relative_to(output_root).as_posix()
+            except ValueError:
+                return candidate.name
+
         _emit(f"Scan complete: {len(files):,} candidate file(s).", "SCAN")
+        _emit(f"Sources ({len(files):,}):", "SOURCES")
+        for path in files:
+            _emit(source_display(path), "SOURCE")
         if args.dry_run:
-            for path in files:
-                _emit(str(path), "DRY RUN")
             _emit(f"Dry run complete in {_format_elapsed(time.perf_counter() - run_started)}; no files were written.", "RESULT")
             return 0
         marker_path = output_root / ROOT_MARKER
         marker_existed = marker_path.is_file()
         _ensure_output_root(output_root)
         if marker_path.is_file():
-            _emit(f"Output ownership marker {'reused' if marker_existed else 'created'}: {marker_path}", "OUTPUT")
+            _emit(f"Output ownership marker {'reused' if marker_existed else 'created'}: {ROOT_MARKER}", "OUTPUT")
         gitignore_path = output_root / ".gitignore"
         gitignore_existed = gitignore_path.exists()
         if args.create_gitignore:
             _write_optional_gitignore(output_root)
         for file_number, path in enumerate(files, 1):
             file_started = time.perf_counter()
-            _emit(f"File {file_number:,}/{len(files):,} — {path}", "FILE")
+            relative_source = source_display(path)
+            _emit(f"File {file_number:,}/{len(files):,} — {relative_source}", "FILE")
             try:
                 result = split_one(
                     path, output_root, input_root, args,
@@ -2919,8 +2935,13 @@ def cmd_split(args: argparse.Namespace) -> int:
             result.setdefault("elapsed_seconds", time.perf_counter() - file_started)
             results.append(result)
             status = str(result.get("status", "unknown")).upper()
-            message = result.get("output") or result.get("reason", "")
-            _emit(f"{status}: {path} — {message} ({_format_elapsed(result['elapsed_seconds'])})", status)
+            output_value = result.get("output")
+            if output_value:
+                message = output_display(output_value)
+            else:
+                message = str(result.get("reason", ""))
+                message = message.replace(str(path), relative_source).replace(str(output_root), "<output>")
+            _emit(f"{status}: {relative_source} — {message} ({_format_elapsed(result['elapsed_seconds'])})", status)
             if status in {"SPLIT", "CACHED"}:
                 _emit(
                     f"Source load: {int(result.get('lines', 0)):,} lines | "
@@ -2950,7 +2971,7 @@ def cmd_split(args: argparse.Namespace) -> int:
                 _emit(str(warning), "WARN")
         if target.is_dir() and len(files) > 1:
             root_index_path = _write_root_index(output_root, results)
-            _emit(f"Project navigation index: {root_index_path}", "OUTPUT")
+            _emit(f"Project navigation index: {output_display(root_index_path)}", "OUTPUT")
         for result in results:
             if result.get("status") not in {"split", "cached"} or not result.get("output"):
                 continue
@@ -2961,7 +2982,7 @@ def cmd_split(args: argparse.Namespace) -> int:
                 part_summaries.append((result, summary))
                 output_artifacts.extend(summary["artifacts"])
             except (OSError, RuntimeError, ValueError) as exc:
-                _emit(f"Could not inventory output {part_dir}: {exc}", "WARN")
+                _emit(f"Could not inventory output {output_display(part_dir)}: {exc}", "WARN")
         if marker_path.is_file():
             output_artifacts.append(_inventory_entry(marker_path, "machine-only ownership marker"))
         if root_index_path and root_index_path.is_file():
@@ -2985,7 +3006,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         _emit("Output inventory:", "FILES")
         for item in output_artifacts:
             token_text = f"~{int(item['tokens']):,} heuristic tokens" if item.get("tokens") is not None else "machine-only / not for AI reading"
-            _emit(f"{item['path']} | {_format_size(int(item['bytes']))} | {item['kind']} | {token_text}", "FILE OUT")
+            _emit(f"{output_display(item['path'])} | {_format_size(int(item['bytes']))} | {item['kind']} | {token_text}", "FILE OUT")
         total_parts_written = sum(int(item.get("parts", 0)) for item in results)
         total_source_lines = sum(int(item.get("lines", 0)) for item in results)
         split_count = sum(1 for item in results if item.get("status") == "split")
@@ -3024,7 +3045,7 @@ def cmd_split(args: argparse.Namespace) -> int:
             root_tokens = next((int(item.get("tokens") or 0) for item in output_artifacts if item.get("path") == str(root_index_path)), 0)
         for result, summary in part_summaries:
             route = _simulate_ai_symbol_route(summary, root_tokens)
-            source_label = Path(str(result.get("source", result.get("output", "source")))).name
+            source_label = source_display(Path(str(result.get("source", result.get("output", "source")))))
             if route["route_basis"] == "symbol":
                 route_description = f"across {route['symbol_count']:,} indexed symbol lookup(s)"
             elif route["route_basis"] == "part":

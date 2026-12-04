@@ -826,5 +826,41 @@ class EngineWorkflowTests(unittest.TestCase):
 
 
 
+    def test_directory_split_logs_one_relative_sources_list_and_relative_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "Project With Spaces"
+            nested = source_root / "src"
+            nested.mkdir(parents=True)
+            files = [nested / "alpha.py", nested / "beta.py"]
+            for index, path in enumerate(files):
+                path.write_text(
+                    "".join(f"def operation_{n}():\n    return {n + index}\n\n" for n in range(30)),
+                    encoding="utf-8",
+                )
+            output = base / "Generated Output"
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ])
+
+            self.assertEqual(code, 0)
+            contents = log.getvalue()
+            self.assertIn("Sources (2):", contents)
+            self.assertIn("[SOURCE] src/alpha.py", contents)
+            self.assertIn("[SOURCE] src/beta.py", contents)
+            self.assertIn("[FILE] File 1/2 — src/alpha.py", contents)
+            self.assertIn("[FILE] File 2/2 — src/beta.py", contents)
+            self.assertNotIn(str(files[0]), contents)
+            self.assertNotIn(str(files[1]), contents)
+            self.assertIn("[FILE OUT] subpart/src/alpha_part/", contents)
+            self.assertIn("[FILE OUT] subpart/src/beta_part/", contents)
+            self.assertNotIn(str(output / "subpart" / "src" / "alpha_part"), contents)
+
+
 if __name__ == "__main__":
     unittest.main()
