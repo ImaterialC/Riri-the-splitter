@@ -75,9 +75,9 @@ The optional generated `.gitignore` is a Git convenience only. It must not overw
 - **Split Now:** partition and publish generated files after integrity checks.
 - **Verify Parts:** validate source/part digests, metadata, and reconstructability.
 - **Join Parts:** concatenate ordered parts to reconstruct the source; modified parts are rejected unless an explicit override is selected.
-- **Clean Output:** remove only unchanged, verifiably Riri-owned generated part directories. Modified files, extra files, and unowned directories are retained.
+- **Clean Output:** remove only unchanged, verifiably Riri-owned generated part directories and refresh backups. Modified files, extra files, and unowned directories are retained unless the explicit `--delete-modified` option is used.
 
-Both output modes preserve byte-exact source parts and SHA-256 integrity. Machine metadata is size-bounded; reconstructed source output is subject to the engine's safety cap. Force refresh stages replacement output and preserves a backup when existing generated content has user modifications.
+Both output modes preserve byte-exact source parts and SHA-256 integrity. Machine metadata is size-bounded; reconstructed source output is subject to the engine's safety cap. Force refresh stages replacement output and preserves a backup when existing generated content has user modifications. Clean recognizes these preserved backups, keeps manual edits by default, and removes them only when `--delete-modified` is explicitly selected.
 
 ## Profiles and configuration
 

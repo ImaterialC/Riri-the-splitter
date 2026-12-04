@@ -3468,8 +3468,17 @@ def cmd_clean(args: argparse.Namespace) -> int:
             if candidate.is_symlink() or _is_junction(candidate):
                 dirs.remove(d)
                 continue
-            is_part_folder = candidate.name.casefold().endswith(("_part", ".parts"))
-            if is_part_folder and _owned_part_dir(candidate):
+            candidate_name = candidate.name.casefold()
+            is_part_folder = candidate_name.endswith(("_part", ".parts"))
+            # Force refresh names preserved manual edits as:
+            # <part-directory>.backup-YYYYMMDD-HHMMSS-<6 hex chars>.
+            # Treat only this exact generated suffix as a candidate; ownership
+            # and manual-change checks below remain mandatory before deletion.
+            is_refresh_backup = re.search(
+                r"(?:_part|\.parts)\.backup-\d{8}-\d{6}-[0-9a-f]{6}$",
+                candidate_name,
+            ) is not None
+            if (is_part_folder or is_refresh_backup) and _owned_part_dir(candidate):
                 if _contains_reparse_point(candidate):
                     print(f"[PRESERVED] {candidate} contains a symbolic link or junction")
                 else:
@@ -3591,7 +3600,7 @@ def build_parser() -> argparse.ArgumentParser:
     cp = sub.add_parser("clean", help="Remove only manifest-verified generated part directories")
     cp.add_argument("output_root")
     cp.add_argument("--yes", action="store_true", help="Do not prompt for confirmation")
-    cp.add_argument("--delete-modified", action="store_true", help="Also delete modified parts/context files or extra files within owned part directories")
+    cp.add_argument("--delete-modified", action="store_true", help="Also delete modified files/extras and preserved refresh backups in owned part directories")
     cp.set_defaults(func=cmd_clean)
     return parser
 
