@@ -4079,7 +4079,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
         print(f"[ERROR] Refusing to clean: output root is not marked as tool-owned: {root}")
         return 2
     owned_dirs: list[Path] = []
-    for current, dirs, _files in os.walk(root, topdown=True, followlinks=False):
+    walk_errors: list[str] = []
+
+    def on_walk_error(exc: OSError) -> None:
+        walk_errors.append(f"{getattr(exc, 'filename', None) or root}: {exc}")
+
+    for current, dirs, _files in os.walk(
+        root, topdown=True, followlinks=False, onerror=on_walk_error
+    ):
         cur = Path(current)
         for d in list(dirs):
             candidate = cur / d
@@ -4106,6 +4113,11 @@ def cmd_clean(args: argparse.Namespace) -> int:
                     else:
                         owned_dirs.append(candidate)
                 dirs.remove(d)
+    if walk_errors:
+        print(f"[ERROR] Clean aborted: {len(walk_errors)} directory read error(s); no directories were deleted.")
+        for error in walk_errors[:20]:
+            print(f"[WARN] {error}")
+        return 1
     print(f"[CLEAN] {len(owned_dirs)} tool-owned part directory/directories found under {root}")
     if not args.yes:
         answer = input("Delete these generated part directories? Type DELETE to confirm: ").strip()
