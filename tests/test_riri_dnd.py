@@ -15,7 +15,7 @@ class DropPathTests(unittest.TestCase):
 
             resolved = resolve_single_drop([f'"{source}"'])
 
-            self.assertEqual(resolved, source.resolve())
+            self.assertEqual(resolved, source.absolute())
             self.assertEqual(source_kind(resolved), "file")
 
     def test_accepts_one_folder_even_when_name_has_a_dot(self) -> None:
@@ -25,7 +25,7 @@ class DropPathTests(unittest.TestCase):
 
             resolved = resolve_single_drop([str(source)])
 
-            self.assertEqual(resolved, source.resolve())
+            self.assertEqual(resolved, source.absolute())
             self.assertEqual(source_kind(resolved), "folder")
 
     def test_resolve_single_drop_preserves_symlink_for_engine_validation(self) -> None:
