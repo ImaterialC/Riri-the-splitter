@@ -1470,6 +1470,58 @@ def _source_part_dir(
     return parent / _source_part_dir_name(source, disambiguate=duplicate)
 
 
+
+
+def _output_parent_relative_parts(output_root: Path, output_parent: Path) -> tuple[Path, tuple[str, ...]]:
+    """Return lexical output path components without resolving any reparse points."""
+    root = Path(os.path.abspath(str(output_root)))
+    parent = Path(os.path.abspath(str(output_parent)))
+    try:
+        relative = parent.relative_to(root)
+    except ValueError as exc:
+        raise RuntimeError("Refusing an output path outside the selected output root.") from exc
+    return root, relative.parts
+
+
+def _assert_no_output_reparse_points(output_root: Path, output_parent: Path) -> None:
+    """Reject pre-existing symlink/junction components under the selected output root."""
+    root, components = _output_parent_relative_parts(output_root, output_parent)
+    current = root
+    for component in ("", *components):
+        if component:
+            current = current / component
+        if current.is_symlink() or _is_junction(current):
+            raise RuntimeError(
+                f"Refusing to follow a symbolic link or junction in the output path: {current}"
+            )
+
+
+def _ensure_safe_output_parent(output_root: Path, output_parent: Path) -> None:
+    """Create the mirrored output parent one component at a time without traversing links."""
+    root, components = _output_parent_relative_parts(output_root, output_parent)
+    if root.is_symlink() or _is_junction(root):
+        raise RuntimeError(f"Refusing a symbolic-link/junction output root: {root}")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
+    if root.is_symlink() or _is_junction(root) or not root.is_dir():
+        raise RuntimeError(f"Output root is not a safe directory: {root}")
+
+    current = root
+    for component in components:
+        current = current / component
+        try:
+            current.mkdir()
+        except FileExistsError:
+            pass
+        if current.is_symlink() or _is_junction(current):
+            raise RuntimeError(
+                f"Refusing to follow a symbolic link or junction in the output path: {current}"
+            )
+        if not current.is_dir():
+            raise RuntimeError(f"Output path component is not a directory: {current}")
+
 def _looks_sensitive(path: Path) -> bool:
     """Recognize well-known credential files and credential-store directories."""
     name = path.name.casefold()
@@ -1741,6 +1793,14 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         group_parts=bool(getattr(args, "group_parts", False)),
         duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
     )
+    try:
+        _assert_no_output_reparse_points(output_root, part_dir.parent)
+    except (OSError, RuntimeError) as exc:
+        return finish({
+            "status": "error",
+            "source": str(source),
+            "reason": f"unsafe output path: {exc}",
+        })
     if not text:
         stale_note = _remove_stale_owned_parts(part_dir)
         return finish({"status": "kept", "source": str(source), "lines": 0, "bytes": total_bytes,
@@ -1794,7 +1854,14 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
     source_lines = lines
     secret_count = _secret_warning_count(text)
-    part_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _ensure_safe_output_parent(output_root, part_dir.parent)
+    except (OSError, RuntimeError) as exc:
+        return finish({
+            "status": "error",
+            "source": str(source),
+            "reason": f"unsafe output path: {exc}",
+        })
     stage = Path(tempfile.mkdtemp(prefix=part_dir.name + ".tmp-", dir=str(part_dir.parent)))
     parts: list[Part] = []
     manifest_parts: list[dict[str, Any]] = []

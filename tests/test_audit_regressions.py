@@ -471,5 +471,43 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertFalse((base / "output").exists())
 
 
+    def test_split_rejects_reparse_point_in_mirrored_output_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            nested = source_root / "nested"
+            nested.mkdir(parents=True)
+            source = nested / "module.py"
+            source.write_text("".join(f"value_{index} = {index}\n" for index in range(30)), encoding="utf-8")
+
+            output_root = base / "output"
+            output_root.mkdir()
+            outside = base / "outside"
+            outside.mkdir()
+            redirected_parent = output_root / "nested"
+            try:
+                if os.name == "nt":
+                    self._create_junction(redirected_parent, outside)
+                else:
+                    redirected_parent.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create an output directory link: {exc}")
+
+            args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--output", str(output_root),
+                "--max-lines", "3", "--max-bytes", "1024", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0",
+            ])
+            args.group_parts = False
+            args.duplicate_part_sources = set()
+
+            result = riri_engine.split_one(source, output_root, source_root, args)
+
+            self.assertEqual(result["status"], "error")
+            self.assertIn("symbolic link or junction", result["reason"])
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(list(redirected_parent.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
