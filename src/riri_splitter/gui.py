@@ -494,7 +494,7 @@ class RiriDashboard:
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self._tip(
             self.extended_context_check,
-            "Off (default): keep source parts and INDEX.md only; Join/Verify metadata is embedded in INDEX.md. On: additionally write manifest.json, README_AI.md, and per-part context sidecars. Source parts remain byte-exact.",
+            "Off (default): omit manifest.json, README_AI.md, and per-part context sidecars. A small hidden integrity file remains for safe Join/Verify; INDEX.md stays compact and AI-readable. On: include the extended files. Source parts remain byte-exact.",
         )
 
         self.group_parts_check = ttk.Checkbutton(
