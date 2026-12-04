@@ -1027,6 +1027,55 @@ class EngineWorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(restored.read_bytes(), original)
 
+    def test_sensitive_path_detection_is_scoped_to_selected_source_root(self) -> None:
+        home = Path("/home/alice")
+        project = home / ".ssh" / "projects" / "demo"
+
+        # Ancestors above the selected project root must not cause false skips.
+        self.assertFalse(riri_engine._looks_sensitive(project / "module.py", project))
+
+        # Credential stores below the selected root and sensitive roots chosen
+        # directly by the user must still be detected.
+        self.assertTrue(riri_engine._looks_sensitive(project / ".aws" / "config", project))
+        self.assertTrue(riri_engine._looks_sensitive(home / ".ssh" / "config", home / ".ssh"))
+        self.assertTrue(riri_engine._looks_sensitive(
+            home / ".config" / "gh" / "hosts.yml", home
+        ))
+        self.assertTrue(riri_engine._looks_sensitive(
+            home / ".config" / "gh" / "hosts.yml", home / ".config" / "gh"
+        ))
+
+    def test_project_inside_sensitive_named_parent_can_be_split(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / ".ssh" / "projects" / "demo"
+            source_root.mkdir(parents=True)
+            source = source_root / "module.py"
+            original = "".join(
+                f"def item_{index}():\\n    return {index}\\n\\n"
+                for index in range(30)
+            ).encode("utf-8")
+            source.write_bytes(original)
+            output = base / "output"
+
+            code = riri_engine.main([
+                "split", str(source_root), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+
+            self.assertEqual(code, 0)
+            part_dir = output / "module_part"
+            self.assertTrue(part_dir.is_dir())
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+            restored = base / "restored.py"
+            self.assertEqual(
+                riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                0,
+            )
+            self.assertEqual(restored.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()
