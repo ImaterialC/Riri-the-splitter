@@ -84,11 +84,11 @@ class EstimateTests(unittest.TestCase):
             base = Path(folder)
             root = base / ".ssh" / "projects" / "demo"
             root.mkdir(parents=True)
-            (root / "safe.py").write_text("safe = 1\\n", encoding="utf-8")
+            (root / "safe.py").write_text("safe = 1\n", encoding="utf-8")
             nested_credentials = root / ".aws"
             nested_credentials.mkdir()
             (nested_credentials / "credentials.py").write_text(
-                "secret = 1\\n", encoding="utf-8"
+                "secret = 1\n", encoding="utf-8"
             )
 
             result = estimate_source(root, base / "output", settings())
