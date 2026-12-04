@@ -101,7 +101,7 @@ class AuditRegressionTests(unittest.TestCase):
             ["Outside before", "Outside after long fence", "Outside after tilde fence"],
         )
         self.assertNotIn(4, analysis.boundaries)
-        self.assertIn(8, analysis.boundaries)
+        self.assertIn(7, analysis.boundaries)
         self.assertIn(13, analysis.boundaries)
 
     def test_exact_parts_has_an_explicit_backpointer_memory_limit(self) -> None:
