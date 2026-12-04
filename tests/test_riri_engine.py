@@ -204,7 +204,7 @@ class EngineWorkflowTests(unittest.TestCase):
             source_text, "utf-8", b"", max_bytes=64 * 1024, max_tokens=20_000,
             lines=lines,
         )
-        analysis = riri_engine.analyse_source(source_text, Path("large.py"))
+        analysis = riri_engine.analyse_source(source_text, Path("large.txt"))
         progress: list[str] = []
 
         ranges = riri_engine.make_partition(

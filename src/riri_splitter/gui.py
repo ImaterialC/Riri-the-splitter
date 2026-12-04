@@ -1408,6 +1408,7 @@ class RiriDashboard:
         )
         result: dict[str, str | None] = {"choice": None}
         window = tk.Toplevel(self.root)
+        window.withdraw()
         window.title("Existing Split Output")
         window.transient(self.root)
         window.resizable(False, False)
@@ -1441,6 +1442,7 @@ class RiriDashboard:
             window.winfo_screenheight(),
         )
         window.geometry(f"+{x}+{y}")
+        window.deiconify()
         window.lift()
         window.grab_set()
         window.focus_set()
