@@ -181,6 +181,37 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
 
+    def test_clean_aborts_without_deleting_when_part_reparse_scan_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "module.py"
+            source.write_text("".join(f"value_{i} = {i}\\n" for i in range(40)), encoding="utf-8")
+            output = root / "output"
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dir = output / "module_part"
+            self.assertTrue(part_dir.is_dir())
+            sentinel = part_dir / "P01_module_L1-L6.py"
+            if not sentinel.exists():
+                sentinel = next(part_dir.glob("P*.py"))
+            original = sentinel.read_bytes()
+
+            with mock.patch.object(
+                riri_engine, "_contains_reparse_point",
+                side_effect=PermissionError("simulated nested metadata denial"),
+            ):
+                clean_code = riri_engine.cmd_clean(SimpleNamespace(
+                    output_root=str(output), delete_modified=True, yes=True,
+                ))
+
+            self.assertEqual(clean_code, 1)
+            self.assertEqual(sentinel.read_bytes(), original)
+
     def test_explicit_utf16_without_bom_splits_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
