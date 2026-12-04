@@ -241,7 +241,7 @@ class AuditRegressionTests(unittest.TestCase):
             except (OSError, NotImplementedError) as exc:
                 self.skipTest(f"Could not create a directory symlink: {exc}")
             source.write_text(
-                "".join(f"value_{index} = {index}\\n" for index in range(60)),
+                "".join(f"value_{index} = {index}\n" for index in range(60)),
                 encoding="utf-8",
             )
 
