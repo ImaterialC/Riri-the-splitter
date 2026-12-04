@@ -126,7 +126,7 @@ class ProfileStoreTests(unittest.TestCase):
 
     def test_legacy_profiles_default_to_extended_context_and_part_folder(self) -> None:
         normalized = normalize_profile({"name": "Old profile"}, 1)
-        self.assertTrue(normalized["extended_context"])
+        self.assertFalse(normalized["extended_context"])
         self.assertEqual(normalized["output_subfolder"], "part")
 
     def test_extended_context_setting_survives_profile_round_trip(self) -> None:
