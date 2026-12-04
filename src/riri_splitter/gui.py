@@ -132,7 +132,7 @@ class RiriDashboard:
         self.output_subfolder_enabled = tk.BooleanVar(value=True)
         self.include_subfolders = tk.BooleanVar(value=True)
         self.filter_extensions = tk.BooleanVar(value=True)
-        self.extended_context = tk.BooleanVar(value=True)
+        self.extended_context = tk.BooleanVar(value=False)
         self.group_multi_file_parts = tk.BooleanVar(value=True)
         self.create_gitignore = tk.BooleanVar(value=False)
         self.strategy = tk.StringVar()
@@ -488,13 +488,13 @@ class RiriDashboard:
             output_options.columnconfigure(column, weight=0)
 
         self.extended_context_check = ttk.Checkbutton(
-            output_options, text="Generate extended AI context (V4)",
+            output_options, text="Include manifest.json + extended context",
             variable=self.extended_context,
         )
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self._tip(
             self.extended_context_check,
-            "Off: compact INDEX.md plus machine-only integrity data. On: also write per-part context, manifest.json, and README_AI.md. Source parts remain byte-exact.",
+            "Off (default): keep source parts and INDEX.md only; Join/Verify metadata is embedded in INDEX.md. On: additionally write manifest.json, README_AI.md, and per-part context sidecars. Source parts remain byte-exact.",
         )
 
         self.group_parts_check = ttk.Checkbutton(
