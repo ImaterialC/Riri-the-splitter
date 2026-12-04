@@ -3422,25 +3422,25 @@ def _safe_manifest_filename(value: Any) -> str:
     return value
 
 
-def _assert_no_reparse_points_in_path(path: Path) -> None:
-    """Reject symlinks and junctions in every component of an output path."""
+def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
+    """Reject symlinks and junctions in every component of a selected path."""
     absolute = Path(os.path.abspath(os.fspath(path)))
     current = Path(absolute.anchor)
     if current.is_symlink() or _is_junction(current):
-        raise RuntimeError(f"Refusing a symbolic-link/junction Join output path: {current}")
+        raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
     for component in absolute.parts[1:]:
         current = current / component
         if current.is_symlink() or _is_junction(current):
+            raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+
+
             raise RuntimeError(f"Refusing a symbolic-link/junction Join output path: {current}")
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     requested_part_dir = Path(args.part_dir).expanduser().absolute()
     try:
-        if requested_part_dir.is_symlink() or _is_junction(requested_part_dir):
-            raise RuntimeError(
-                f"Refusing a symbolic-link/junction part directory: {requested_part_dir}"
-            )
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
         part_dir = requested_part_dir.resolve()
         manifest = load_part_manifest(part_dir)
         extended = manifest.get("extended_output", True) is True
@@ -3541,12 +3541,9 @@ def cmd_join(args: argparse.Namespace) -> int:
     temp_path: Path | None = None
     try:
         # Check the user-selected lexical paths before resolve() can hide links.
-        if requested_part_dir.is_symlink() or _is_junction(requested_part_dir):
-            raise RuntimeError(
-                f"Refusing a symbolic-link/junction part directory: {requested_part_dir}"
-            )
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
         part_dir = requested_part_dir.resolve()
-        _assert_no_reparse_points_in_path(output)
+        _assert_no_reparse_points_in_path(output, "Join output path")
         resolved_output = output.resolve()
         if resolved_output == part_dir or part_dir in resolved_output.parents:
             raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
@@ -3555,7 +3552,7 @@ def cmd_join(args: argparse.Namespace) -> int:
         manifest = load_part_manifest(part_dir)
         output.parent.mkdir(parents=True, exist_ok=True)
         # Recheck after creating missing parents and immediately before staging.
-        _assert_no_reparse_points_in_path(output)
+        _assert_no_reparse_points_in_path(output, "Join output path")
         fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
         temp_path = Path(temp_name)
         reconstruction_hash = hashlib.sha256()
