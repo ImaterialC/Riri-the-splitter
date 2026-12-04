@@ -211,7 +211,31 @@ class AuditRegressionTests(unittest.TestCase):
                 with contextlib.redirect_stdout(output):
                     code = riri_engine.main(arguments)
                 self.assertEqual(code, 2, command)
-                self.assertIn("symbolic-link/junction part directory", output.getvalue(), command)
+                self.assertIn("symbolic-link/junction in part directory", output.getvalue(), command)
+            self.assertFalse((base / "restored.py").exists())
+
+    def test_verify_and_join_reject_symlinked_part_directory_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output_root = base / "generated"
+            part_dir = self._split(base / "module.py", output_root)
+            part_parent_link = base / "part-parent-link"
+            try:
+                part_parent_link.symlink_to(output_root, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+            aliased_part_dir = part_parent_link / part_dir.name
+
+            commands = (
+                ["verify", str(aliased_part_dir)],
+                ["join", str(aliased_part_dir), "--output", str(base / "restored.py")],
+            )
+            for arguments in commands:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = riri_engine.main(arguments)
+                self.assertEqual(code, 2)
+                self.assertIn("symbolic-link/junction in part directory", output.getvalue())
             self.assertFalse((base / "restored.py").exists())
 
     def test_join_rejects_symlinked_output_parent(self) -> None:
