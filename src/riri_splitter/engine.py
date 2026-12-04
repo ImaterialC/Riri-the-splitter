@@ -1682,6 +1682,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         report(f"[TIME] Total file processing: {_format_elapsed(now - started)}")
         return result
 
+    if source.is_symlink() or _is_junction(source):
+        return finish({
+            "status": "skipped",
+            "source": str(source),
+            "reason": "symbolic link or junction source",
+        })
+
     phase("Read source")
     try:
         # O_NONBLOCK prevents a race-swapped FIFO from hanging the worker;
@@ -2507,6 +2514,10 @@ def scan_source_files(
     hide unrelated source files in that same directory.
     """
     target = target.expanduser().absolute()
+    # Reject a symlink/junction when it is itself the selected root. The
+    # no-follow rule for descendants also applies to the top-level path.
+    if target.is_symlink() or _is_junction(target):
+        raise ValueError(f"Source target must not be a symbolic link or junction: {target}")
     if target.is_file():
         if progress:
             progress(f"[SCAN] Single-file target: {target}")
@@ -2758,7 +2769,13 @@ def cmd_split(args: argparse.Namespace) -> int:
     part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
     output_artifacts: list[dict[str, Any]] = []
     root_index_path: Path | None = None
-    target = Path(args.target).expanduser().resolve()
+    requested_target = Path(args.target).expanduser().absolute()
+    if requested_target.is_symlink() or _is_junction(requested_target):
+        _emit("Split started", "SPLIT")
+        _emit(f"Refusing a symbolic link or junction source root: {requested_target}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
+    target = requested_target.resolve()
     _emit("Split started", "SPLIT")
     if not target.exists():
         _emit(f"Target does not exist: {target}", "ERROR")
