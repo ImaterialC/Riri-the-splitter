@@ -161,6 +161,42 @@ class AuditRegressionTests(unittest.TestCase):
             ]
             self.assertEqual(len(generated), 1)
 
+    def test_clean_recognizes_preserved_refresh_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            part_dir = self._split(source, output)
+
+            manifest = json.loads((part_dir / "manifest.json").read_text(encoding="utf-8"))
+            source_part = part_dir / manifest["parts"][0]["filename"]
+            source_part.write_bytes(source_part.read_bytes() + b"\\n# manual edit\\n")
+
+            split_code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--force",
+            ])
+            self.assertEqual(split_code, 0)
+            backups = list(output.glob("*.backup-*"))
+            self.assertEqual(len(backups), 1)
+            backup = backups[0]
+            self.assertTrue(backup.is_dir())
+
+            refreshed_parts = list(output.glob("*_part"))
+            self.assertEqual(len(refreshed_parts), 1)
+            clean_code = riri_engine.main(["clean", str(output), "--yes"])
+            self.assertEqual(clean_code, 0)
+            self.assertFalse(refreshed_parts[0].exists())
+            self.assertTrue(backup.is_dir(), "Clean must preserve manually edited refresh backups by default")
+
+            delete_modified_code = riri_engine.main([
+                "clean", str(output), "--yes", "--delete-modified",
+            ])
+            self.assertEqual(delete_modified_code, 0)
+            self.assertFalse(backup.exists(), "Explicit --delete-modified should include preserved refresh backups")
+
     @unittest.skipUnless(os.name == "nt", "Windows junction semantics only")
     def _create_junction(self, link: Path, target: Path) -> None:
         result = subprocess.run(
