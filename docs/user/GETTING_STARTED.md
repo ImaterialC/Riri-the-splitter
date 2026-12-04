@@ -27,11 +27,13 @@ Use **Estimate** before a large split. It reports eligible files, likely part co
 
 ## 4. Generate and navigate
 
-Choose **Split Now**. The activity tab reports progress and phase timing. The rightmost **Open Folder** action opens the folder containing the navigation index: for one source file it opens that file's part folder; for a multi-file scan it opens the effective output folder (including the selected Use subfolder). Start with the project-level `0_INDEX_<project>.md` when present, then open the relevant per-source `0_INDEX_<source>.md` and follow its links. Source parts use compact sortable names such as `P01L1-60_name.py`; the part number width grows with the total part count. Extended mode places `1_MANIFEST.json` and `2_README_AI.md` after the index and before the part files.
+Choose **Split Now**. The activity tab reports progress and phase timing. The rightmost **Open Folder** action opens the folder containing the navigation index: for one source file it opens that file's part folder; for a multi-file scan it opens the effective output folder (including the selected Use subfolder).
 
-Compact mode keeps output focused on source parts and navigation. Enable **Generate extended AI context (V4)** in the profile settings only when the additional per-part context notes and AI guide are useful.
+Start with the project-level `0_INDEX_<project>.md` when present, then open the per-source `0_INDEX_<source>.md`. The per-source index is intentionally small: it identifies the source and parts, then links to `3_SYMBOL_CATALOG.md` for the complete symbol map and cross-part declarations. Search the catalog, open its linked source part(s), and read a context note only when scope or boundary information is needed. Always use the exact context link shown in the part table; sidecar suffixes can differ for Markdown source parts.
 
-Do not routinely load machine-only integrity metadata into an AI prompt. It exists so Riri can verify, join, cache, and safely clean generated output.
+Compact mode creates the index, symbol catalog, machine-only `1_MANIFEST.json`, and source parts. Enable **Generate extended AI context (V4)** only when the per-part context notes and `2_README_AI.md` reading guide are useful. Extended mode adds these AI-facing notes; it does not replace the source parts.
+
+Do not routinely load `1_MANIFEST.json` into an AI prompt. It exists so Riri can verify, join, cache, and safely clean generated output.
 
 ## 5. Verify, join, and clean
 

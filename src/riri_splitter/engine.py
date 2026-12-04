@@ -53,6 +53,7 @@ INDEX_MD = "0_INDEX.md"
 LEGACY_INDEX_MD = "INDEX.md"
 README_AI = "2_README_AI.md"
 LEGACY_README_AI = "README_AI.md"
+SYMBOL_CATALOG = "3_SYMBOL_CATALOG.md"
 
 DEFAULT_MAX_LINES = 600
 DEFAULT_MAX_BYTES = 64 * 1024
@@ -1479,10 +1480,15 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
         return True, ["missing or invalid ownership metadata"]
     extended = manifest.get("extended_output", True) is True
     index_filename = _part_index_filename(dest, manifest)
+    index_v3 = manifest.get("index_format") == 3
     expected = {index_filename}
+    if extended or index_v3:
+        expected.add(_part_manifest_filename(dest))
     if extended:
-        expected.update({_part_manifest_filename(dest), _part_readme_filename(dest)})
-    elif (dest / COMPACT_METADATA).is_file():
+        expected.add(_part_readme_filename(dest))
+    if index_v3:
+        expected.add(SYMBOL_CATALOG)
+    elif not extended and (dest / COMPACT_METADATA).is_file():
         expected.add(COMPACT_METADATA)
     changed: list[str] = []
     for item in manifest.get("parts", []):
@@ -1504,11 +1510,13 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
         index_renderer = render_source_index if extended else render_compact_source_index
         if _read_text_limited(dest / index_filename) != index_renderer(manifest):
             changed.append(index_filename)
+        if index_v3 and _read_text_limited(dest / SYMBOL_CATALOG) != render_symbol_catalog(manifest):
+            changed.append(SYMBOL_CATALOG)
         if extended:
             readme_filename = _part_readme_filename(dest)
             if _read_text_limited(dest / readme_filename) != render_ai_readme(manifest):
                 changed.append(readme_filename)
-        if not extended and (dest / COMPACT_METADATA).is_file():
+        if not extended and not index_v3 and (dest / COMPACT_METADATA).is_file():
             if _read_text_limited(dest / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                 changed.append(COMPACT_METADATA)
     except (OSError, UnicodeError, RuntimeError):
@@ -1942,16 +1950,22 @@ def _part_dir_cache_valid(
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
         index_filename = _part_index_filename(part_dir, manifest)
+        index_v3 = manifest.get("index_format") == 3
         if _read_text_limited(part_dir / index_filename) != index_renderer(manifest):
+            return False
+        if index_v3 and _read_text_limited(part_dir / SYMBOL_CATALOG) != render_symbol_catalog(manifest):
             return False
         if extended:
             if _read_text_limited(part_dir / _part_readme_filename(part_dir)) != render_ai_readme(manifest):
                 return False
         if not extended:
-            if (part_dir / COMPACT_METADATA).is_file():
+            if not index_v3 and (part_dir / COMPACT_METADATA).is_file():
                 if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                     return False
-            if any(p.name in {SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, README_AI, LEGACY_README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
+            forbidden = {LEGACY_SOURCE_MANIFEST, README_AI, LEGACY_README_AI}
+            if not index_v3:
+                forbidden.add(SOURCE_MANIFEST)
+            if any(p.name in forbidden or p.name.endswith(".context.md") for p in part_dir.iterdir()):
                 return False
     except (OSError, UnicodeError, RuntimeError):
         return False
@@ -1972,10 +1986,15 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         return "Existing output metadata is invalid; output left untouched."
     extended = manifest.get("extended_output", True) is True
     index_filename = _part_index_filename(part_dir, manifest)
+    index_v3 = manifest.get("index_format") == 3
     expected = {index_filename}
+    if extended or index_v3:
+        expected.add(_part_manifest_filename(part_dir))
     if extended:
-        expected.update({_part_manifest_filename(part_dir), _part_readme_filename(part_dir)})
-    elif (part_dir / COMPACT_METADATA).is_file():
+        expected.add(_part_readme_filename(part_dir))
+    if index_v3:
+        expected.add(SYMBOL_CATALOG)
+    elif not extended and (part_dir / COMPACT_METADATA).is_file():
         expected.add(COMPACT_METADATA)
     for item in manifest.get("parts", []):
         try:
@@ -1996,9 +2015,11 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
         index_renderer = render_source_index if extended else render_compact_source_index
         if _read_text_limited(part_dir / index_filename) != index_renderer(manifest):
             return "Generated index was manually changed; stale output left untouched."
+        if index_v3 and _read_text_limited(part_dir / SYMBOL_CATALOG) != render_symbol_catalog(manifest):
+            return "Symbol catalog was manually changed; stale output left untouched."
         if extended and _read_text_limited(part_dir / _part_readme_filename(part_dir)) != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
-        if not extended and (part_dir / COMPACT_METADATA).is_file():
+        if not extended and not index_v3 and (part_dir / COMPACT_METADATA).is_file():
             if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                 return "Compact integrity metadata was manually changed; stale output left untouched."
     except (OSError, UnicodeError, RuntimeError):
@@ -2330,7 +2351,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "index_filename": index_filename,
             "manifest_version": 1,
             "tool_version": TOOL_VERSION,
-            "index_format": 2,
+            "index_format": 3,
             "extended_output": extended_output,
             "created_at": utc_now(),
             "source_relative_path": source_rel,
@@ -2366,12 +2387,14 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         }
         index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
         _atomic_write(stage / index_filename, index.encode("utf-8"))
+        symbol_catalog = render_symbol_catalog(manifest)
+        _atomic_write(stage / SYMBOL_CATALOG, symbol_catalog.encode("utf-8"))
+        # New-format outputs keep machine integrity metadata outside the AI-facing index.
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
         if extended_output:
-            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
-        # Compact integrity data is embedded in the ordered source index; no JSON sidecar is emitted.
         phase("Publish verified output directory")
         _replace_owned_directory(stage, part_dir, args.force)
         report(f"[TIME] {phase_name}: {_format_elapsed(time.perf_counter() - phase_started)}")
@@ -2399,6 +2422,7 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
     context_tokens_by_number: dict[int, int] = {}
     index_tokens = 0
     readme_tokens = 0
+    symbol_catalog_tokens = 0
     context_tokens = 0
     machine_bytes = 0
     part_bytes = 0
@@ -2435,6 +2459,10 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             token_count = rough_tokens(index_text)
             index_tokens = token_count
             kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
+        elif path.name == SYMBOL_CATALOG:
+            token_count = rough_tokens(_read_text_limited(path))
+            symbol_catalog_tokens = token_count
+            kind = "AI symbol catalog"
         elif path.name == _part_readme_filename(part_dir):
             token_count = rough_tokens(_read_text_limited(path))
             readme_tokens = token_count
@@ -2451,7 +2479,8 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
         "part_tokens_by_number": part_tokens_by_number,
         "index_tokens": index_tokens, "context_tokens": context_tokens,
         "context_tokens_by_number": context_tokens_by_number,
-        "readme_tokens": readme_tokens, "machine_bytes": machine_bytes,
+        "readme_tokens": readme_tokens, "symbol_catalog_tokens": symbol_catalog_tokens,
+        "machine_bytes": machine_bytes,
     }
 
 
@@ -2462,6 +2491,7 @@ def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int
     tokens_by_number = summary["part_tokens_by_number"]
     context_by_number = summary["context_tokens_by_number"]
     index_chain = project_index_tokens + int(summary["index_tokens"])
+    symbol_lookup_chain = index_chain + int(summary.get("symbol_catalog_tokens", 0))
     routes: list[int] = []
     context_routes: list[int] = []
     symbol_count = 0
@@ -2478,7 +2508,7 @@ def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int
         if not numbers:
             continue
         code_tokens = sum(tokens_by_number.get(number, 0) for number in numbers)
-        routes.append(index_chain + code_tokens)
+        routes.append(symbol_lookup_chain + code_tokens)
         context_routes.append(sum(context_by_number.get(number, 0) for number in numbers))
         symbol_count += 1
     part_fallback_count = 0
@@ -2502,6 +2532,7 @@ def _simulate_ai_symbol_route(summary: dict[str, Any], project_index_tokens: int
         "whole_source_tokens": baseline, "saving_percent": saving,
         "optional_context_average": context_average,
         "readme_tokens": int(summary.get("readme_tokens", 0)),
+        "symbol_catalog_tokens": int(summary.get("symbol_catalog_tokens", 0)),
     }
 
 
@@ -2538,7 +2569,7 @@ def _render_symbol_jump_map(manifest: dict[str, Any]) -> list[str]:
     lines.extend(["", "## Cross-part symbols"])
     if cross:
         for start_line, name, end_line, _kind, matching in cross:
-            links = ",".join(f"P{int(part['number']):0{part_width}d}" for part in matching)
+            links = ",".join(f"[P{int(part['number']):0{part_width}d}]({part['filename']})" for part in matching)
             lines.append(f"- `{name}` L{start_line}–{end_line}: {links}")
     else:
         lines.append("- None")
@@ -2723,22 +2754,163 @@ def _render_ai_readme_legacy(manifest: dict[str, Any]) -> str:
     ])
     return "\n".join(lines)
 
+
+def _render_source_index_v3(manifest: dict[str, Any], include_context: bool) -> str:
+    """Render a small first-pass index; full symbol navigation lives in a sidecar."""
+    tick = chr(96)
+    parts = manifest.get("parts", [])
+    part_width = max(1, len(str(len(parts))))
+    extended = include_context and manifest.get("extended_output", True) is True
+    lines = [
+        f"# Split index — {manifest['source_name']}", "",
+        "**Start here first.** This file is a compact navigation entry point, not a full symbol catalogue.", "",
+        f"- Source: {tick}{manifest['source_relative_path']}{tick}",
+        f"- Source SHA-256: {tick}{manifest['source_sha256']}{tick}",
+        f"- Original: {manifest['source_lines']} lines, {manifest['source_bytes']} bytes, ~{manifest['source_estimated_tokens']} estimated tokens",
+        f"- Parser: {tick}{manifest['parser']}{tick}; status: {tick}{manifest['parse_status']}{tick}",
+        f"- Encoding: {tick}{manifest.get('encoding', 'unknown')}{tick}; BOM: {tick}{manifest.get('bom_hex') or 'none'}{tick}",
+        f"- Generated: {manifest.get('created_at', 'unknown')} by Riri {manifest.get('tool_version', 'unknown')}",
+        "", "## AI navigation", "",
+        f"- [Symbol catalog and cross-part map]({SYMBOL_CATALOG}) — search declarations and follow links to every affected part.",
+    ]
+    if extended:
+        lines.append(f"- [AI reading guide]({README_AI}) — shared imports, constructor hints, and reading rules.")
+        lines.append("- For scope and boundary details, open the exact context link in the relevant part row.")
+    else:
+        lines.append("- Compact mode: no per-part context notes are generated; use the source parts and symbol catalog.")
+    lines.extend(["", "## Parts", ""])
+    if extended:
+        lines.extend([
+            "| Part | Source file | Original lines | Bytes | Est. tokens | Boundary | Syntax | Context |",
+            "|---:|---|---:|---:|---:|---|---|---|",
+        ])
+    else:
+        lines.extend([
+            "| Part | Source file | Original lines | Lines | Bytes | Est. tokens | Boundary | Syntax |",
+            "|---:|---|---:|---:|---:|---:|---|---|",
+        ])
+    for part in parts:
+        number = f"{int(part['number']):0{part_width}d}"
+        boundary = f"{part.get('cut_before', 'unknown')} → {part.get('cut_after', 'unknown')}"
+        syntax = part.get("standalone_syntax", "not_checked")
+        if extended:
+            context_name = _safe_manifest_filename(part.get("context_filename"))
+            lines.append(
+                f"| {number} | [{part['filename']}]({part['filename']}) "
+                f"| L{part['start_line']}–L{part['end_line']} | {part['raw_bytes']} "
+                f"| {part['est_tokens']} | {tick}{boundary}{tick} | {tick}{syntax}{tick} "
+                f"| [context]({context_name}) |"
+            )
+        else:
+            lines.append(
+                f"| {number} | [{part['filename']}]({part['filename']}) "
+                f"| L{part['start_line']}–L{part['end_line']} | {part['line_count']} "
+                f"| {part['raw_bytes']} | {part['est_tokens']} "
+                f"| {tick}{boundary}{tick} | {tick}{syntax}{tick} |"
+            )
+    lines.extend(["", "## Warnings", ""])
+    lines.extend([f"- {warning}" for warning in manifest.get("warnings", [])] or ["- None"])
+    lines.extend([
+        "",
+        "Riri verified byte-exact source reconstruction before publishing these fragments.",
+        "Source part files contain original source bytes only. Context notes and the symbol catalog are advisory navigation aids; never merge them into source.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _render_symbol_catalog_v3(manifest: dict[str, Any]) -> str:
+    """Render the full searchable declaration map outside the first-pass index."""
+    tick = chr(96)
+    lines = [
+        f"# Symbol catalog — {manifest['source_name']}", "",
+        f"- Source: {tick}{manifest['source_relative_path']}{tick}",
+        f"- Source SHA-256: {tick}{manifest['source_sha256']}{tick}",
+        f"- Parser: {tick}{manifest.get('parser', 'unknown')}{tick}; status: {tick}{manifest.get('parse_status', 'unknown')}{tick}",
+        "",
+        "Search this file when you know a symbol name or need to trace a declaration across part boundaries.",
+        "The links point to exact source fragments. A symbol may link to multiple parts when it crosses a split boundary.",
+    ]
+    lines.extend(_render_symbol_jump_map(manifest))
+    lines.extend([
+        "",
+        "## Confidence and limitations",
+        "",
+        "- Symbol and call relationships are parser-derived navigation hints, not a complete runtime dependency graph.",
+        "- Dynamic dispatch, callbacks, reflection, aliases, and runtime-generated names may not be fully represented.",
+        "- Always inspect the linked source part(s) before making an audit finding.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _render_ai_readme_v3(manifest: dict[str, Any]) -> str:
+    tick = chr(96)
+    lines = [
+        f"# AI reading guide — {manifest['source_name']}", "",
+        f"1. Open {tick}{manifest.get('index_filename', INDEX_MD)}{tick} first for source identity, part boundaries, warnings, and navigation links.",
+        f"2. Search {tick}{SYMBOL_CATALOG}{tick} for a class/function, then open every linked source part needed for its full span.",
+        "3. Use the exact context link shown in the part table when you need enclosing scope, signatures, nearby declarations, or boundary excerpts.",
+        "4. Use the Cross-part symbols section in the symbol catalog when a declaration spans multiple parts.",
+        f"5. Do not load {tick}{SOURCE_MANIFEST}{tick} for routine analysis; it is machine-only integrity metadata used by Verify/Join/cache/Clean.",
+        "6. Source parts are authoritative exact-byte fragments and may not be standalone importable modules. Context notes and the symbol catalog are advisory; never merge them into source.",
+        "7. Do not load every context note. Read only those paired with relevant source parts.",
+    ]
+    imports = manifest.get("imports", [])
+    if imports:
+        lines.extend(["", "## Imports (shared once)", ""])
+        lines.extend(f"- {tick}{item}{tick}" for item in imports)
+    constructors = [
+        item for item in manifest.get("symbols", [])
+        if item.get("qualified_name", "").endswith(".__init__") and item.get("self_attributes")
+    ]
+    constructor = max(constructors, key=lambda item: len(item.get("self_attributes", [])), default=None)
+    if constructor:
+        attributes = constructor["self_attributes"]
+        preview = attributes[:100]
+        lines.extend(["", "## Constructor attributes (shared once)", "", ", ".join(f"{tick}{name}{tick}" for name in preview)])
+        if len(attributes) > len(preview):
+            lines.append(f"{len(attributes) - len(preview)} additional attributes omitted.")
+    lines.extend([
+        "", "## Parsing and confidence", "",
+        f"- Parser: {tick}{manifest.get('parser', 'unknown')}{tick}",
+        f"- Parse status: {tick}{manifest.get('parse_status', 'unknown')}{tick}",
+        f"- Message: {manifest.get('parse_message') or 'none'}",
+        "- Token counts are rough estimates, not exact tokens for any particular AI model.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def render_source_index(manifest: dict[str, Any]) -> str:
-    if manifest.get("index_format") != 2:
-        return _render_source_index_legacy(manifest)
-    return _render_source_index_v2(manifest)
+    index_format = manifest.get("index_format")
+    if index_format == 3:
+        return _render_source_index_v3(manifest, include_context=True)
+    if index_format == 2:
+        return _render_source_index_v2(manifest)
+    return _render_source_index_legacy(manifest)
 
 
 def render_compact_source_index(manifest: dict[str, Any]) -> str:
-    if manifest.get("index_format") != 2:
-        return _render_compact_source_index_legacy(manifest)
-    return _render_compact_source_index_v2(manifest)
+    index_format = manifest.get("index_format")
+    if index_format == 3:
+        return _render_source_index_v3(manifest, include_context=False)
+    if index_format == 2:
+        return _render_compact_source_index_v2(manifest)
+    return _render_compact_source_index_legacy(manifest)
+
+
+def render_symbol_catalog(manifest: dict[str, Any]) -> str:
+    return _render_symbol_catalog_v3(manifest)
 
 
 def render_ai_readme(manifest: dict[str, Any]) -> str:
-    if manifest.get("index_format") != 2:
-        return _render_ai_readme_legacy(manifest)
-    return _render_ai_readme_v2(manifest)
+    index_format = manifest.get("index_format")
+    if index_format == 3:
+        return _render_ai_readme_v3(manifest)
+    if index_format == 2:
+        return _render_ai_readme_v2(manifest)
+    return _render_ai_readme_legacy(manifest)
 
 
 def _render_source_index_v2(manifest: dict[str, Any]) -> str:
@@ -3977,10 +4149,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
         extended = manifest.get("extended_output", True) is True
         problems: list[str] = []
         index_filename = _part_index_filename(part_dir, manifest)
+        index_v3 = manifest.get("index_format") == 3
         expected_files = {index_filename}
+        if extended or index_v3:
+            expected_files.add(_part_manifest_filename(part_dir))
         if extended:
-            expected_files.update({_part_manifest_filename(part_dir), _part_readme_filename(part_dir)})
-        elif (part_dir / COMPACT_METADATA).is_file():
+            expected_files.add(_part_readme_filename(part_dir))
+        if index_v3:
+            expected_files.add(SYMBOL_CATALOG)
+        elif not extended and (part_dir / COMPACT_METADATA).is_file():
             expected_files.add(COMPACT_METADATA)
             if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                 problems.append("Compact integrity metadata differs from the validated record")
@@ -4035,6 +4212,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 render_source_index(manifest) if extended else render_compact_source_index(manifest)
             ):
                 problems.append(f"{index_filename} differs from generated content")
+            if index_v3:
+                catalog_path = part_dir / SYMBOL_CATALOG
+                if catalog_path.is_symlink() or _is_junction(catalog_path):
+                    problems.append(f"{SYMBOL_CATALOG} is a symbolic link or junction")
+                elif _read_text_limited(catalog_path) != render_symbol_catalog(manifest):
+                    problems.append(f"{SYMBOL_CATALOG} differs from generated content")
             if extended:
                 readme_filename = _part_readme_filename(part_dir)
                 readme_path = part_dir / readme_filename
@@ -4133,13 +4316,19 @@ def cmd_join(args: argparse.Namespace) -> int:
                 index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
                 if _read_text_limited(index_path) != index_renderer(manifest):
                     raise RuntimeError(f"Join integrity check failed: {index_path.name} differs from the manifest.")
+                if manifest.get("index_format") == 3:
+                    catalog_path = part_dir / SYMBOL_CATALOG
+                    if catalog_path.is_symlink() or _is_junction(catalog_path):
+                        raise RuntimeError(f"Join integrity check failed: {SYMBOL_CATALOG} is a symbolic link or junction.")
+                    if _read_text_limited(catalog_path) != render_symbol_catalog(manifest):
+                        raise RuntimeError(f"Join integrity check failed: {SYMBOL_CATALOG} differs from the manifest.")
                 if manifest.get("extended_output", True):
                     readme_path = part_dir / _part_readme_filename(part_dir)
                     if readme_path.is_symlink() or _is_junction(readme_path):
                         raise RuntimeError(f"Join integrity check failed: {readme_path.name} is a symbolic link or junction.")
                     if _read_text_limited(readme_path) != render_ai_readme(manifest):
                         raise RuntimeError(f"Join integrity check failed: {readme_path.name} differs from the manifest.")
-                elif (part_dir / COMPACT_METADATA).is_file():
+                elif manifest.get("index_format") != 3 and (part_dir / COMPACT_METADATA).is_file():
                     metadata_path = part_dir / COMPACT_METADATA
                     if metadata_path.is_symlink() or _is_junction(metadata_path):
                         raise RuntimeError("Join integrity check failed: compact metadata is a symbolic link or junction.")

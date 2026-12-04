@@ -19,16 +19,17 @@ To create a desktop shortcut with the Riri icon, double-click `Create Riri Short
 1. Select a source file or project folder and an output parent folder.
 2. Run **Estimate** to review approximate file, part, size, token, and time projections.
 3. Optionally use **Dry Run** from the command line to preview file selection and destination without writing output; it is not required for normal use. Then choose **Split Now**.
-4. Use the rightmost **Open Folder** action to open the folder containing the first navigation index. Start with `0_INDEX_<project>.md` for a multi-file scan, or `0_INDEX_<source>.md` for a single source file. Follow its links to `P…L…_<source>` part files.
+4. Use the rightmost **Open Folder** action to open the folder containing the first navigation index. Start with `0_INDEX_<project>.md` for a multi-file scan, or `0_INDEX_<source>.md` for a single source file. Open its linked `3_SYMBOL_CATALOG.md` for symbol and cross-part lookup, then follow links to the relevant `P…L…_<source>` parts.
 5. Use **Clean Output** to remove unchanged Riri-generated results that are still owned by the selected output root.
 
-Compact output is the default. Optional extended context adds AI guidance sidecars. Machine integrity metadata is for Riri's maintenance operations and is not part of the normal AI reading path.
+Compact output is the default. Every per-source folder includes a small index, a separate symbol catalog, and machine-only `1_MANIFEST.json` integrity data. Extended context additionally creates `2_README_AI.md` and per-part context notes. Do not load the manifest into an AI prompt.
 
 ## Documentation
 
 - **[Getting started](docs/user/GETTING_STARTED.md):** human-oriented setup and task walkthrough.
 - **[Technical specification](docs/technical/SPECIFICATION.md):** behavior, output formats, constraints, and architecture.
 - **[AI contributor instructions](docs/ai/AGENTS.md):** repository rules for coding agents, not a user tutorial.
+- **[AI wishlist](docs/ai/WISHLIST.md):** active improvements for AI navigation and audit workflows.
 - **[Historical archive](archive/README.md):** pre-v4 launchers, feedback, research notes, and original reference images retained for comparison.
 
 ## Safety note
