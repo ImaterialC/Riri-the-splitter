@@ -2025,7 +2025,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
             ai_readme = render_ai_readme(manifest)
             _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
-        # Compact integrity data is embedded in INDEX.md; no JSON sidecar is emitted.
+        else:
+            _atomic_write(stage / COMPACT_METADATA, _serialize_compact_metadata(manifest).encode("utf-8"))
         phase("Publish verified output directory")
         _replace_owned_directory(stage, part_dir, args.force)
         report(f"[TIME] {phase_name}: {_format_elapsed(time.perf_counter() - phase_started)}")
@@ -2078,17 +2079,9 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             context_tokens += token_count
             kind = "optional context sidecar"
         elif path.name == INDEX_MD:
-            index_text = _read_text_limited(path)
-            embedded = re.search(
-                re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END),
-                index_text,
-                flags=re.DOTALL,
-            )
-            if embedded:
-                machine_bytes += len(embedded.group(1).encode("utf-8"))
-            token_count = rough_tokens(index_text)
+            token_count = rough_tokens(_read_text_limited(path))
             index_tokens = token_count
-            kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
+            kind = "AI navigation index"
         elif path.name == README_AI:
             token_count = rough_tokens(_read_text_limited(path))
             readme_tokens = token_count
@@ -2428,7 +2421,7 @@ COMPACT_MANIFEST_END = "RIRI_COMPACT_MANIFEST_END -->"
 
 def _compact_manifest_payload(manifest: dict[str, Any]) -> dict[str, Any]:
     """Return the machine-only data required by Verify/Join/cache/Clean."""
-    if manifest.get("_legacy_embedded_metadata") and manifest.get("index_format") != 2:
+    if manifest.get("_legacy_embedded_metadata"):
         legacy = {
             key: manifest[key]
             for key in (
@@ -2485,7 +2478,7 @@ def _serialize_compact_metadata(manifest: dict[str, Any]) -> str:
     ) + "\n"
 
 def _render_compact_source_index_v2(manifest: dict[str, Any]) -> str:
-    """Render the AI-facing index and embed compact machine metadata for Join/Verify."""
+    """Render an AI-facing index; machine integrity data stays in a separate file."""
     tick = chr(96)
     lines = [
         f"# Split index — {manifest['source_name']}", "",
@@ -2503,12 +2496,18 @@ def _render_compact_source_index_v2(manifest: dict[str, Any]) -> str:
             f"| {part['raw_bytes']} | {part['est_tokens']} |"
         )
     lines.extend(_render_symbol_jump_map(manifest))
-    payload = (json.dumps(_compact_manifest_payload(manifest), ensure_ascii=False, separators=(",", ":"))
-               .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
-    lines.extend([
-        "", "Embedded metadata supports Verify, Join, cache and safe Clean.",
-        COMPACT_MANIFEST_START, payload, COMPACT_MANIFEST_END, "",
-    ])
+    if manifest.get("_legacy_embedded_metadata"):
+        payload = (json.dumps(_compact_manifest_payload(manifest), ensure_ascii=False, separators=(",", ":"))
+                   .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e"))
+        lines.extend([
+            "", "Embedded metadata supports Verify, Join, cache and safe Clean.",
+            COMPACT_MANIFEST_START, payload, COMPACT_MANIFEST_END, "",
+        ])
+    else:
+        lines.extend([
+            "", f"- Machine integrity data: `{COMPACT_METADATA}` (Riri Verify/Join/cache/Clean only; do not load for AI analysis).",
+            "",
+        ])
     return "\n".join(lines)
 
 def _render_ai_readme_v2(manifest: dict[str, Any]) -> str:
