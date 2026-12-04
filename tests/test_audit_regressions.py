@@ -591,5 +591,35 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(list(redirected_parent.iterdir()), [])
 
 
+    def test_split_rejects_symlink_or_junction_output_root_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source.py"
+            source.write_text("".join(f"def item_{i}():\n    return {i}\n\n" for i in range(24)), encoding="utf-8")
+            outside = base / "outside"
+            outside.mkdir()
+            output_link = base / "output-link"
+            try:
+                if os.name == "nt":
+                    self._create_junction(output_link, outside)
+                else:
+                    output_link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create an output directory link: {exc}")
+
+            cli_output = io.StringIO()
+            with contextlib.redirect_stdout(cli_output):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output_link),
+                    "--max-lines", "3", "--max-bytes", "1024",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0",
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("symbolic-link/junction output root", cli_output.getvalue())
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertFalse((outside / riri_engine.ROOT_MARKER).exists())
+
 if __name__ == "__main__":
     unittest.main()
