@@ -17,6 +17,11 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
         self.assertFalse(profile["extended_context"])
         self.assertEqual(profile["context_lines"], 0)
 
+    def test_legacy_profiles_without_extended_preference_default_to_compact(self) -> None:
+        profile = normalize_profile({"name": "Legacy profile"}, 1)
+        self.assertFalse(profile["extended_context"])
+        self.assertEqual(profile["context_lines"], 0)
+
     def test_existing_explicit_extended_preferences_are_preserved(self) -> None:
         profile = normalize_profile({"extended_context": True, "context_lines": 12}, 1)
         self.assertTrue(profile["extended_context"])
