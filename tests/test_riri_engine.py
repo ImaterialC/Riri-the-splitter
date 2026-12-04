@@ -304,8 +304,16 @@ class EngineWorkflowTests(unittest.TestCase):
             confirm_log = io.StringIO()
             with contextlib.redirect_stdout(confirm_log):
                 self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
-            self.assertIn(str(canonical_folder), confirm_log.getvalue())
-            self.assertNotIn(str(renamed_folder), confirm_log.getvalue())
+            confirmation_marker = "[CONFIRM] Existing Riri output: "
+            confirmation_line = next(
+                line for line in confirm_log.getvalue().splitlines()
+                if confirmation_marker in line
+            )
+            confirmation = json.loads(confirmation_line.split(confirmation_marker, 1)[1])
+            self.assertEqual(
+                [Path(item).name for item in confirmation["paths"]],
+                [canonical_folder.name],
+            )
 
             purge_log = io.StringIO()
             with contextlib.redirect_stdout(purge_log):
