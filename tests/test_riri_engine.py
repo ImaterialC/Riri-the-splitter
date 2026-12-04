@@ -187,6 +187,14 @@ class EngineWorkflowTests(unittest.TestCase):
             riri_engine._part_source_filename(source, 1, 1000, 1, 60),
             "P0001L1-60_module.py",
         )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_misora.py"),
+            "P01L1-397_misora.md",
+        )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_notes.md"),
+            "P01L1-397_notes.md.context.md",
+        )
 
     def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -218,6 +226,88 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(self._source_index_file(generated).is_file())
             self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
 
+    def test_split_reuses_a_renamed_output_directory_by_manifest_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            original_folder = output / "module_part"
+            renamed_folder = output / "my-renamed-results"
+            original_folder.rename(renamed_folder)
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args), 0)
+
+            self.assertTrue(renamed_folder.is_dir())
+            self.assertFalse(original_folder.exists())
+            self.assertIn("[CACHED]", log.getvalue())
+            self.assertIn(renamed_folder.name, log.getvalue())
+
+    def test_existing_output_confirmation_check_and_purge_follow_renamed_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n"
+                for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            renamed = output / "renamed_output_folder"
+            (output / "module_part").rename(renamed)
+            with (
+                patch.object(riri_engine, "_owned_part_dir", return_value=True),
+                patch.object(riri_engine, "_contains_reparse_point", return_value=False),
+                patch.object(riri_engine, "load_part_manifest", return_value={}),
+                patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1),
+            ):
+                valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
+                self.assertFalse(valid)
+                self.assertIn("safety limit", detail)
+            manual = renamed / "manual-note.txt"
+            manual.write_text("purge requires explicit confirmation", encoding="utf-8")
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
+            self.assertIn("[CONFIRM] Existing Riri output:", log.getvalue())
+            self.assertIn(renamed.name, log.getvalue())
+            self.assertTrue(manual.is_file())
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
+            source.write_text(original + "new_value = 100\n", encoding="utf-8")
+            with contextlib.redirect_stdout(log := io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)
+            self.assertIn("FAIL: module.py", log.getvalue())
+            self.assertTrue(manual.is_file())
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
+            self.assertFalse(renamed.exists())
+            self.assertFalse(manual.exists())
+            self.assertTrue((output / "module_part").is_dir())
+            self.assertFalse((output / "module_part" / "manual-note.txt").exists())
+
     def test_changed_source_uses_new_sibling_and_keeps_previous_result(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -244,6 +334,43 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(self._source_index_file(fresh).is_file())
             self.assertEqual(riri_engine.main(["verify", str(fresh)]), 0)
 
+    def test_markdown_source_parts_keep_unique_extended_context_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "notes.md"
+            output = base / "generated"
+            original = "".join(
+                f"## Section {index}\n\nContent for section {index}.\n\n"
+                for index in range(24)
+            ).encode("utf-8")
+            source.write_bytes(original)
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dir = output / "notes_part"
+            manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertGreater(len(manifest["parts"]), 1)
+            for item in manifest["parts"]:
+                self.assertNotEqual(item["filename"], item["context_filename"])
+                self.assertEqual(
+                    item["context_filename"],
+                    f'{item["filename"]}.context.md',
+                )
+                self.assertTrue((part_dir / item["filename"]).is_file())
+                self.assertTrue((part_dir / item["context_filename"]).is_file())
+            source_parts = b"".join(
+                (part_dir / item["filename"]).read_bytes()
+                for item in manifest["parts"]
+            )
+            self.assertEqual(source_parts, original)
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+
     def test_split_verify_and_join_preserve_original_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -264,8 +391,13 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(len(part_dirs), 1)
             self.assertTrue((part_dirs[0] / riri_engine.SOURCE_MANIFEST).is_file())
             self.assertTrue((part_dirs[0] / riri_engine.README_AI).is_file())
-            self.assertGreaterEqual(len(list(part_dirs[0].glob("*.context.md"))), 2)
             extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
+            self.assertEqual(
+                [item["context_filename"] for item in extended_manifest["parts"]],
+                [Path(item["filename"]).with_suffix(".md").name for item in extended_manifest["parts"]],
+            )
+            for item in extended_manifest["parts"]:
+                self.assertTrue((part_dirs[0] / item["context_filename"]).is_file())
             source_index_path = self._source_index_file(part_dirs[0])
             extended_index = source_index_path.read_text(encoding="utf-8")
             extended_machine_manifest = (part_dirs[0] / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
@@ -438,7 +570,11 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("import math", readme)
             self.assertTrue(any(symbol["qualified_name"] == "long_work" for symbol in manifest["symbols"]))
             self.assertFalse(any("local_value" in symbol["qualified_name"] for symbol in manifest["symbols"]))
-            context_files = list(part_dir.glob("*.context.md"))
+            context_files = [
+                part_dir / item["context_filename"]
+                for item in manifest["parts"]
+                if item.get("context_filename")
+            ]
             self.assertGreater(len(context_files), 1)
             self.assertTrue(all("Imports found in source" not in path.read_text(encoding="utf-8") for path in context_files))
             self.assertTrue(all("long_work.local_value" not in path.read_text(encoding="utf-8") for path in context_files))
@@ -648,7 +784,6 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse((part_dir / riri_engine.README_AI).exists())
             integrity_path = part_dir / riri_engine.COMPACT_METADATA
             self.assertFalse(integrity_path.exists())
-            self.assertEqual(list(part_dir.glob("*.context.md")), [])
             part_files = sorted(part_dir.glob("*.py"))
             self.assertGreaterEqual(len(part_files), 2)
             self.assertEqual(b"".join(item.read_bytes() for item in part_files), original)
@@ -656,6 +791,7 @@ class EngineWorkflowTests(unittest.TestCase):
             index_path = self._source_index_file(part_dir)
             index = index_path.read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertTrue(all(not item.get("context_filename") for item in manifest["parts"]))
             ordered_names = sorted(item.name for item in part_dir.iterdir())
             self.assertEqual(ordered_names[0], index_path.name)
             self.assertLess(ordered_names.index(index_path.name), ordered_names.index(min(item["filename"] for item in manifest["parts"])))
@@ -887,11 +1023,18 @@ class EngineWorkflowTests(unittest.TestCase):
                     if extended:
                         self.assertTrue((part_dir / riri_engine.SOURCE_MANIFEST).is_file())
                         self.assertTrue((part_dir / riri_engine.README_AI).is_file())
-                        self.assertGreaterEqual(len(list(part_dir.glob("*.context.md"))), 2)
+                        self.assertGreaterEqual(
+                            len([item for item in manifest["parts"] if item.get("context_filename")]),
+                            2,
+                        )
+                        self.assertTrue(all(
+                            (part_dir / item["context_filename"]).is_file()
+                            for item in manifest["parts"]
+                        ))
                     else:
                         self.assertFalse((part_dir / riri_engine.SOURCE_MANIFEST).exists())
                         self.assertFalse((part_dir / riri_engine.README_AI).exists())
-                        self.assertEqual(list(part_dir.glob("*.context.md")), [])
+                        self.assertTrue(all(not item.get("context_filename") for item in manifest["parts"]))
                     self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
 

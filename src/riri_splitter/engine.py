@@ -1509,10 +1509,105 @@ def _part_source_filename(source: Path, part_number: int, total_parts: int, star
     return f"P{part_number:0{width}d}L{start_line}-{end_line}_{stem}{source.suffix}"
 
 
-def _part_context_filename(source: Path, part_number: int, total_parts: int) -> str:
-    width = max(1, len(str(max(1, total_parts))))
-    stem = _safe_filename(source.stem, 56)
-    return f"Q{part_number:0{width}d}_{stem}.context.md"
+def _part_context_filename(part_filename: str) -> str:
+    """Name a Markdown sidecar from its paired part without colliding with Markdown parts."""
+    part_path = Path(part_filename)
+    if part_path.suffix.lower() == ".md":
+        # A Markdown source part already occupies the exact paired-basename .md name.
+        return f"{part_path.name}.context.md"
+    return f"{part_path.stem}.md"
+
+
+def _matching_owned_part_dirs(
+    output_root: Path,
+    source: Path,
+    input_root: Path,
+    group_parts: bool = False,
+) -> list[Path]:
+    """Find tool-owned output folders by manifest identity, even after a folder rename."""
+    try:
+        relative_source = source.resolve().relative_to(input_root.resolve())
+    except ValueError:
+        relative_source = Path(source.name)
+    relative_name = relative_source.as_posix()
+    container = output_root / "subpart" if group_parts else output_root
+    parent = container / relative_source.parent
+    if not parent.is_dir():
+        return []
+    _assert_no_output_reparse_points(output_root, parent)
+    matches: list[Path] = []
+    for candidate in sorted(parent.iterdir(), key=lambda item: item.name.casefold()):
+        if not candidate.is_dir() or candidate.is_symlink() or _is_junction(candidate):
+            continue
+        if not _owned_part_dir(candidate):
+            continue
+        try:
+            manifest = load_part_manifest(candidate)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if (
+            manifest.get("source_relative_path") == relative_name
+            and manifest.get("source_name") == source.name
+        ):
+            matches.append(candidate)
+    return matches
+
+
+def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[bool, str]:
+    """Compare the reconstructed part bytes directly with the selected monolith source."""
+    try:
+        if source.is_symlink() or _is_junction(source) or not source.is_file():
+            return False, "selected monolith is missing, unsafe, or not a regular file"
+        if part_dir.is_symlink() or _is_junction(part_dir) or not _owned_part_dir(part_dir):
+            return False, "part directory is not a valid Riri output folder"
+        if _contains_reparse_point(part_dir):
+            return False, "part directory contains a symbolic link or junction"
+        manifest = load_part_manifest(part_dir)
+        source_size = source.stat().st_size
+        if source_size > MAX_RECONSTRUCTION_BYTES:
+            return False, (
+                f"selected monolith exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                "integrity-check safety limit"
+            )
+        source_digest = sha256_file(source)
+        if source_size != int(manifest.get("source_bytes", -1)):
+            return False, "selected monolith byte count differs from the recorded source"
+        if source_digest != manifest.get("source_sha256"):
+            return False, "selected monolith SHA-256 differs from the recorded source"
+        reconstruction = hashlib.sha256()
+        reconstructed_bytes = 0
+        extended = manifest.get("extended_output", True) is True
+        for item in manifest.get("parts", []):
+            filename = _safe_manifest_filename(item.get("filename"))
+            part_path = part_dir / filename
+            if part_path.is_symlink() or _is_junction(part_path) or not part_path.is_file():
+                return False, f"missing or unsafe source part: {filename}"
+            part_size = part_path.stat().st_size
+            if reconstructed_bytes + part_size > MAX_RECONSTRUCTION_BYTES:
+                return False, (
+                    f"reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                    "integrity-check safety limit"
+                )
+            part_digest = hashlib.sha256()
+            with part_path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    part_digest.update(chunk)
+                    reconstruction.update(chunk)
+                    reconstructed_bytes += len(chunk)
+            if part_size != int(item.get("raw_bytes", -1)):
+                return False, f"byte-count mismatch: {filename}"
+            if part_digest.hexdigest() != item.get("sha256"):
+                return False, f"SHA-256 mismatch: {filename}"
+        reconstructed_digest = reconstruction.hexdigest()
+        if reconstructed_bytes != source_size:
+            return False, "reconstructed byte count differs from the selected monolith"
+        if reconstructed_digest != source_digest:
+            return False, "joined source parts do not match the selected monolith"
+        if reconstructed_digest != manifest.get("reconstruction_sha256"):
+            return False, "reconstructed SHA-256 differs from the manifest record"
+        return True, f"byte-exact match ({reconstructed_bytes:,} bytes; SHA-256 {reconstructed_digest})"
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def _source_part_dir(
@@ -1530,6 +1625,26 @@ def _source_part_dir(
         rel = Path(source.name)
     container = output_root / "subpart" if group_parts else output_root
     parent = container / rel.parent
+    if not skip_existing:
+        matching = _matching_owned_part_dirs(
+            output_root, source, input_root, group_parts=group_parts
+        )
+        expected_name = _source_part_dir_name(
+            source,
+            disambiguate=bool(duplicate_part_sources and source.resolve() in duplicate_part_sources),
+        )
+        preferred = next((item for item in matching if item.name == expected_name), None)
+        if preferred is not None:
+            return preferred
+        if len(matching) == 1:
+            return matching[0]
+        if len(matching) > 1:
+            names = ", ".join(item.name for item in matching[:5])
+            suffix = f" (+{len(matching) - 5} more)" if len(matching) > 5 else ""
+            raise RuntimeError(
+                "Multiple renamed Riri output folders match this source: "
+                f"{names}{suffix}. Use the existing-output prompt to check integrity or purge them."
+            )
     duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
     for sequence in range(1, 10000):
         candidate = parent / _source_part_dir_name(source, disambiguate=duplicate, sequence=sequence)
@@ -1719,7 +1834,10 @@ def _part_dir_cache_valid(
             if not part_path.is_file() or part_path.is_symlink() or _is_junction(part_path) or sha256_file(part_path) != item.get("sha256"):
                 return False
             if extended:
-                context_path = part_dir / _safe_manifest_filename(item.get("context_filename"))
+                context_name = _safe_manifest_filename(item.get("context_filename"))
+                if context_name != _part_context_filename(_safe_manifest_filename(item.get("filename"))):
+                    return False
+                context_path = part_dir / context_name
                 if not context_path.is_file() or context_path.is_symlink() or _is_junction(context_path) or sha256_file(context_path) != item.get("context_sha256"):
                     return False
         except (RuntimeError, OSError):
@@ -1923,13 +2041,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_bytes = len(raw)
     total_tokens = rough_tokens(text)
     diagnostics = _split_diagnostics(total_lines, total_bytes, total_tokens, args)
-    part_dir = _source_part_dir(
-        output_root, source, input_root,
-        group_parts=bool(getattr(args, "group_parts", False)),
-        duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
-        force=bool(getattr(args, "force", False)),
-    )
     try:
+        part_dir = _source_part_dir(
+            output_root, source, input_root,
+            group_parts=bool(getattr(args, "group_parts", False)),
+            duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+            force=bool(getattr(args, "force", False)),
+        )
         _assert_no_output_reparse_points(output_root, part_dir.parent)
     except (OSError, RuntimeError) as exc:
         return finish({
@@ -2023,7 +2141,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             start_line, start_col = start_atom.line_start, start_atom.col_start
             end_line, end_col = end_atom.line_end, end_atom.col_end
             rel_part = _part_source_filename(source, part_no, len(ranges), start_line, end_line)
-            ctx_name = _part_context_filename(source, part_no, len(ranges)) if extended_output else ""
+            ctx_name = _part_context_filename(rel_part) if extended_output else ""
             symbols_here = [s.qualified_name for s in _symbols_for_part(analysis.symbols, start_line, end_line)]
             scopes_here = _scope_names_for_line(analysis.scopes, start_line)
             byte_start = start_atom.source_byte_start
@@ -3019,6 +3137,8 @@ def cmd_split(args: argparse.Namespace) -> int:
         "CONFIG",
     )
     try:
+        if output_root.is_symlink() or _is_junction(output_root):
+            raise RuntimeError(f"Refusing a symbolic-link/junction output root: {output_root}")
         _emit(f"Starting target scan: {target.name or target}", "SCAN")
         scan_report: dict[str, Any] = {}
         files, input_root = collect_targets(
@@ -3034,10 +3154,6 @@ def cmd_split(args: argparse.Namespace) -> int:
             )
             for error in scan_report["errors"][:20]:
                 _emit(error, "SCAN ERROR")
-        if target.is_dir() and len(files) <= 1:
-            obsolete_index = _remove_verified_project_index(output_root)
-            if obsolete_index:
-                _emit(obsolete_index, "OUTPUT")
         if not files:
             _emit("No supported source/text files found; no output was generated.", "RESULT")
             if scan_report.get("errors"):
@@ -3052,6 +3168,106 @@ def cmd_split(args: argparse.Namespace) -> int:
         args.duplicate_part_sources = {
             source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
+
+        existing_outputs_by_source = {
+            source_path: _matching_owned_part_dirs(
+                output_root,
+                source_path,
+                input_root,
+                group_parts=bool(args.group_parts),
+            )
+            for source_path in files
+        }
+        existing_records = [
+            {
+                "source": (
+                    source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                    if source_path.resolve().is_relative_to(input_root.resolve())
+                    else source_path.name
+                ),
+                "source_name": source_path.name,
+                "path": str(part_dir),
+            }
+            for source_path, matches in existing_outputs_by_source.items()
+            for part_dir in matches
+        ]
+
+        if getattr(args, "check_integrity", False):
+            _emit("Checking existing split outputs against the selected monolith source.", "INTEGRITY")
+            integrity_ok = True
+            first_valid_output: Path | None = None
+            for source_path in files:
+                matches = existing_outputs_by_source.get(source_path, [])
+                if not matches:
+                    _emit(f"No existing split output found for {source_path.name}.", "INTEGRITY FAIL")
+                    integrity_ok = False
+                    continue
+                if len(matches) != 1:
+                    _emit(
+                        f"Ambiguous: {len(matches)} output folders match {source_path.name}; "
+                        "purge or clean duplicates before checking one result.",
+                        "INTEGRITY FAIL",
+                    )
+                    integrity_ok = False
+                    continue
+                part_dir = matches[0]
+                if first_valid_output is None:
+                    first_valid_output = part_dir
+                valid, detail = _check_part_directory_matches_source(part_dir, source_path)
+                _emit(f"{'PASS' if valid else 'FAIL'}: {source_path.name} — {detail} | {part_dir}", "INTEGRITY")
+                integrity_ok = integrity_ok and valid
+            if integrity_ok:
+                open_target = output_root if target.is_dir() and len(files) > 1 else first_valid_output
+                if open_target is not None:
+                    _emit(f"Open folder target: {open_target}", "OPEN")
+                _emit("Every existing split reconstructs byte-for-byte to the selected monolith source.", "RESULT")
+                return 0
+            _emit("Integrity check failed. Existing output was not modified.", "RESULT")
+            return 1
+
+        if getattr(args, "confirm_existing", False) and existing_records and not args.dry_run:
+            _emit(
+                "Existing Riri output: " + json.dumps(
+                    {"paths": [item["path"] for item in existing_records],
+                     "sources": [item["source"] for item in existing_records]},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ),
+                "CONFIRM",
+            )
+            _emit("No output was changed; waiting for the user's Purge / Cancel / Check Integrity choice.", "RESULT")
+            return 3
+
+        if getattr(args, "purge_existing", False) and existing_records:
+            purge_records = list(existing_records)
+            # Validate every destination and its manifest identity before deleting any.
+            for record in purge_records:
+                part_dir = Path(record["path"])
+                _assert_no_output_reparse_points(output_root, part_dir.parent)
+                if not _owned_part_dir(part_dir):
+                    raise RuntimeError(f"Refusing to purge an unowned or invalid output folder: {part_dir}")
+                if _contains_reparse_point(part_dir):
+                    raise RuntimeError(f"Refusing to purge an output folder containing a symbolic link or junction: {part_dir}")
+                manifest = load_part_manifest(part_dir)
+                if (
+                    manifest.get("source_relative_path") != record["source"]
+                    or manifest.get("source_name") != record["source_name"]
+                ):
+                    raise RuntimeError(f"Output identity changed before purge; refusing to delete: {part_dir}")
+            for record in purge_records:
+                part_dir = Path(record["path"])
+                _rmtree_writable(part_dir)
+                _emit(
+                    f"Purged all contents of the confirmed Riri output folder: {part_dir}",
+                    "PURGE",
+                )
+        elif getattr(args, "purge_existing", False):
+            _emit("No existing manifest-matched Riri output folders were found to purge.", "PURGE")
+
+        if target.is_dir() and len(files) <= 1:
+            obsolete_index = _remove_verified_project_index(output_root)
+            if obsolete_index:
+                _emit(obsolete_index, "OUTPUT")
 
         # Preflight every destination before creating the output marker or writing
         # any source. This is a final guard against sanitization/hash collisions,
@@ -3768,6 +3984,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ignore", action="append", help="Glob to ignore; may be repeated")
     sp.add_argument("--include-sensitive", action="store_true", help="Allow files with sensitive filenames (output may duplicate secrets)")
     sp.add_argument("--force", action="store_true", help="Refresh an existing tool-owned output directory; a backup is kept until new output is published")
+    existing_action = sp.add_mutually_exclusive_group()
+    existing_action.add_argument("--confirm-existing", action="store_true", help="Read-only preflight; return exit code 3 when existing Riri output folders need a GUI decision")
+    existing_action.add_argument("--purge-existing", action="store_true", help="Delete all contents of manifest-matched Riri output folders before splitting")
+    existing_action.add_argument("--check-integrity", action="store_true", help="Check whether existing split parts reconstruct byte-for-byte to the selected source; do not split")
     sp.add_argument("--dry-run", action="store_true", help="List candidates without writing output")
     sp.set_defaults(func=cmd_split)
 
@@ -4045,6 +4265,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if getattr(args, "command", None) == "split":
         if args.max_lines < 1 or args.max_bytes < 1 or args.max_tokens < 1:
             parser.error("--max-lines, --max-bytes, and --max-tokens must be positive")
+        if args.dry_run and (args.purge_existing or args.check_integrity):
+            parser.error("--dry-run cannot be combined with --purge-existing or --check-integrity")
         if args.target_parts is not None and args.target_parts < 2:
             parser.error("--parts must be at least 2")
         if args.threshold_lines < 0 or args.threshold_bytes < 0 or args.context_lines < 0 or args.max_file_mb < 0:

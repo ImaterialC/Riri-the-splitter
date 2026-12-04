@@ -58,7 +58,7 @@ The selected Output is an effective parent directory. For every eligible source 
 
 The output root contains an ownership marker used by safe cleanup. A multi-file scan creates a project navigation index named `0_INDEX_<project>.md` in the effective output root. Every per-source directory contains its own `0_INDEX_<source>.md` plus exact-byte source parts. The index filename sorts before the machine manifest, AI guide, and source parts. The `subpart/` container itself has no third index.
 
-Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. Optional context sidecars begin with `Q` so they sort after the index and source parts.
+Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. In extended-context mode, each Markdown sidecar uses the exact same basename as its paired non-Markdown source part and changes only the extension, for example `P01L1-60_module.md`. When the source part is itself Markdown, the sidecar instead appends `.context.md` to the complete part filename (for example `P01L1-60_notes.md.context.md`) to avoid overwriting the source part.
 
 ### Compact mode (default for new profiles)
 
@@ -66,7 +66,7 @@ Compact mode keeps the per-source directory focused on its `0_INDEX_<source>.md`
 
 ### Extended context mode
 
-Extended mode adds `1_MANIFEST.json`, `2_README_AI.md`, and per-part `Q...*.context.md` sidecars. The index and machine metadata sort before the optional AI guide and source parts. The manifest is used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
+Extended mode adds `1_MANIFEST.json`, `2_README_AI.md`, and one `.md` sidecar beside each source part, using the same basename as the paired part. The index and machine metadata sort before the optional AI guide and source parts. The manifest is used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
 
 The optional generated `.gitignore` is a Git convenience only. It must not overwrite an existing `.gitignore`.
 
@@ -74,7 +74,7 @@ The optional generated `.gitignore` is a Git convenience only. It must not overw
 
 - **Estimate:** read metadata/sample data and compute planning projections; no generated output.
 - **Dry Run:** optional CLI preflight that applies scan filters and reports candidate files and output placement without publishing parts. It is useful before large or filter-sensitive batches, but is not required for everyday use and does not replace Estimate.
-- **Split Now:** partition and publish generated files after integrity checks; preserve foreign/manual output and allocate a free sibling destination when required.
+- **Split Now:** discover prior Riri outputs by manifest identity, not only by the current folder name, so renaming a generated folder does not orphan the result from the next run. When prior outputs are found, the GUI offers **Purge**, **Cancel**, and **Check Integrity**. Purge permanently removes every item inside only the matched, manifest-verified Riri output folders (including extra/manual files) before regenerating; unrelated or unowned folders are never purged. Cancel leaves everything untouched. Check Integrity reconstructs the parts and compares their bytes and SHA-256 directly with the selected monolith source, without splitting or changing output.
 - **Verify Parts:** validate source/part digests, metadata, and reconstructability.
 - **Join Parts:** concatenate ordered parts to reconstruct the source; modified parts are rejected unless an explicit override is selected.
 - **Clean Output:** remove only unchanged, verifiably Riri-owned generated part directories and refresh backups. Modified files, extra files, and unowned directories are retained unless the explicit `--delete-modified` option is used.
