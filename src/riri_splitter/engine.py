@@ -2086,10 +2086,7 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             )
             if embedded:
                 machine_bytes += len(embedded.group(1).encode("utf-8"))
-                ai_index_text = index_text[:embedded.start()] + index_text[embedded.end():]
-            else:
-                ai_index_text = index_text
-            token_count = rough_tokens(ai_index_text)
+            token_count = rough_tokens(index_text)
             index_tokens = token_count
             kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
         elif path.name == README_AI:
