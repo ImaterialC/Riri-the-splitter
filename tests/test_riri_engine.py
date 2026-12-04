@@ -857,9 +857,9 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("[FILE] File 2/2 — src/beta.py", contents)
             self.assertNotIn(str(files[0]), contents)
             self.assertNotIn(str(files[1]), contents)
-            self.assertIn("[FILE OUT] src/alpha_part/", contents)
-            self.assertIn("[FILE OUT] src/beta_part/", contents)
-            self.assertNotIn(str(output / "src" / "alpha_part"), contents)
+            self.assertIn("[FILE OUT] subpart/src/alpha_part/", contents)
+            self.assertIn("[FILE OUT] subpart/src/beta_part/", contents)
+            self.assertNotIn(str(output / "subpart" / "src" / "alpha_part"), contents)
 
 
 if __name__ == "__main__":
