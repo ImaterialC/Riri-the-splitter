@@ -6,6 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
+import sys
+import types
 
 from riri_splitter import engine as riri_engine
 from riri_splitter.estimator import estimate_source
@@ -172,6 +175,73 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             self.assertEqual(result["files"], 1)
             self.assertGreater(result["tokens"], 0)
 
+
+    def test_interactive_source_selection_preserves_symlink_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "real-source.py"
+            target.write_text("value = 1\\n", encoding="utf-8")
+            link = root / "source-link.py"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a file symlink: {exc}")
+
+            with mock.patch("builtins.input", return_value=""):
+                selected = riri_engine._choose_source(link)
+
+            self.assertEqual(selected, link.absolute())
+            self.assertTrue(selected.is_symlink())
+
+    def test_interactive_output_selection_preserves_symlink_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "module.py"
+            source.write_text("value = 1\\n", encoding="utf-8")
+            target = root / "external-output"
+            target.mkdir()
+            link = root / "output-link"
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a directory symlink: {exc}")
+
+            with mock.patch("builtins.input", return_value=str(link)):
+                selected = riri_engine._choose_output(source)
+
+            self.assertEqual(selected, link.absolute())
+            self.assertTrue(selected.is_symlink())
+
+    def test_file_picker_preserves_symlink_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "real-source.py"
+            target.write_text("value = 1\\n", encoding="utf-8")
+            link = root / "source-link.py"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create a file symlink: {exc}")
+
+            class FakeRoot:
+                def withdraw(self): pass
+                def attributes(self, *_args): pass
+                def destroy(self): pass
+
+            fake_tk = types.ModuleType("tkinter")
+            fake_tk.Tk = FakeRoot
+            fake_dialog = types.ModuleType("tkinter.filedialog")
+            fake_dialog.askopenfilename = lambda **_kwargs: str(link)
+            fake_dialog.askdirectory = lambda **_kwargs: str(root)
+            fake_tk.filedialog = fake_dialog
+            with mock.patch.dict(sys.modules, {
+                "tkinter": fake_tk,
+                "tkinter.filedialog": fake_dialog,
+            }):
+                selected = riri_engine._browse_path("file")
+
+            self.assertEqual(selected, link.absolute())
+            self.assertTrue(selected.is_symlink())
 
     def test_gui_path_settings_do_not_stat_user_paths_on_tk_thread(self) -> None:
         root = Path(__file__).resolve().parents[1]

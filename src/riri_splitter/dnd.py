@@ -25,7 +25,7 @@ def resolve_single_drop(items: Iterable[str | Path]) -> Path:
         raise FileNotFoundError(f"Dropped source does not exist: {source}")
     if not source.is_file() and not source.is_dir():
         raise ValueError("The dropped item must be a file or a folder.")
-    return source.resolve()
+    return source
 
 
 def source_kind(path: str | Path) -> str:

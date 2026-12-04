@@ -3422,9 +3422,24 @@ def _safe_manifest_filename(value: Any) -> str:
     return value
 
 
+def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
+    """Reject symlinks and junctions in every component of a selected path."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    current = Path(absolute.anchor)
+    if current.is_symlink() or _is_junction(current):
+        raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+    for component in absolute.parts[1:]:
+        current = current / component
+        if current.is_symlink() or _is_junction(current):
+            raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
-    part_dir = Path(args.part_dir).expanduser().resolve()
+    requested_part_dir = Path(args.part_dir).expanduser().absolute()
     try:
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
+        part_dir = requested_part_dir.resolve()
         manifest = load_part_manifest(part_dir)
         extended = manifest.get("extended_output", True) is True
         problems: list[str] = []
@@ -3519,14 +3534,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_join(args: argparse.Namespace) -> int:
-    part_dir = Path(args.part_dir).expanduser().resolve()
+    requested_part_dir = Path(args.part_dir).expanduser().absolute()
     output = Path(args.output).expanduser().absolute()
     temp_path: Path | None = None
     try:
-        # Never resolve the selected output leaf before checking it: resolve()
-        # follows a symlink and can turn --overwrite into an overwrite of its target.
-        if output.is_symlink() or _is_junction(output):
-            raise RuntimeError(f"Refusing a symbolic-link/junction Join output: {output}")
+        # Check the user-selected lexical paths before resolve() can hide links.
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
+        part_dir = requested_part_dir.resolve()
+        _assert_no_reparse_points_in_path(output, "Join output path")
         resolved_output = output.resolve()
         if resolved_output == part_dir or part_dir in resolved_output.parents:
             raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
@@ -3534,6 +3549,8 @@ def cmd_join(args: argparse.Namespace) -> int:
             raise FileExistsError(f"Output already exists: {output}; use --overwrite.")
         manifest = load_part_manifest(part_dir)
         output.parent.mkdir(parents=True, exist_ok=True)
+        # Recheck after creating missing parents and immediately before staging.
+        _assert_no_reparse_points_in_path(output, "Join output path")
         fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
         temp_path = Path(temp_name)
         reconstruction_hash = hashlib.sha256()
@@ -3793,7 +3810,7 @@ def _browse_path(kind: str, initial_dir: Optional[Path] = None) -> Optional[Path
         else:
             chosen = filedialog.askdirectory(title="Choose folder", initialdir=start, mustexist=True)
         root.destroy()
-        return Path(chosen).expanduser().resolve() if chosen else None
+        return Path(chosen).expanduser().absolute() if chosen else None
     except Exception:
         return None
 
@@ -3803,11 +3820,11 @@ def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
         print(f"[SOURCE] Drag-and-drop / supplied path: {preselected}")
         answer = input("Press Enter to use it, or type B to browse/change path: ").strip().strip('"')
         if not answer:
-            candidate = preselected.expanduser().resolve()
+            candidate = preselected.expanduser().absolute()
         elif answer.lower() in {"b", "browse"}:
             candidate = None
         else:
-            candidate = Path(answer).expanduser().resolve()
+            candidate = Path(answer).expanduser().absolute()
         if candidate is not None:
             if candidate.exists():
                 return candidate
@@ -3829,7 +3846,7 @@ def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
             candidate = _browse_path("file")
         elif choice == "3":
             raw = input("Source file or folder path: ").strip().strip('"')
-            candidate = Path(raw).expanduser().resolve() if raw else None
+            candidate = Path(raw).expanduser().absolute() if raw else None
         else:
             print("[WARN] Choose 1, 2, 3, or Q.")
             continue
@@ -3857,9 +3874,9 @@ def _choose_output(source: Path) -> Optional[Path]:
                 continue
             output = selected
         elif raw:
-            output = Path(raw).expanduser().resolve()
+            output = Path(raw).expanduser().absolute()
         else:
-            output = default.resolve()
+            output = default.absolute()
         if output.exists() and not output.is_dir():
             print("[ERROR] Output path exists but is not a directory.")
             continue
