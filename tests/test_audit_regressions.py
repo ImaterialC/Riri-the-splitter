@@ -197,6 +197,52 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(delete_modified_code, 0)
             self.assertFalse(backup.exists(), "Explicit --delete-modified should include preserved refresh backups")
 
+    def test_split_returns_nonzero_when_every_candidate_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            (source_root / "binary.py").write_bytes(b"\x00\x01\x00\x02")
+            output = base / "generated"
+            log = io.StringIO()
+
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--all-extensions", "--max-lines", "8",
+                    "--max-bytes", "4096", "--max-tokens", "9000",
+                    "--threshold-lines", "1", "--threshold-bytes", "0",
+                ])
+
+            self.assertEqual(code, 1)
+            self.assertIn("all candidate files were skipped", log.getvalue())
+            self.assertIn("1 skipped", log.getvalue())
+
+    def test_split_stays_successful_when_mixed_scan_processes_a_valid_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            (source_root / "binary.py").write_bytes(b"\x00\x01\x00\x02")
+            (source_root / "valid.py").write_text(
+                "".join(f"value_{index} = {index}\n" for index in range(32)),
+                encoding="utf-8",
+            )
+            output = base / "generated"
+            log = io.StringIO()
+
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--all-extensions", "--max-lines", "8",
+                    "--max-bytes", "4096", "--max-tokens", "9000",
+                    "--threshold-lines", "1", "--threshold-bytes", "0",
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertIn("1 split", log.getvalue())
+            self.assertIn("1 skipped", log.getvalue())
+
     @unittest.skipUnless(os.name == "nt", "Windows junction semantics only")
     def _create_junction(self, link: Path, target: Path) -> None:
         result = subprocess.run(
