@@ -3001,9 +3001,9 @@ def scan_source_files(
                     f"{len(files):,} candidate file(s) found."
                 )
             path = cur / filename
-            if path.is_symlink() or _is_junction(path):
-                continue
             try:
+                if path.is_symlink() or _is_junction(path):
+                    continue
                 # os.walk also lists FIFOs, sockets and device nodes as files.
                 # Only regular files are valid splitter inputs.
                 if not stat.S_ISREG(path.lstat().st_mode):
