@@ -1707,15 +1707,17 @@ def _part_dir_cache_valid(
             return False
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
+        index_filename = _part_index_filename(part_dir, manifest)
+        if _read_text_limited(part_dir / index_filename) != index_renderer(manifest):
             return False
-        if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
-            return False
+        if extended:
+            if _read_text_limited(part_dir / _part_readme_filename(part_dir)) != render_ai_readme(manifest):
+                return False
         if not extended:
             if (part_dir / COMPACT_METADATA).is_file():
                 if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
                     return False
-            if any(p.name in {SOURCE_MANIFEST, README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
+            if any(p.name in {SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, README_AI, LEGACY_README_AI} or p.name.endswith(".context.md") for p in part_dir.iterdir()):
                 return False
     except (OSError, UnicodeError, RuntimeError):
         return False
@@ -1735,9 +1737,10 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
     except (OSError, ValueError, RuntimeError):
         return "Existing output metadata is invalid; output left untouched."
     extended = manifest.get("extended_output", True) is True
-    expected = {INDEX_MD}
+    index_filename = _part_index_filename(part_dir, manifest)
+    expected = {index_filename}
     if extended:
-        expected.update({SOURCE_MANIFEST, README_AI})
+        expected.update({_part_manifest_filename(part_dir), _part_readme_filename(part_dir)})
     elif (part_dir / COMPACT_METADATA).is_file():
         expected.add(COMPACT_METADATA)
     for item in manifest.get("parts", []):
@@ -1757,9 +1760,9 @@ def _remove_stale_owned_parts(part_dir: Path) -> str:
             return "Manifest contains unsafe names or unreadable files; output left untouched."
     try:
         index_renderer = render_source_index if extended else render_compact_source_index
-        if _read_text_limited(part_dir / INDEX_MD) != index_renderer(manifest):
+        if _read_text_limited(part_dir / index_filename) != index_renderer(manifest):
             return "Generated index was manually changed; stale output left untouched."
-        if extended and _read_text_limited(part_dir / README_AI) != render_ai_readme(manifest):
+        if extended and _read_text_limited(part_dir / _part_readme_filename(part_dir)) != render_ai_readme(manifest):
             return "AI README was manually changed; stale output left untouched."
         if not extended and (part_dir / COMPACT_METADATA).is_file():
             if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
@@ -1905,6 +1908,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         output_root, source, input_root,
         group_parts=bool(getattr(args, "group_parts", False)),
         duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+        force=bool(getattr(args, "force", False)),
     )
     try:
         _assert_no_output_reparse_points(output_root, part_dir.parent)
@@ -1942,6 +1946,15 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         return finish({"status": "cached", "source": str(source), "parts": cached_parts, "output": str(part_dir),
                        "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
                        **diagnostics})
+    if part_dir.exists() and not args.force:
+        # Changed source/settings must not overwrite an existing result or
+        # manual additions silently. Publish to the next clean sibling instead.
+        part_dir = _source_part_dir(
+            output_root, source, input_root,
+            group_parts=bool(getattr(args, "group_parts", False)),
+            duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+            skip_existing=True,
+        )
 
     phase("Parse source structure")
     analysis = analyse_source(text, source)
@@ -1990,8 +2003,10 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             start_atom, end_atom = subset[0], subset[-1]
             start_line, start_col = start_atom.line_start, start_atom.col_start
             end_line, end_col = end_atom.line_end, end_atom.col_end
-            rel_part = f"{_safe_filename(source.stem, 56)}_part_{part_no:03d}_L{start_line}-L{end_line}{source.suffix}"
-            ctx_name = f"{_safe_filename(source.stem, 56)}_part_{part_no:03d}.context.md" if extended_output else ""
+            part_width = max(1, len(str(len(ranges))))
+            part_stem = _safe_filename(source.stem, 56)
+            rel_part = f"P{part_no:0{part_width}d}L{start_line}-{end_line}_{part_stem}{source.suffix}"
+            ctx_name = f"Q{part_no:0{part_width}d}_{part_stem}.context.md" if extended_output else ""
             symbols_here = [s.qualified_name for s in _symbols_for_part(analysis.symbols, start_line, end_line)]
             scopes_here = _scope_names_for_line(analysis.scopes, start_line)
             byte_start = start_atom.source_byte_start
@@ -2054,8 +2069,10 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                     f"({over} above the {args.max_lines}-line target; within the "
                     f"{SEMANTIC_LINE_OVERSHOOT_PERCENT}% semantic allowance). Byte and token limits remain enforced."
                 )
+        index_filename = f"0_INDEX_{_safe_filename(source.stem, 64)}.md"
         manifest = {
             "tool_id": TOOL_ID,
+            "index_filename": index_filename,
             "manifest_version": 1,
             "tool_version": TOOL_VERSION,
             "index_format": 2,
@@ -2093,7 +2110,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             "reconstruction_verified": True,
         }
         index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
-        _atomic_write(stage / INDEX_MD, index.encode("utf-8"))
+        _atomic_write(stage / index_filename, index.encode("utf-8"))
         if extended_output:
             manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
@@ -2151,7 +2168,7 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             context_tokens_by_number[int(item["number"])] = token_count
             context_tokens += token_count
             kind = "optional context sidecar"
-        elif path.name == INDEX_MD:
+        elif path.name == _part_index_filename(part_dir, manifest):
             index_text = _read_text_limited(path)
             embedded = re.search(
                 re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END),
@@ -2163,11 +2180,11 @@ def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
             token_count = rough_tokens(index_text)
             index_tokens = token_count
             kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
-        elif path.name == README_AI:
+        elif path.name == _part_readme_filename(part_dir):
             token_count = rough_tokens(_read_text_limited(path))
             readme_tokens = token_count
             kind = "optional AI guide"
-        elif path.name in {SOURCE_MANIFEST, COMPACT_METADATA}:
+        elif path.name in {SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, COMPACT_METADATA}:
             machine_bytes += size
             kind = "machine-only integrity metadata"
         else:
@@ -3243,6 +3260,8 @@ def cmd_split(args: argparse.Namespace) -> int:
 def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
         raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
+    if manifest.get("index_filename") is not None:
+        _safe_manifest_filename(manifest.get("index_filename"))
     if manifest.get("index_format") not in (None, 2):
         raise RuntimeError("Part metadata has an unsupported INDEX.md format version.")
     if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
@@ -3293,7 +3312,7 @@ def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
 def load_part_manifest(part_dir: Path) -> dict[str, Any]:
     if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
         raise FileNotFoundError(f"Part directory not found or is a reparse point: {part_dir}")
-    manifest_path = part_dir / SOURCE_MANIFEST
+    manifest_path = part_dir / _part_manifest_filename(part_dir)
     if manifest_path.is_file():
         if manifest_path.is_symlink() or _is_junction(manifest_path):
             raise RuntimeError(f"Refusing reparse-point manifest: {manifest_path}")
@@ -3318,18 +3337,33 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
             if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
                 raise RuntimeError("Compact integrity metadata has an invalid output-mode flag.")
         else:
-            # Backward compatibility with v4 compact packs that embedded JSON in INDEX.md.
-            index_path = part_dir / INDEX_MD
+            # Backward compatibility with v4 compact packs. New compact
+            # indexes carry the source name after the ordered 0_INDEX_ prefix.
+            index_candidates = sorted(part_dir.glob("0_INDEX_*.md"))
+            index_candidates.extend([part_dir / INDEX_MD, part_dir / LEGACY_INDEX_MD])
+            index_path = None
+            index = ""
+            pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
+            for candidate in index_candidates:
+                if candidate.is_symlink() or _is_junction(candidate) or not candidate.is_file():
+                    continue
+                try:
+                    candidate_text = _read_text_limited(candidate)
+                except (OSError, UnicodeError, RuntimeError):
+                    continue
+                if re.search(pattern, candidate_text, flags=re.DOTALL):
+                    index_path, index = candidate, candidate_text
+                    break
+            if index_path is None:
+                raise RuntimeError(f"Missing compact index metadata in {part_dir}")
             try:
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError("Compact INDEX.md must not be a symbolic link or junction.")
                 index_size = index_path.stat().st_size
                 if index_size > MAX_MANIFEST_BYTES:
-                    raise RuntimeError(f"INDEX.md exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
-                index = _read_text_limited(index_path)
-            except (OSError, UnicodeError) as exc:
+                    raise RuntimeError(f"{index_path.name} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+            except OSError as exc:
                 raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
-            pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
             match = re.search(pattern, index, flags=re.DOTALL)
             if not match:
                 raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
@@ -3358,9 +3392,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         manifest = load_part_manifest(part_dir)
         extended = manifest.get("extended_output", True) is True
         problems: list[str] = []
-        expected_files = {INDEX_MD}
+        index_filename = _part_index_filename(part_dir, manifest)
+        expected_files = {index_filename}
         if extended:
-            expected_files.update({SOURCE_MANIFEST, README_AI})
+            expected_files.update({_part_manifest_filename(part_dir), _part_readme_filename(part_dir)})
         elif (part_dir / COMPACT_METADATA).is_file():
             expected_files.add(COMPACT_METADATA)
             if _read_text_limited(part_dir / COMPACT_METADATA) != _serialize_compact_metadata(manifest):
@@ -3409,19 +3444,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     except OSError as exc:
                         problems.append(f"Could not read context sidecar {context.name}: {exc}")
         try:
-            index_path = part_dir / INDEX_MD
+            index_path = part_dir / index_filename
             if index_path.is_symlink() or _is_junction(index_path):
-                problems.append("INDEX.md is a symbolic link or junction")
+                problems.append(f"{index_filename} is a symbolic link or junction")
             elif _read_text_limited(index_path) != (
                 render_source_index(manifest) if extended else render_compact_source_index(manifest)
             ):
-                problems.append("INDEX.md differs from generated content")
+                problems.append(f"{index_filename} differs from generated content")
             if extended:
-                readme_path = part_dir / README_AI
+                readme_filename = _part_readme_filename(part_dir)
+                readme_path = part_dir / readme_filename
                 if readme_path.is_symlink() or _is_junction(readme_path):
-                    problems.append("README_AI.md is a symbolic link or junction")
+                    problems.append(f"{readme_filename} is a symbolic link or junction")
                 elif _read_text_limited(readme_path) != render_ai_readme(manifest):
-                    problems.append("README_AI.md differs from generated content")
         except (OSError, UnicodeError, RuntimeError):
             problems.append("Generated INDEX.md or README_AI.md is missing/unreadable")
         actual_files = {p.name for p in part_dir.iterdir()}
@@ -3505,14 +3540,14 @@ def cmd_join(args: argparse.Namespace) -> int:
                     raise RuntimeError("Join integrity check failed: source SHA mismatch.")
                 if digest != manifest["reconstruction_sha256"]:
                     raise RuntimeError("Join integrity check failed: recorded reconstruction SHA mismatch.")
-                index_path = part_dir / INDEX_MD
+                index_path = part_dir / _part_index_filename(part_dir, manifest)
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError("Join integrity check failed: INDEX.md is a symbolic link or junction.")
                 index_renderer = render_source_index if manifest.get("extended_output", True) else render_compact_source_index
                 if _read_text_limited(index_path) != index_renderer(manifest):
                     raise RuntimeError("Join integrity check failed: INDEX.md differs from the manifest.")
                 if manifest.get("extended_output", True):
-                    readme_path = part_dir / README_AI
+                    readme_path = part_dir / _part_readme_filename(part_dir)
                     if readme_path.is_symlink() or _is_junction(readme_path):
                         raise RuntimeError("Join integrity check failed: README_AI.md is a symbolic link or junction.")
                     if _read_text_limited(readme_path) != render_ai_readme(manifest):
