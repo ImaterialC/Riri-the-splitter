@@ -1620,6 +1620,36 @@ def _matching_owned_part_dirs(
     return matches
 
 
+def _is_standard_part_dir_name(
+    part_dir: Path,
+    source: Path,
+    *,
+    disambiguate: bool = False,
+) -> bool:
+    """Recognize canonical Riri names and its numbered collision siblings.
+
+    A user-renamed directory remains discoverable by manifest identity for
+    integrity checks, but it must not take over the destination of a later run.
+    """
+    expected = _source_part_dir_name(source, disambiguate=disambiguate).casefold()
+    candidate = part_dir.name.casefold()
+    if candidate == expected:
+        return True
+
+    suffix = "_part"
+    if not expected.endswith(suffix) or not candidate.endswith(suffix):
+        return False
+    stem = expected[:-len(suffix)]
+    numbered_prefix = f"{stem}_"
+    if not candidate.startswith(numbered_prefix):
+        return False
+    sequence_text = candidate[len(numbered_prefix):-len(suffix)]
+    if not sequence_text.isdecimal():
+        return False
+    sequence = int(sequence_text)
+    return 2 <= sequence < 10000 and str(sequence) == sequence_text
+
+
 def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[bool, str]:
     """Compare the reconstructed part bytes directly with the selected monolith source."""
     try:
@@ -1692,15 +1722,16 @@ def _source_part_dir(
         rel = Path(source.name)
     container = output_root / "subpart" if group_parts else output_root
     parent = container / rel.parent
+    duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
     if not skip_existing:
-        matching = _matching_owned_part_dirs(
-            output_root, source, input_root, group_parts=group_parts
-        )
-        expected_name = _source_part_dir_name(
-            source,
-            disambiguate=bool(duplicate_part_sources and source.resolve() in duplicate_part_sources),
-        )
-        preferred = next((item for item in matching if item.name == expected_name), None)
+        matching = [
+            item for item in _matching_owned_part_dirs(
+                output_root, source, input_root, group_parts=group_parts
+            )
+            if _is_standard_part_dir_name(item, source, disambiguate=duplicate)
+        ]
+        expected_name = _source_part_dir_name(source, disambiguate=duplicate)
+        preferred = next((item for item in matching if item.name.casefold() == expected_name.casefold()), None)
         if preferred is not None:
             return preferred
         if len(matching) == 1:
@@ -1709,10 +1740,9 @@ def _source_part_dir(
             names = ", ".join(item.name for item in matching[:5])
             suffix = f" (+{len(matching) - 5} more)" if len(matching) > 5 else ""
             raise RuntimeError(
-                "Multiple renamed Riri output folders match this source: "
-                f"{names}{suffix}. Use the existing-output prompt to check integrity or purge them."
+                "Multiple generated Riri output folders match this source: "
+                f"{names}{suffix}. Resolve the duplicate output folders before splitting again."
             )
-    duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
     for sequence in range(1, 10000):
         candidate = parent / _source_part_dir_name(source, disambiguate=duplicate, sequence=sequence)
         # Check reparse points before exists(): a dangling symlink reports
@@ -2145,11 +2175,34 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     # release alone does not change the bytes or split configuration.
     cache_config = {key: value for key, value in config.items() if key != "tool_version"}
     config_sig = sha256_bytes(json.dumps(cache_config, sort_keys=True).encode("utf-8"))
-    if _part_dir_cache_valid(part_dir, source_sha, config_sig, expected_config=cache_config) and not args.force:
-        cached_parts = len(load_part_manifest(part_dir).get("parts", []))
-        return finish({"status": "cached", "source": str(source), "parts": cached_parts, "output": str(part_dir),
-                       "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
-                       **diagnostics})
+    if not args.force:
+        duplicate_source = bool(
+            getattr(args, "duplicate_part_sources", None)
+            and source.resolve() in args.duplicate_part_sources
+        )
+        expected_name = _source_part_dir_name(source, disambiguate=duplicate_source).casefold()
+        cache_candidates = [
+            candidate for candidate in _matching_owned_part_dirs(
+                output_root, source, input_root,
+                group_parts=bool(getattr(args, "group_parts", False)),
+            )
+            if _is_standard_part_dir_name(candidate, source, disambiguate=duplicate_source)
+        ]
+        cache_candidates.sort(
+            key=lambda candidate: (candidate.name.casefold() != expected_name, candidate.name.casefold())
+        )
+        for cache_candidate in cache_candidates:
+            if not _part_dir_cache_valid(
+                cache_candidate, source_sha, config_sig, expected_config=cache_config
+            ):
+                continue
+            cached_parts = len(load_part_manifest(cache_candidate).get("parts", []))
+            return finish({
+                "status": "cached", "source": str(source), "parts": cached_parts,
+                "output": str(cache_candidate), "lines": total_lines,
+                "bytes": total_bytes, "estimated_tokens": total_tokens,
+                **diagnostics,
+            })
     if part_dir.exists() and not args.force:
         # Changed source/settings must not overwrite an existing result or
         # manual additions silently. Publish to the next clean sibling instead.
@@ -3346,7 +3399,7 @@ def cmd_split(args: argparse.Namespace) -> int:
             source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
         }
 
-        existing_outputs_by_source = {
+        all_existing_outputs_by_source = {
             source_path: _matching_owned_part_dirs(
                 output_root,
                 source_path,
@@ -3354,6 +3407,17 @@ def cmd_split(args: argparse.Namespace) -> int:
                 group_parts=bool(args.group_parts),
             )
             for source_path in files
+        }
+        existing_outputs_by_source = {
+            source_path: [
+                part_dir for part_dir in matches
+                if _is_standard_part_dir_name(
+                    part_dir,
+                    source_path,
+                    disambiguate=source_path.resolve() in args.duplicate_part_sources,
+                )
+            ]
+            for source_path, matches in all_existing_outputs_by_source.items()
         }
         existing_records = [
             {
@@ -3368,13 +3432,33 @@ def cmd_split(args: argparse.Namespace) -> int:
             for source_path, matches in existing_outputs_by_source.items()
             for part_dir in matches
         ]
+        renamed_records = [
+            {
+                "source": (
+                    source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                    if source_path.resolve().is_relative_to(input_root.resolve())
+                    else source_path.name
+                ),
+                "source_name": source_path.name,
+                "path": str(part_dir),
+            }
+            for source_path, matches in all_existing_outputs_by_source.items()
+            for part_dir in matches
+            if part_dir not in existing_outputs_by_source[source_path]
+        ]
 
         if getattr(args, "check_integrity", False):
             _emit("Checking existing split outputs against the selected monolith source.", "INTEGRITY")
             integrity_ok = True
             first_valid_output: Path | None = None
             for source_path in files:
-                matches = existing_outputs_by_source.get(source_path, [])
+                # Prefer an output that still occupies a Riri-generated name.
+                # If the user renamed the old folder and no active destination
+                # exists yet, retain manifest-based discovery for integrity.
+                matches = (
+                    existing_outputs_by_source.get(source_path, [])
+                    or all_existing_outputs_by_source.get(source_path, [])
+                )
                 if not matches:
                     _emit(f"No existing split output found for {source_path.name}.", "INTEGRITY FAIL")
                     integrity_ok = False
@@ -3401,6 +3485,13 @@ def cmd_split(args: argparse.Namespace) -> int:
                 return 0
             _emit("Integrity check failed. Existing output was not modified.", "RESULT")
             return 1
+
+        for record in renamed_records:
+            _emit(
+                "Preserved renamed Riri output; it will not be reused as the new destination: "
+                f"{record['path']}",
+                "PRESERVED",
+            )
 
         if getattr(args, "confirm_existing", False) and existing_records and not args.dry_run:
             _emit(

@@ -264,11 +264,11 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(self._source_index_file(generated).is_file())
             self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
 
-    def test_split_reuses_a_renamed_output_directory_by_manifest_identity(self) -> None:
+    def test_split_creates_canonical_output_after_previous_folder_was_renamed(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
-            source = base / "module.py"
-            output = base / "generated"
+            source = base / "misora.py"
+            output = base / "Misora-Reference"
             source.write_text(
                 "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
                 encoding="utf-8",
@@ -280,20 +280,33 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0", "--compact-output",
             ]
             self.assertEqual(riri_engine.main(args), 0)
-            original_folder = output / "module_part"
-            renamed_folder = output / "my-renamed-results"
-            original_folder.rename(renamed_folder)
+            canonical_folder = output / "misora_part"
+            renamed_folder = output / "misora_part2"
+            canonical_folder.rename(renamed_folder)
+
+            integrity_log = io.StringIO()
+            with contextlib.redirect_stdout(integrity_log):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
+            self.assertIn("[PASS]", integrity_log.getvalue())
+            self.assertIn(renamed_folder.name, integrity_log.getvalue())
 
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
-                self.assertEqual(riri_engine.main(args), 0)
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 0)
 
             self.assertTrue(renamed_folder.is_dir())
-            self.assertFalse(original_folder.exists())
-            self.assertIn("[CACHED]", log.getvalue())
-            self.assertIn(renamed_folder.name, log.getvalue())
+            self.assertTrue(canonical_folder.is_dir())
+            self.assertIn("[PRESERVED]", log.getvalue())
+            self.assertIn(str(renamed_folder), log.getvalue())
+            self.assertNotIn("[CONFIRM]", log.getvalue())
+            self.assertEqual(riri_engine.main(["verify", str(canonical_folder)]), 0)
 
-    def test_existing_output_confirmation_check_and_purge_follow_renamed_folder(self) -> None:
+            confirm_log = io.StringIO()
+            with contextlib.redirect_stdout(confirm_log):
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
+            self.assertIn(str(canonical_folder), confirm_log.getvalue())
+            self.assertNotIn(str(renamed_folder), confirm_log.getvalue())
+    def test_existing_output_confirmation_check_and_purge_for_standard_folder(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "module.py"
@@ -310,25 +323,24 @@ class EngineWorkflowTests(unittest.TestCase):
                 "--threshold-bytes", "0", "--compact-output",
             ]
             self.assertEqual(riri_engine.main(args), 0)
-            renamed = output / "renamed_output_folder"
-            (output / "module_part").rename(renamed)
+            part_dir = output / "module_part"
             with (
                 patch.object(riri_engine, "_owned_part_dir", return_value=True),
                 patch.object(riri_engine, "_contains_reparse_point", return_value=False),
                 patch.object(riri_engine, "load_part_manifest", return_value={}),
                 patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1),
             ):
-                valid, detail = riri_engine._check_part_directory_matches_source(renamed, source)
+                valid, detail = riri_engine._check_part_directory_matches_source(part_dir, source)
                 self.assertFalse(valid)
                 self.assertIn("safety limit", detail)
-            manual = renamed / "manual-note.txt"
+            manual = part_dir / "manual-note.txt"
             manual.write_text("purge requires explicit confirmation", encoding="utf-8")
 
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
                 self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
             self.assertIn("[CONFIRM] Existing Riri output:", log.getvalue())
-            self.assertIn(renamed.name, log.getvalue())
+            self.assertIn(part_dir.name, log.getvalue())
             self.assertTrue(manual.is_file())
 
             with contextlib.redirect_stdout(io.StringIO()):
@@ -341,11 +353,8 @@ class EngineWorkflowTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
-            self.assertFalse(renamed.exists())
             self.assertFalse(manual.exists())
-            self.assertTrue((output / "module_part").is_dir())
-            self.assertFalse((output / "module_part" / "manual-note.txt").exists())
-
+            self.assertTrue(part_dir.is_dir())
     def test_purge_restores_previous_output_when_replacement_split_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -364,8 +373,7 @@ class EngineWorkflowTests(unittest.TestCase):
             ]
             self.assertEqual(riri_engine.main(args), 0)
             original_output = output / "module_part"
-            renamed_output = output / "renamed_previous_output"
-            original_output.rename(renamed_output)
+            renamed_output = original_output
             sentinel = renamed_output / "manual-note.txt"
             sentinel.write_text("preserve this until replacement is complete", encoding="utf-8")
             original_parts = sorted(renamed_output.glob("P*.py"))
@@ -385,7 +393,7 @@ class EngineWorkflowTests(unittest.TestCase):
                 [item.read_bytes() for item in sorted(renamed_output.glob("P*.py"))],
                 original_part_bytes,
             )
-            self.assertFalse(original_output.exists())
+            self.assertTrue(original_output.is_dir())
             self.assertFalse(list(output.glob(".riri-purge-stage-*")))
             self.assertIn("Restored previous output", log.getvalue())
             self.assertIn("simulated partition safe work limit", log.getvalue())
