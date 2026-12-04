@@ -103,6 +103,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn(4, analysis.boundaries)
         self.assertIn(7, analysis.boundaries)
         self.assertIn(13, analysis.boundaries)
+
     def test_exact_parts_has_an_explicit_backpointer_memory_limit(self) -> None:
         source_text = "".join(f"value_{index} = {index}\n" for index in range(6))
         atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 4096, 9000)
