@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "4.0.40"
+VERSION = "4.0.41"
 _VERSION_PATTERN = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
 
