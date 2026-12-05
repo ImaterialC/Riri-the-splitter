@@ -188,7 +188,7 @@ def _validate_gitdir_pointer(marker_file: Path, working_tree: Path) -> tuple[boo
                 pass
 
     if len(payload) > MAX_GIT_FILE_BYTES:
-        return False, "The .git marker file exceeds the 4096-byte limit." limit."
+        return False, "The .git marker file exceeds the 4096-byte limit."
     try:
         text = payload.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
