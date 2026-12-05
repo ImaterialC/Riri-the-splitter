@@ -167,35 +167,38 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             root = self._make_git_repo(Path(folder) / "repo")
             nested = root / "src" / "component"
             nested.mkdir(parents=True)
+            canonical_root = root.resolve()
+            canonical_nested = nested.resolve()
             before = self._snapshot(root)
 
             code, output = self._run("split", root, "--repo-mode", "--dry-run")
             self.assertEqual(code, 0, output)
-            self.assertIn(f"[REPO] repository_root={root}", output)
-            self.assertIn(f"[REPO] scan_scope={root}", output)
-            self.assertIn(f"[REPO] handoff_root={root / 'riri-ai-handoff'}", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
+            self.assertIn(f"[REPO] handoff_root={canonical_root / 'riri-ai-handoff'}", output)
             self.assertIn("[REPO] is_git_repo=true", output)
             self.assertIn("[REPO] include_untracked=false", output)
             self.assertIn("[REPO] create_gitignore=False", output)
 
             code, output = self._run("split", nested, "--repo-mode", "--dry-run")
             self.assertEqual(code, 0, output)
-            self.assertIn(f"[REPO] repository_root={root}", output)
-            self.assertIn(f"[REPO] scan_scope={nested}", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_nested}", output)
             self.assertNotEqual(root, nested)
 
             code, output = self._run(
                 "split", nested, "--repo-mode", "--dry-run", "--use-repo-root",
             )
             self.assertEqual(code, 0, output)
-            self.assertIn(f"[REPO] repository_root={root}", output)
-            self.assertIn(f"[REPO] scan_scope={root}", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
             self.assertEqual(self._snapshot(root), before)
 
     def test_manual_non_git_root_emits_notice_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "manual-project"
             root.mkdir()
+            canonical_root = root.resolve()
             before = self._snapshot(root)
             code, output = self._run(
                 "split", root, "--repo-mode", "--dry-run", "--manual-repo-root",
@@ -203,7 +206,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             self.assertIn(MANUAL_NON_GIT_NOTICE, output)
             self.assertIn("[REPO] is_git_repo=false", output)
-            self.assertIn(f"[REPO] repository_root={root}", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
             self.assertEqual(self._snapshot(root), before)
 
     def test_repo_mode_without_dry_run_fails_closed(self) -> None:
@@ -222,6 +225,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             target.mkdir()
             source = target / "sample.py"
             source.write_text("print('hello')\n", encoding="utf-8")
+            resolved_target = target.resolve()
             args = engine.build_parser().parse_args(["split", str(target), "--dry-run"])
             self.assertIs(args.repo_mode, False)
             capture = io.StringIO()
@@ -236,7 +240,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
                 f"[{fixed_time}] [SPLIT] Split started\n"
                 f"[{fixed_time}] [CONFIG] Configuration: Maximum budgets; output=Extended AI context; "
                 f"budgets=600 lines / 64.00 KB / ~9,000 estimated tokens; neighbor context=0 lines; "
-                f"source root={target}; output root={target.parent}\n"
+                f"source root={resolved_target}; output root={resolved_target.parent}\n"
                 f"[{fixed_time}] [SCAN] Starting target scan: input\n"
                 f"[{fixed_time}] [SCAN] Scan complete: 1 candidate file(s).\n"
                 f"[{fixed_time}] [SOURCES] Sources (1):\n"
@@ -245,7 +249,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertEqual(capture.getvalue(), expected)
-            self.assertEqual(tuple(sorted(p.name for p in target.iterdir())), ("sample.py",))
+            self.assertEqual(tuple(sorted(p.name for p in resolved_target.iterdir())), ("sample.py",))
 
 
 if __name__ == "__main__":
