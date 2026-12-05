@@ -151,19 +151,23 @@ The repository is expected to become temporarily “dirty” after generation. T
 | Profile leakage | Repository path or mode unintentionally applies to another project | Reset/revalidate repository state on source change; avoid carrying a stale root across profiles |
 | False repository detection | Arbitrary folder has a stray .git marker | Validate marker type, show detected root, allow explicit opt-out; do not claim full Git validity based on marker alone |
 
-## 7. Default preset proposal
+## 7. Default preset status — implemented separately
 
-- Introduce a clearly visible **Default** preset/action, separate from the five user profile slots.
-- Define one canonical baseline: sensitive inclusion off, force off, bounded file-size and traversal budgets, conservative extension filtering, compact overview, and predictable part naming.
-- In Repository Mode, Default should select the repository-aware audit workflow and the dedicated in-repository handoff folder.
-- Add named task presets only after agreeing their semantics (e.g. Single File, Repository Overview, Documentation, Codebase Audit). Each preset must state exactly which controls it changes.
-- Applying a preset should show/retain a clear indication of modified values and must not silently overwrite saved profile data. Provide “Save to current profile” as an explicit action.
-- Document migration behavior for existing profile stores; no destructive rewrite of profiles.
+The discoverable **Default** action is no longer an open item in this Repository Mode proposal. It was implemented in [PR #44](https://github.com/ImaterialC/Riri-the-splitter/pull/44) and merged into main.
+
+The shipped behavior:
+- provides a visible Default action separate from the five saved project-profile slots;
+- applies the canonical `DEFAULT_PROFILE` baseline while retaining the current source path and profile name;
+- treats the preset as transient until the user explicitly presses Save;
+- preserves the saved profile when the user switches away from an unsaved Default preset;
+- does not require a profile-store schema migration.
+
+Repository Mode should reuse this existing preset mechanism rather than introduce a second competing Default control. Any future task-specific presets (Repository Overview, Documentation, Codebase Audit) should be designed separately and must preserve the same non-destructive profile semantics.
 
 ## 8. Proposed implementation sequence
 
 1. **Detection and scope contract:** implement .git marker detection (directory or file), selected-root semantics, nested-repository boundaries, and pure path tests.
-2. **Default and Repository UX:** add visible Default action and Repository toggle; show root, output folder, and scan policy.
+2. **Repository UX:** add the Repository toggle; show root, output folder, and scan policy. Reuse the already-shipped Default action from PR #44.
 3. **Repository inventory:** add bounded traversal, project classification, exclusion reasons, monolith candidates, and deterministic prioritization while preserving non-repository behavior.
 4. **Tracked output contract:** add repository-relative handoff folder, ignore-visibility diagnostics, ownership manifest, collision protection, staging and atomic publication. Do not change Git index or automatically stage/commit/push.
 5. **AI audit handoff:** generate overview, manifest, exclusions, ordered parts, and README_FOR_AI_AUDIT.md with provenance and reading guidance.
@@ -180,7 +184,7 @@ The repository is expected to become temporarily “dirty” after generation. T
 - Large files are surfaced as candidates and can be split into verifiable ordered parts rather than silently discarded.
 - Replacing output cannot silently delete unrelated or user-modified files; failed generation leaves the last complete handoff intact.
 - Source remains read-only, sensitive filters remain enabled by default, and repository content is treated as untrusted.
-- The Default preset is obvious, reproducible, and does not overwrite other profiles.
+- The existing Default preset remains available and non-destructive; Repository Mode does not add a competing preset control.
 - Existing single-file/non-repository behavior and byte-exact splitting remain unchanged unless the user explicitly selects a new mode.
 - CI covers path and scanner logic on Windows and POSIX; interactive Windows behavior is separately verified.
 
@@ -191,7 +195,7 @@ The repository is expected to become temporarily “dirty” after generation. T
 3. Should repository detection auto-enable Repository Mode, or only suggest it and require confirmation?
 4. Should nested repositories/submodules be skipped by default or offered as separate scopes?
 5. Should .gitignore parsing support the full Git specification or a documented safe subset, and how much can Riri reliably report about global excludes?
-6. What should the initial task presets be, and should a user be able to mark one as their global default?
+6. Which task-specific presets, if any, should be added later on top of the shipped Default action?
 7. Should the initial audit guide include only navigation instructions or also a user-editable audit objective/template?
 
 ## 11. Review status
