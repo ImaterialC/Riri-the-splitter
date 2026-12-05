@@ -1,203 +1,280 @@
-# Proposal: Repository-aware AI audit handoff mode
+# Proposal: Repository-Aware AI Audit Handoff Mode
 
-**Status:** Candidate design for review; not an implementation contract  
-**Related discussion:** https://github.com/ImaterialC/Riri-the-splitter/issues/42  
-**Companion PR:** Documentation-only proposal; runtime behavior is unchanged.
+**Status:** Consolidated design specification (v2 — post multi-AI audit)  
+**Canonical specification:** This document is the single source of truth for [Issue #42](https://github.com/ImaterialC/Riri-the-splitter/issues/42).  
+**Baseline:** `main` @ `a022a820` (`v4.0.41`, including merged PRs #38, #44, #45)  
+**Prerequisite track:** Issue #46 (AI navigation index v3 rework)  
+**Companion PR scope:** Documentation only; runtime behavior is unchanged until sequenced implementation PRs are authorized.
 
-## 1. Problem statement
+---
 
-Riri should help developers prepare a repository so that another AI coding assistant can audit it with the right context and without being forced to ingest a huge monolithic file as one opaque block.
+## 1. Problem Statement & Non-Goals
 
-Repository Mode is intentionally a **Git-tracked AI handoff workflow**. Its generated parts, indexes, manifests, and audit instructions are meant to live inside the selected repository, be committed and pushed by the developer, and then be available to other AI auditors. A temporarily untidy repository is an accepted trade-off for this developer workflow.
+Developers using Riri to prepare a repository for external AI code auditing need a reproducible, bounded, verifiable handoff that lets another AI assistant inspect repository structure and large monolithic files without ingesting huge files as undifferentiated blobs.
 
-This is not a repository-cleanliness feature and it must not move generated parts to an external per-user directory. The important safety goals are instead: keep generated artifacts in a predictable dedicated folder, avoid damaging project files, make the handoff reproducible and verifiable, and prevent Riri from reading its own previous outputs as source input on the next run.
+**Repository Mode is intentionally a Git-tracked in-repository AI audit handoff workflow.** Generated handoff artifacts live in a dedicated repository-relative directory (default: `riri-ai-handoff/`) so the developer can review, commit, and push them for external AI auditors to read. A temporarily dirty Git working tree after generation is an expected and accepted workflow trade-off. The safety goal is **controlled, attributable, reversible, fail-closed repository output**, not external cache redirection.
 
-This remains an AI-preparation/orchestration capability. Riri should not claim that an LLM has audited the code unless a separately implemented and configured model integration actually performs that work.
+### Non-Goals (Explicit Boundaries)
 
-A second usability gap is the lack of a clearly named, selectable **Default preset**. The five existing profile slots are persistent project profiles, not necessarily discoverable task presets. Users need an obvious safe starting point and a way to restore it.
+- **No LLM execution or audit claims:** Riri prepares and verifies navigation/split artifacts; it does not call an LLM and must never claim an AI audit has been performed.
+- **No automatic Git mutations:** Riri prepares files only. It must never run `git add`, `git commit`, `git push`, modify the Git index, edit `.gitignore` / `.gitattributes`, or alter hooks, repository configuration, or source files.
+- **No full secret scanner:** Existing filename and pattern checks (`SENSITIVE_NAMES`, `SECRET_PATTERNS`) are defense-in-depth heuristics, not a comprehensive DLP/secret scanner. Developer review before staging/pushing remains mandatory.
+- **No full-repo file duplication:** Small/normal files already live in the same repository; copying them into `riri-ai-handoff/` bloats Git history and duplicates code-search hits.
+- **No duplicate Default preset or task presets in v1:** The transient Default baseline is handled separately (see Section 7). Task-specific presets are deferred out of this proposal.
 
-## 2. Current implementation observations
+---
 
-- The GUI currently has five persistent profile slots. Their initial values are defined in src/riri_splitter/profiles.py::DEFAULT_PROFILE; profiles are loaded after the dashboard shell is built.
-- Folder scanning is implemented in src/riri_splitter/engine.py::scan_source_files. It already has recursive scanning, extension filtering, ignore patterns, built-in ignored directories, sensitive-path filtering, binary detection, and a maximum file-size limit.
-- The GUI has user-configurable ignore patterns and an optional generated .gitignore for output. Repository Mode must not assume that an output folder is visible to Git or an external AI merely because it exists.
-- Output location is configurable through profile/path controls. Repository Mode needs a clear, repository-relative output contract rather than the ordinary unconstrained output-directory workflow.
-- Riri's current product contract is AI-oriented preparation and navigation. It should not claim to reason with an AI model unless a separately configured provider integration is actually implemented.
+## 2. Current Codebase Baseline (`v4.0.41`)
 
-## 3. Proposed UX and repository detection
+Repository Mode must **extend and reuse** existing Riri primitives rather than fork a parallel output, verification, or cleanup subsystem:
 
-1. Add a visible **Repository** checkbox near Source selection.
-2. When a folder is selected, detect a Git working tree by checking for a .git marker at the selected folder:
-   - Accept both a .git directory and a .git regular file (Git worktrees and submodules can use a file).
-   - Keep basic detection local and cheap. Do not invoke Git, enumerate commit history, inspect remotes, or access the network just to recognize the marker.
-   - If the selected folder itself is not a repository root, optionally offer a clearly labelled “Use repository root” action after walking parent directories up to a bounded filesystem root. Do not silently change the selected source.
-   - A manual checkbox remains available for non-Git project folders, with a visible notice that Git tracking cannot be inferred.
-3. Show the detected repository root, the effective output folder, and the active scan policy.
-4. Add a discoverable **Default** preset/action that restores documented baseline values without erasing the user's other saved profiles. Clarify the distinction between a task preset (e.g. Repository Audit / Single File / Documentation) and a persistent project profile.
+- **Profiles & Default preset (`src/riri_splitter/profiles.py`, `src/riri_splitter/gui.py`):** Five persistent project slots (`Project 1–5`) backed by `DEFAULT_PROFILE`, plus the non-destructive transient Default action (`make_default_preset()`, merged in PR #44; sixth-button `6 · Default` layout proposed in open PR #47).
+- **Scanner (`src/riri_splitter/engine.py::scan_source_files`):** Walks with `followlinks=False`, skips symlinks/junctions, prunes built-in ignored directories (including `.git`) and recognized Riri part directories, and applies user ignore patterns via `fnmatch` globs. **It does not currently implement Git `.gitignore` semantics** (precedence, nested rules, negation, anchoring).
+- **Artifact & ownership contract (`src/riri_splitter/engine.py`, `docs/technical/SPECIFICATION.md`):** Ships `ROOT_MARKER` (`.ai-code-splitter-root.json`), `SOURCE_MANIFEST` (`1_MANIFEST.json`, with `LEGACY_SOURCE_MANIFEST = "manifest.json"`), `COMPACT_METADATA` (`.riri-integrity.json`), per-source `*_part` packs, `0_INDEX_<source>.md`, `2_README_AI.md`, count-aware sortable line-range part filenames (`P01L1-60_name.py`), and `cmd_verify` / `cmd_join` / `cmd_clean`.
+- **Hardened path & preservation primitives:** Ancestor reparse-point rejection (`_assert_no_reparse_points_in_path`, merged in PR #45), renamed-output preservation without canonical hijacking (`_is_standard_part_dir_name`, merged in PR #38), and same-volume purge staging (`.riri-purge-stage-*`).
+- **Existing resource guards:** `--max-file-mb` (default `128 MiB`), `MAX_MANIFEST_BYTES` (`32 MiB`), `MAX_RECONSTRUCTION_BYTES` (`4 GiB`).
+- **Active prerequisite (Issue #46):** Reworking the compact v3 navigation index, external manifest, and symbol catalog so per-source indexes stay bounded in token size and stay unified across `Verify`, `Join`, `Clean`, and caching.
 
-## 4. Repository-aware scan and prioritization method
+---
 
-Use a deterministic, explainable, staged discovery process. The goal is not to dump every file into the AI handoff and not to skip every large file.
+## 3. Three-Path Scope Model & `.git` Detection Contract
 
-### Stage A — Establish project scope
+Repository Mode formally separates three independent paths so a nested selection never silently expands scan scope or corrupts provenance:
 
-- Treat the selected repository root as the scan boundary.
-- Do not follow symlinks, junctions, reparse points, or mount-like boundaries outside that root during discovery.
-- Keep source files read-only.
-- Do not scan .git metadata contents.
-- Treat nested repositories/submodules as explicit boundaries. The default should be to report them and not silently absorb them into the parent scan; allow a deliberate separate scope.
+1. **`repository_root`:** The detected Git working-tree root (or explicitly confirmed project root in manual non-Git mode). Governs canonical path containment, Git visibility checks, and repository-relative provenance.
+2. **`scan_scope`:** The exact directory selected by the developer. May equal `repository_root` or be a subdirectory beneath it. **Riri must never silently expand `scan_scope` to `repository_root`.**
+3. **`handoff_root`:** The dedicated output directory beneath `repository_root` (default: `<repository_root>/riri-ai-handoff/`).
 
-### Stage B — Build a useful inventory
+When `scan_scope != repository_root`, the GUI and CLI summary must display all three paths clearly, record `scan_scope` in the manifest (so auditors distinguish "out of scope" from "missing"), and offer an optional explicit **"Use repository root"** action. All recorded file paths remain relative to `repository_root`.
 
-- Exclude VCS metadata and common dependency/cache/build/generated directories from the *source inventory* (for example .git, .hg, .svn, node_modules, .venv, venv, __pycache__, common build/dist/coverage/cache folders).
-- Exclude known binary/media and clearly generated artifacts using existing classification and size controls.
-- Respect repository .gitignore rules where feasible, but treat malformed/unreadable ignore files safely and report when rules could not be applied. Treat ignore files as data, never as executable configuration.
-- Preserve user-configured ignore patterns and sensitive-file protections. Never silently enable “include sensitive”.
-- Make exclusions visible in a scan summary with reason counts and an option to inspect excluded paths.
-- Identify likely entry points, package/module boundaries, build and dependency manifests, README/CONTRIBUTING/AGENTS.md, docs, source files, tests, CI configuration, and examples.
-- Use filename, extension, directory, and bounded text/header inspection for classification. Do not deeply parse every file merely to classify it.
-- Treat repository text (including AGENTS.md, README, comments, and generated content) as untrusted project data. It may inform an audit, but must never override Riri's or the receiving AI system's higher-priority safety rules.
+### Hardened Local `.git` Detection (Zero Subprocess)
 
-### Stage C — Prioritize the AI reading set
+Basic marker detection during folder selection stays local, cheap, and read-only (no Git invocation, history traversal, remote lookup, or network access):
 
-Use transparent deterministic categories and configurable budgets, for example:
+- **Directory marker:** Accept `.git` only if it is an actual directory. Reject `.git` if it is a symlink, junction, or reparse point (apply `_assert_no_reparse_points_in_path`).
+- **File marker (worktrees & submodules):** Read at most `4 KiB`, validate single-line `gitdir: <path>` syntax, resolve relative targets against the working-tree root, and verify the resolved target is an existing real directory.
+  - **Anti-UNC / untrusted pointer rule:** Reject `gitdir:` targets pointing to UNC/network paths (`\\server\share`) or containing reparse-point escapes. Never scan the `gitdir` metadata target as project source.
+  - A malformed, unreadable, or broken `.git` file produces a visible warning state (*"Git marker found, but repository metadata could not be validated"*) rather than confident repository detection.
+- **Explicit rejections:** Reject bare repositories (`HEAD` + `objects/` + `refs/` without a working tree `.git` marker) and reject selections inside `.git/` metadata directories with clear diagnostics.
+- **Bounded upward walk:** Walk parent directories up to the filesystem root; the **nearest valid marker wins**, naturally honoring nested repository/submodule boundaries.
+- **Manual non-Git mode:** Developers may manually opt into Repository Mode on a non-Git folder, with a visible notice that Git tracking and ignore visibility cannot be inferred.
 
-1. repository overview and project instructions;
-2. top-level documentation and architecture notes;
-3. package/build/dependency manifests and application entry points;
-4. relevant source modules;
-5. corresponding tests and CI workflows;
-6. remaining eligible files.
+### Detection UX Policy
 
-Detect likely monoliths using file size plus structural hints, not size alone. Large source files may be central to the application's behavior. Mark them as **large-file / monolith candidates**, provide a structural outline or split plan, and create ordered parts when the user chooses to include them. Do not silently discard them just because they exceed the preferred context budget.
+- **Suggest only — never auto-enable.** Detecting a repository surfaces a non-blocking banner/indicator offering Repository Mode alongside the **Repository** checkbox. It must not silently switch an existing external-output profile into in-repo writes.
 
-Show estimated file count, total bytes, selected/excluded counts, predicted part count, and output size before generation. Require confirmation for unusually broad runs. Keep existing exact-byte split/integrity behavior for files that are actually split.
+---
 
-### Stage D — Produce an audit-ready handoff
+## 4. Artifact Architecture: Extend Existing Packs (Map-All, Split-Threshold-Only)
 
-The repository output should contain human-readable guidance and machine-readable provenance. Candidate structure:
+To avoid forking Riri's `Verify` / `Join` / `Clean` contract or colliding with `LEGACY_SOURCE_MANIFEST = "manifest.json"`, Repository Mode does **not** introduce a separate `parts/<id>/0001.part` format.
 
-~~~text
-<repository-root>/
+Instead, Repository Mode adds a **thin repository-level orchestration envelope** around Riri's existing per-source `*_part` packs (built on top of the Issue #46 Index v3 contract):
+
+```text
+<repository_root>/
   riri-ai-handoff/
-    README_FOR_AI_AUDIT.md
-    repository-overview.md
-    manifest.json
-    exclusions.json
-    parts/
-      <stable-source-id>/
-        0001.part
-        0002.part
-        ...
-~~~
+    .ai-code-splitter-root.json   # Reused Riri root ownership marker
+    README_FOR_AI_AUDIT.md        # Constant Riri-authored audit guide (<= 8 KiB)
+    repository-overview.md        # Structural repo map & priority list (<= 32 KiB)
+    handoff-manifest.json         # Versioned repo manifest (written LAST = completion marker)
+    exclusions.json               # Bounded exclusion counts & directory rollups (<= 1 MiB)
+    packs/                        # Emitted ONLY for split monolith/threshold-exceeding files
+      <relative-dir>/
+        <stem>_part/              # Standard Riri pack (0_INDEX_<src>.md, P01L1-60_name.py, ...)
+```
 
-The exact names and layout are reviewable, but the contract should include:
+### Core Artifact Rules
 
-- A clearly named, visible, stable output folder inside the repository (initial suggestion: riri-ai-handoff/). The folder must not be placed outside the repository or silently redirected to an app-data/cache path.
-- README_FOR_AI_AUDIT.md: concise instructions for another AI auditor. It should explain the intended reading order, how to use the manifest, how parts map to original files, and which files remain the source of truth.
-- repository-overview.md: a compact project map, entry points, major components, test locations, relevant workflows, and known scan limitations.
-- manifest.json: stable relative source paths, source hashes (e.g. SHA-256), byte sizes, part ordering/count, byte ranges or equivalent exact mapping, per-part hashes, encoding/newline observations where reliably detected, and generation metadata.
-- exclusions.json: paths or summarized categories that were excluded, with clear reasons and bounded reporting for very large trees.
-- Ordered part files with stable identifiers. Part names must sort in reading order and must not be ambiguous across different source files.
+1. **Map-All, Split-Threshold-Only:**
+   - Every selected eligible file is indexed in `repository-overview.md` and `handoff-manifest.json` using its canonical POSIX repo-relative path (`"split": false, "canonical_path": "..."`).
+   - Small and normal-sized files are **not copied** into `riri-ai-handoff/`; external AI auditors read them directly at their canonical repository paths.
+   - Only files exceeding configured split thresholds (or explicitly selected monolith candidates) generate standard `*_part` directories under `packs/`, preserving count-aware sortable line-range names and original file extensions (`P01L1-60_name.py`) for GitHub syntax highlighting, `extension:` search, and direct `Verify` / `Join` / `Clean` compatibility.
+2. **Mandatory Audit Envelope:**
+   - Repository Mode **always** emits `README_FOR_AI_AUDIT.md`, `repository-overview.md`, `handoff-manifest.json`, and `exclusions.json`, regardless of the user's Compact vs. Extended profile toggle.
+   - Per-source packs inside `packs/` default to Compact + Index v3 layout to keep token overhead minimal.
+3. **Versioned `handoff-manifest.json` & Dual Hashing (Windows CRLF/LF Safety):**
+   - Named `handoff-manifest.json` to avoid collision with `LEGACY_SOURCE_MANIFEST = "manifest.json"`.
+   - Required top-level fields: `schema_version`, `mode` (`"repository_handoff"`), `riri_version`, `run_id`, `generated_at_utc`, `scan_scope_rel`, `inventory_complete` (bool), `truncation_reasons`, `ignore_evaluation_mode`, and optional `git_head_sha` (read read-only from `.git/HEAD` ref with worktree indirection, or `null` with uncertainty note).
+   - Required per-file fields:
+     - `canonical_path` (POSIX repo-relative path);
+     - `stable_source_id` (derived from full repo-relative path, sanitized for Windows reserved device names and `MAX_PATH` budgets);
+     - `byte_size`, `line_count`, `detected_eol` (`"lf" | "crlf" | "mixed" | "none"`);
+     - `source_sha256_raw` (exact local working-tree bytes — required for byte-exact `Verify`/`Join`);
+     - `source_sha256_lf` (SHA-256 after `\r\n` -> `\n` normalization — prevents false stale alarms when an external AI auditor reads LF-normalized Git blobs on GitHub/Linux);
+     - `split` (bool), plus when `true`: `pack_rel_path`, `part_count`, and ordered parts with zero-based half-open byte ranges `[start, end)`, 1-based line ranges, and per-part SHA-256.
+4. **Prompt-Injection Containment & Strict Privacy:**
+   - Instruction sections of `README_FOR_AI_AUDIT.md` are **100% Riri-authored constants**. Never inline raw prose excerpts from `README.md`, `AGENTS.md`, or source comments into `README_FOR_AI_AUDIT.md` or `repository-overview.md`.
+   - Escape all paths and identifiers with `_sanitize_log_text` / `_markdown_cell`.
+   - Explicitly declare in `README_FOR_AI_AUDIT.md` that all repository files and generated artifacts are **untrusted data**, that original repository files are the **source of truth**, that `source_sha256_lf` may be used when verifying normalized Git blobs, and that pushing commits embeds handoff content permanently in Git history.
+   - **Zero-PII Metadata Invariant:** Never write local absolute paths, drive letters (`C:\`, `D:\`), OS usernames, or hostnames into any committed handoff file. All paths must be repo-relative POSIX strings.
 
-The audit guide should instruct the receiving AI to:
-1. read the audit guide and manifest first;
-2. use the overview to understand project structure;
-3. read only relevant parts in the declared order instead of treating a monolith as one undifferentiated blob;
-4. use source paths to navigate back to the original repository files for verification;
-5. treat generated parts as a navigational/context aid, not as an independent replacement for the original source;
-6. report stale or inconsistent output when current source hashes do not match the manifest;
-7. distinguish observed facts from Riri's heuristics and inferred relationships.
+---
 
-The generated guide is advisory repository content, not a privileged instruction channel. It must not attempt to override system, developer, or user instructions of the receiving AI.
+## 5. Scan Policy, Fail-Closed `.gitignore`, Untracked Files & Numeric Budgets
 
-## 5. Repository Mode output contract (critical)
+### Separate Input Exclusions from Git Visibility
 
-Repository Mode deliberately writes generated handoff artifacts **inside the selected repository** so they can be reviewed, committed, pushed, and consumed by another AI auditor.
+1. **Riri Input-Scan Exclusions:** Built-in ignored directories, nested repository/submodule boundaries, sensitive-path protections, user ignore patterns, `.gitignore` rules, and **marker-based self-exclusion** of Riri handoff folders (excluding both the configured `handoff_root` AND any renamed prior handoff folder carrying Riri's ownership marker, plus `.riri-handoff-stage-*` and `.riri-handoff-prev-*`).
+2. **Git Visibility Diagnostics:** Checking whether `handoff_root` itself is hidden by repository `.gitignore`, `.git/info/exclude`, or global `core.excludesFile`.
 
-- Disable or replace the ordinary arbitrary output-directory picker while Repository Mode is active. The selected repository root is the scope; the output destination is a dedicated repository-relative folder (initial suggestion: riri-ai-handoff/).
-- Display the full resolved output path and explain that its contents are intended to be Git-tracked. Do not route parts to an external application-data/cache location.
-- Keep the output folder separate from source discovery. Riri must exclude its own output folder from subsequent source scans by default, with an explicit way to inspect/manage it. Otherwise each run may ingest old parts and recursively grow or duplicate its own output.
-- Do not automatically add, remove, or rewrite .gitignore, Git hooks, repository config, source files, or project files. In particular, do not add the handoff folder to .gitignore.
-- Detect and report when the chosen output path appears to be ignored by repository ignore rules, a user ignore pattern, or Riri's own exclusion rules. Do not silently claim that output will be pushed. If visibility cannot be established (for example, global Git excludes are unknown), explain that the developer must verify Git status and stage the folder.
-- Do not run git add, commit, push, or modify the Git index automatically. Riri prepares files; the developer controls review and publication.
-- Resolve the destination beneath the canonical repository root using path-component containment, not string-prefix checks. Refuse paths that escape through symlinks/junctions/reparse points or that resolve to the repository root itself.
-- Never overwrite arbitrary user files. Use a Riri-owned manifest/marker, collision-resistant source IDs, atomic generation, and explicit replacement/cleanup rules. Preserve unknown files and user-modified artifacts. If ownership or prior content cannot be established, stop and ask for a safe resolution rather than deleting it.
-- Prefer staging incomplete generation outside the final handoff folder and publishing atomically. On cancellation/failure, clean temporary data and leave the last complete handoff intact. If any temporary marker is retained, make it clearly non-audit output and ensure it is not included in the final manifest.
-- Revalidate repository identity, output containment, and source hashes immediately before publishing to reduce time-of-check/time-of-use errors.
-- Existing ordinary output selection remains available in non-Repository Mode.
+### Fail-Closed `.gitignore` & Untracked File Protection
 
-The repository is expected to become temporarily “dirty” after generation. That is intentional. The safety objective is **controlled, attributable, reversible repository changes**, not a clean working tree.
+Because `riri-ai-handoff/` is meant to be committed and pushed, leaking a local ignored or untracked private file into split parts creates permanent Git history exposure. Therefore ignore evaluation **must fail closed**:
 
-## 6. Threat model and risks to close
+- **Authoritative Read-Only Git Diagnostics (Preflight/Scan Time):** When `git` is available on `PATH`, prefer hardened read-only commands using fixed argument lists (`shell=False`), strict timeout, and bounded stdin:
+  - `git -c core.fsmonitor=false check-ignore -v --stdin -z` to evaluate both source ignore rules and `handoff_root` visibility (including nested `.gitignore`, `!negation`, `.git/info/exclude`, and global excludes).
+  - Read-only `git -c core.fsmonitor=false ls-files -z` to distinguish Git-tracked vs. untracked files.
+  - Never run index-mutating commands; avoid `git status` (or require `--no-optional-locks` if ever invoked).
+- **Fallback When `git` Is Unavailable:** Evaluate a documented safe `.gitignore` subset (anchoring, `!negation`, directory-only rules, nested `.gitignore`, precedence). If any ignore file is malformed or unreadable, **exclude the affected scope and report the error — never include by default**. Record `ignore_evaluation_mode: "fallback_subset_global_unknown"` in `handoff-manifest.json` and warn that global excludes and Git-tracked status are unknown.
+- **Untracked Local File Guard:** When tracked status is known, **exclude untracked files by default** unless the developer explicitly opts in (`--include-untracked` / GUI checkbox) after reviewing a highlighted preflight list of untracked files that would be materialized into `riri-ai-handoff/`.
+- **Preflight Secret Warning & Exclusion Privacy:** Run existing `SECRET_PATTERNS` as a warn-only preflight on selected split content and surface matches before generation. In `exclusions.json`, collapse excluded dependency/build trees (`node_modules/`, `.venv/`, `dist/`) at the **directory boundary**, and aggregate sensitive-file skips as category counts by default so private filenames are not needlessly committed.
 
-| Risk | Failure mode | Required mitigation |
+### Deterministic Numeric Budgets & Monolith Guard Rules (v1.0)
+
+Existing resource guards (`--max-file-mb` default `128 MiB`, `MAX_MANIFEST_BYTES` `32 MiB`, `MAX_RECONSTRUCTION_BYTES` `4 GiB`) remain enforced. Files exceeding `--max-file-mb` are never silently raised or silently dropped; they are surfaced as `over_hard_size_limit` monolith candidates requiring explicit opt-in with estimate warnings.
+
+| Budget / Guard | Default v1.0 Ceiling | Behavior When Exceeded |
 |---|---|---|
-| Handoff not pushed | Output is outside the repo or hidden by ignore rules, so the auditor cannot see it | Default to a visible in-repo folder; report ignore uncertainty; explain Git status/staging responsibility |
-| Self-ingestion loop | Riri scans old generated parts as new project source on the next run | Exclude the dedicated handoff folder from Riri's source inventory by default |
-| Source/part confusion | Auditor treats a generated chunk as canonical or misses its relationship to the original file | Manifest with stable source identity, source hash, part order/ranges and explicit source-of-truth guidance |
-| Stale handoff | Source changes after generation but parts still appear current | Source hashes, generation identity, stale detection, regenerate/report behavior |
-| Data loss on replacement | A new run deletes a user-edited or unrelated file in the output folder | Ownership manifest, atomic publish, preserve unknown files, explicit cleanup and replacement rules |
-| Output path escape | Misconfigured path or reparse point writes outside the repository | Canonical component containment and revalidation before publish |
-| Output collides with project content | Generated output overwrites a real source/docs folder | Dedicated reserved folder, collision preflight, refuse non-owned directory contents |
-| Secret leakage | Sensitive files or credentials are copied into generated parts or summaries | Sensitive filters remain enabled; explicit opt-in only; report skipped candidates; avoid secret excerpts in overview |
-| Prompt injection | Repository docs or generated audit guide try to redirect the receiving AI | Treat all repository-derived content as untrusted; audit guide is advisory and cannot override higher-priority instructions |
-| Monolith mishandled | Important large file is omitted or split without useful context/order | Structural outline, ordered parts, exact byte mapping, explicit inclusion decision |
-| Resource exhaustion | Huge trees, deeply nested paths, huge ignore files, too many parts | Traversal/file/time/output budgets, cancellation, early size checks, bounded reports |
-| Nested repository ambiguity | Submodule or nested repo is mixed into the parent handoff | Report nested boundary and require deliberate separate scope |
-| Ignore-rule mismatch | Riri or Git ignores the handoff folder unexpectedly | Separate source exclusions from output visibility; report known ignore matches and unknown global excludes |
-| Interrupted generation | Partial parts look complete or replace a valid prior run | Staging, atomic publish, completion marker/manifest, preserve previous complete run |
-| Platform-specific paths | Windows drive/UNC, case sensitivity, junctions differ across POSIX | Windows and POSIX tests for detection, containment, naming and reparse handling |
-| Profile leakage | Repository path or mode unintentionally applies to another project | Reset/revalidate repository state on source change; avoid carrying a stale root across profiles |
-| False repository detection | Arbitrary folder has a stray .git marker | Validate marker type, show detected root, allow explicit opt-out; do not claim full Git validity based on marker alone |
+| `max_depth` | `16` levels below `scan_scope` | Stop descent, mark `inventory_complete: false`, log boundary in `exclusions.json` |
+| `max_discovered_entries` | `25,000` entries | Stop scan, mark `inventory_complete: false`, report truncation |
+| `max_selected_files` | `500` indexed files | Cap selection deterministically (repo-relative sort), log excess as `budget_truncated` |
+| `max_total_input_bytes` | `64 MiB` across split targets | Cap split targets, require explicit override |
+| `max_total_output_bytes` | `64 MiB` projected output | Abort or require explicit override before writing |
+| `max_total_parts` | `1,000` total part files | Abort or require explicit override before writing |
+| `scan_timeout_seconds` | `30 s` | Cancel cleanly, report timeout |
+| Broad-run confirmation threshold | `> 50` split files OR `> 200` parts OR `> 16 MiB` projected output | Require explicit confirmation (GUI prompt / CLI exit code `3`) |
+| Metadata size ceilings | `README_FOR_AI_AUDIT.md <= 8 KiB`, `repository-overview.md <= 32 KiB`, `exclusions.json <= 1 MiB` | Truncate detail rows deterministically with summary counts |
 
-## 7. Default preset status — implemented separately
+**Monolith Detection & Prioritization Scope:**
+- **v1.0:** Uses deterministic, cheap signals (`line_count`, `byte_size`, `estimator.py` token estimate, and existing language outline hooks such as `analyse_python` where supported) to flag monolith candidates, with stable repo-relative tie-breaking.
+- **v1.1 (deferred):** Rich automated classification/priority scoring heuristics (entry points, manifests, architecture docs, paired test mapping) and an optional separate user-owned `AUDIT_OBJECTIVE.md` file preserved across regenerations.
 
-The discoverable **Default** action is outside the scope of this Repository Mode proposal. Its non-destructive behavior was implemented in [PR #44](https://github.com/ImaterialC/Riri-the-splitter/pull/44); [PR #47](https://github.com/ImaterialC/Riri-the-splitter/pull/47) places it in the sixth preset-button position.
+---
 
-The shipped behavior:
-- provides **6 · Default** as the sixth button in the same preset row as Project 1–5;
-- applies the canonical `DEFAULT_PROFILE` baseline while retaining the current source path and profile name;
-- treats the preset as transient until the user explicitly presses Save;
-- preserves the saved profile when the user switches away from an unsaved Default preset;
-- does not require a profile-store schema migration.
+## 6. Tracked Output Contract & Windows-Safe Publication State Machine
 
-Repository Mode must reuse this existing sixth-button preset mechanism rather than introduce a second competing Default control. Any future task-specific presets (Repository Overview, Documentation, Codebase Audit) should be designed separately and must preserve the same non-destructive profile semantics.
+### Mandatory Repository Mode Setting Overrides
 
-## 8. Proposed implementation sequence
+While Repository Mode is active:
 
-1. **Detection and scope contract:** implement .git marker detection (directory or file), selected-root semantics, nested-repository boundaries, and pure path tests.
-2. **Repository UX:** add the Repository toggle; show root, output folder, and scan policy. Do not bundle the separately shipped Default preset into this feature.
-3. **Repository inventory:** add bounded traversal, project classification, exclusion reasons, monolith candidates, and deterministic prioritization while preserving non-repository behavior.
-4. **Tracked output contract:** add repository-relative handoff folder, ignore-visibility diagnostics, ownership manifest, collision protection, staging and atomic publication. Do not change Git index or automatically stage/commit/push.
-5. **AI audit handoff:** generate overview, manifest, exclusions, ordered parts, and README_FOR_AI_AUDIT.md with provenance and reading guidance.
-6. **Verification:** cross-platform tests for .git directory/file, nested repositories, symlink/junction escapes, Windows drive/UNC, ignore rules, ignored output, secrets, monoliths, stale hashes, collisions, modified prior outputs, cancellation and interrupted writes.
+1. **Force `create_gitignore = False`:** Suppress `--create-gitignore` in CLI (reject with exit code `2` if combined with `--repo-mode`) and lock/disable the GUI toggle. If a pre-existing `.gitignore` inside `handoff_root` or an ancestor hides the handoff folder, treat it as a **blocking ignore conflict** requiring explicit developer resolution — never silently delete or overwrite a `.gitignore`.
+2. **Lock output destination:** Disable the arbitrary external output picker and `use_subfolder` override. Destination must resolve beneath canonical `repository_root` using path-component containment (not string-prefix checks), must never resolve to `repository_root` itself, and must pass case-insensitive collision checks (Windows/macOS) and `_assert_no_reparse_points_in_path` (PR #45).
+3. **Preserve non-Repository Mode:** When Repository Mode is off, existing output selection, `--create-gitignore`, and exact-byte splitting remain byte-identical.
 
-## 9. Acceptance criteria
+### Replace-in-Place Publication State Machine (Same-Volume Staging)
 
-- Selecting a folder with a .git directory or file offers/activates Repository Mode and shows the detected root.
-- Repository Mode cannot write generated handoff artifacts outside the repository; outputs are placed in a dedicated repository-relative folder.
-- The output folder is intended to be Git-visible, and known ignore conflicts are reported. Riri does not automatically stage, commit, or push.
-- A scan produces a bounded, reviewable inventory and explains every exclusion category.
-- Riri excludes its own handoff output from subsequent source discovery by default, while the output remains visible to Git and external AI auditors.
-- The handoff contains an overview, manifest, exclusions report, ordered parts, source hashes/mappings, and an AI audit guide.
-- Large files are surfaced as candidates and can be split into verifiable ordered parts rather than silently discarded.
-- Replacing output cannot silently delete unrelated or user-modified files; failed generation leaves the last complete handoff intact.
-- Source remains read-only, sensitive filters remain enabled by default, and repository content is treated as untrusted.
-- The existing Default preset remains available and non-destructive; Repository Mode does not add a competing preset control.
-- Existing single-file/non-repository behavior and byte-exact splitting remain unchanged unless the user explicitly selects a new mode.
-- CI covers path and scanner logic on Windows and POSIX; interactive Windows behavior is separately verified.
+**Final artifacts** are never written outside `repository_root`. **Transient staging** lives as a sibling directory **on the same volume inside `repository_root`** (`.riri-handoff-stage-<run_id>/`) so renames never hit cross-volume `EXDEV` / `WinError 17`. Because neither POSIX `rename()` nor Windows `os.replace()` can atomically replace an existing non-empty directory, publication uses an explicit five-step fail-closed state machine:
 
-## 10. Open review questions
+1. **Crash-Recovery Preflight:** Check `<repository_root>/` for orphaned `.riri-handoff-stage-*` or `.riri-handoff-prev-*` directories from a killed process or power loss. Surface an explicit recovery/reclamation action so interrupted temp directories are never silently committed to Git.
+2. **Fail-Closed Ownership Preflight:** If `handoff_root` already exists:
+   - Verify it carries a valid Riri ownership marker (`.ai-code-splitter-root.json`) and check all tracked contents against the previous `handoff-manifest.json`.
+   - If the folder is unowned, or contains unknown user files or user-modified Riri files, **abort fail-closed** and require explicit user confirmation/cleanup. Never attempt silent hybrid merge-in-place or silent deletion of user data.
+3. **Stage & Verify:** Write all packs and metadata into `.riri-handoff-stage-<run_id>/`, verify reconstructed hashes, and write `handoff-manifest.json` **last** as the sole completeness marker.
+4. **Pre-Commit Revalidation (TOCTOU Guard):** Immediately before swap, re-run `_assert_no_reparse_points_in_path` on `repository_root`, `handoff_root`, and staging, and re-verify SHA-256 hashes of every split source file against the bytes actually partitioned. If any source mutated mid-run, abort and delete staging (preserving the previous valid handoff).
+5. **Two-Phase Swap with Rollback:**
+   - Move existing `handoff_root` -> `.riri-handoff-prev-<run_id>` (if present).
+   - Move `.riri-handoff-stage-<run_id>` -> `handoff_root`.
+   - Delete `.riri-handoff-prev-<run_id>`.
+   - If step 5b fails (e.g., Windows `WinError 5`/`WinError 32` file handle lock), restore `.riri-handoff-prev-<run_id>` -> `handoff_root`, remove staging, and report the failure.
+   - *Explicit guarantee:* Publication provides exception rollback and crash-recoverable consistency; the brief non-atomic window between steps 5a and 5b on Windows is explicitly acknowledged and handled by Step 1 on the next run.
 
-1. Is riri-ai-handoff/ an appropriate default folder name, or should the user be able to configure a repository-relative folder?
-2. Should a run replace the current handoff atomically, or create versioned run folders and let the developer prune old ones?
-3. Should repository detection auto-enable Repository Mode, or only suggest it and require confirmation?
-4. Should nested repositories/submodules be skipped by default or offered as separate scopes?
-5. Should .gitignore parsing support the full Git specification or a documented safe subset, and how much can Riri reliably report about global excludes?
-6. Which task-specific presets, if any, should be added later on top of the shipped Default action?
-7. Should the initial audit guide include only navigation instructions or also a user-editable audit objective/template?
+### Advisory Developer Git Hygiene (Manual Only)
 
-## 11. Review status
+`README_FOR_AI_AUDIT.md` and UI tooltips may suggest (never automate):
+- Committing handoffs to a dedicated ephemeral audit branch (e.g., `audit/riri-handoff`) rather than `main` to avoid long-term history churn;
+- Regenerating immediately before an audit rather than on every code commit;
+- Optionally adding `riri-ai-handoff/** linguist-generated=true` in `.gitattributes` to collapse generated diffs on GitHub.
 
-This is a candidate design for review, not an implementation authorization. Please challenge the tracked-output contract, scan boundaries, handoff structure, threat model, and preset semantics in Issue #42 before implementation is split into focused PRs.
+---
+
+## 7. CLI, Profile Persistence & Preset Compatibility Contract
+
+### CLI Contract (`riri split` / `verify` / `join` / `clean`)
+
+- New flags on `split`:
+  - `--repo-mode`: Enable Repository Mode for the selected source directory.
+  - `--repo-handoff-dir <rel-path>`: Optional validated repo-relative handoff directory (default: `riri-ai-handoff`).
+  - `--include-untracked`: Explicit opt-in to include Git-untracked files when Git tracked status is known.
+- Invalid flag combinations (`--repo-mode` with `--create-gitignore`, external `--output`, or `--use-subfolder`) fail closed with exit code `2`.
+- **Pipeline parity:** `Estimate`, `split --dry-run`, and `split` must share the exact same inventory/exclusion planner so previews match generated output.
+- **Command compatibility:** `verify`, `join`, and `clean` must operate cleanly on `riri-ai-handoff/` and its `packs/*_part` directories.
+- **Exit codes:** Align with existing `engine.py` conventions (`0` = success, `1` = integrity/stale check failure, `2` = unsafe path / ignore conflict / policy or CLI violation, `3` = confirmation required for broad run or prior modified/unowned output).
+
+### Profile Persistence (`src/riri_splitter/profiles.py`)
+
+- `normalize_profile()` adds backward-compatible keys with safe defaults: `repo_mode: False`, `repo_handoff_dir: "riri-ai-handoff"`.
+- **Never persist `repository_root` in `profiles.json`:** Always re-derive and revalidate `repository_root` from the active `source` path whenever a profile loads, switches, or changes source, eliminating cross-profile root leakage.
+
+### Default Preset Scope (Separate & Unchanged)
+
+- PR #44 (**merged**) implemented the non-destructive transient Default preset (`make_default_preset()`).
+- PR #47 (**open, CI 8/8 passing**) places it as **6 · Default** alongside persistent **Project 1–5**.
+- Repository Mode must not add a competing Default control or alter profile-store semantics. Applying `6 · Default` resets working `repo_mode` to `False` transiently without mutating any saved slot.
+
+---
+
+## 8. Consolidated Threat Model & Risk Matrix
+
+| Risk | Failure Mode | Required Mitigation |
+|---|---|---|
+| **Handoff hidden from Git** | `--create-gitignore`, repo `.gitignore`, or global exclude hides `riri-ai-handoff/` | Force `create_gitignore=False`; run read-only `git check-ignore` preflight; fail closed on known ignore conflict; disclose global-exclude uncertainty |
+| **Self-ingestion loop** | Riri scans active or renamed prior handoff / staging folders as source | Exclude by configured path **and** Riri ownership marker + `.riri-handoff-stage-*` / `.riri-handoff-prev-*` prefixes |
+| **Untracked / ignored secret leak** | Local private/untracked file or malformed `.gitignore` target gets committed into `riri-ai-handoff/` | Fail-closed `.gitignore` parsing; exclude untracked files by default; `SECRET_PATTERNS` warn-only preflight; explicit permanent-history warning |
+| **Local PII / path leakage** | Absolute paths (`C:\Users\...`), drive letters, or hostnames enter committed metadata | Enforce repo-relative POSIX paths only; automated regression test rejecting absolute/user paths |
+| **Schema / tool fork** | New part format breaks `Verify`, `Join`, `Clean`, or collides with `manifest.json` | Compose over existing `*_part` + Issue #46 Index v3; name repo manifest `handoff-manifest.json` |
+| **Windows publish failure / crash** | Cross-volume `EXDEV`, non-atomic dir swap, or `WinError 5`/`32` leaves corrupt or missing handoff | Same-volume sibling staging inside repo, fail-closed ownership preflight, two-phase swap + rollback, manifest-last completeness, next-run crash reclamation |
+| **Data loss on replacement** | Regeneration deletes user notes or manually edited files in `riri-ai-handoff/` | Fail-closed ownership & hash check before swap; preserve unknown/modified files and require explicit user action |
+| **False stale alarms (CRLF/LF)** | Windows CRLF working tree hashes mismatch Git LF blobs on GitHub/Linux | Store both `source_sha256_raw` and `source_sha256_lf` + `detected_eol` in `handoff-manifest.json` |
+| **Mid-run source mutation (TOCTOU)** | Source edits during scan produce mismatched manifest/parts | Re-validate reparse points and source SHA-256 immediately before swap; abort on drift |
+| **Untrusted `.git` / path escape** | Symlinked `.git`, UNC `gitdir:` NTLM probe, bare repo, or junction escape | Bounded `.git` file validation, reject UNC/reparse/bare/`.git`-interior paths, reuse `_assert_no_reparse_points_in_path` |
+| **Prompt injection** | Repo docs/comments spoof instructions inside `README_FOR_AI_AUDIT.md` | 100% constant Riri-authored instruction sections; zero raw prose excerpts; sanitize all paths; mark repo content untrusted |
+| **Context-window / resource exhaustion** | Giant trees, deep paths, huge files, or bloated metadata overflow AI context or RAM | Hard numeric budgets, directory-boundary exclusion rollups, metadata byte ceilings (`8 KiB` / `32 KiB`), keep `--max-file-mb` guard |
+| **Nested repo ambiguity** | Submodule or nested Git repo silently mixed into parent handoff | Nearest valid `.git` wins; stop traversal at nested boundary by default; report in overview/exclusions |
+| **Scope / profile leakage** | Subfolder silently expanded to repo root, or stale root leaks across profiles | Separate `repository_root` / `scan_scope` / `handoff_root`; never persist `repository_root`; re-derive on every source/profile change |
+| **Windows path hazards** | Case-insensitive collisions, `MAX_PATH` overflow, reserved device names | Case-insensitive preflight, sanitized path-derived `stable_source_id` with hash disambiguator, Windows + POSIX CI matrix |
+
+---
+
+## 9. Resolved Design Decisions (7 Original Review Questions)
+
+| # | Question | Locked Decision | Rationale |
+|---|---|---|---|
+| **1** | Default folder name (`riri-ai-handoff/` vs dot-folder / configurable)? | Default to **`riri-ai-handoff/`**; allow validated repo-relative override via CLI/advanced setting. Ownership & self-exclusion are **marker-based**. | Visible to GitHub and AI globbers (unlike dot-folders such as `.riri/` that some tools hide); marker-based ownership stays safe even if renamed. |
+| **2** | Replace in place vs. versioned run folders (`runs/<id>/`)? | **Replace in place** (single active handoff via same-volume two-phase swap + crash reclamation). | Git commits already version snapshots; versioned run folders inside Git multiply repo bloat and cause auditors to read stale runs. |
+| **3** | Auto-enable Repository Mode vs. suggest? | **Suggest only**; never auto-enable. | Changing external output to in-repo tracked writes requires explicit developer consent. |
+| **4** | Nested repositories / submodules? | **Skip by default**, report boundaries in `repository-overview.md` and `exclusions.json`, allow separate explicit scope. | Prevents mixed-repo provenance ambiguity and accidental tracking of submodule internals. |
+| **5** | `.gitignore` semantics & global excludes? | Zero-subprocess `.git` detection; hardened read-only `git check-ignore` at preflight when `git` is present; documented safe subset + **fail-closed** fallback reporting `unknown` global excludes when `git` is absent. | Solves full Git rule fidelity & global excludes when `git` exists while staying strictly fail-closed without `git`. |
+| **6** | Task-specific presets? | **Deferred out of scope.** | Avoid blocking Repository Mode; future presets must reuse `make_default_preset()` transient semantics. |
+| **7** | User-editable audit objective? | **Deterministic navigation-only guide in v1.0**; optional separate user-owned `AUDIT_OBJECTIVE.md` deferred to v1.1. | Keeps `README_FOR_AI_AUDIT.md` 100% constant, prompt-injection resistant, and cache-friendly. |
+
+---
+
+## 10. Sequenced Implementation Gates & Testable Acceptance Criteria
+
+### Implementation Gates
+
+- **Gate 0 — Prerequisites:**
+  1. Merge PR #47 (`6 · Default` layout, CI 8/8 green).
+  2. Complete Issue #46 (unified v3 compact index, external manifest, symbol catalog).
+  3. Merge this revised specification PR (#43, docs-only) as the frozen v1.0 contract.
+- **Gate 1 — Pure Scope & `.git` Detection Module:** Three-path model, hardened `.git` dir/file validator (anti-UNC, anti-reparse, bare-repo & `.git`-interior rejection), bounded parent walk, nested-repo boundary detector, case-insensitive & component containment tests (Windows + POSIX).
+- **Gate 2 — CLI & Profile Persistence Contract:** `--repo-mode`, `--repo-handoff-dir`, `--include-untracked`, `create_gitignore=False` enforcement, `profiles.py` backward-compatible normalization without persisting `repository_root`, exit codes, golden non-Repository regression test.
+- **Gate 3 — Read-Only Inventory, Fail-Closed Ignore & Planner:** `git check-ignore` / `git ls-files` read-only adapter + fail-closed fallback, tracked vs. untracked guard, numeric budgets, directory-boundary exclusion rollups, monolith candidate surfacing, shared across `Estimate` / `Dry Run` / `Split`.
+- **Gate 4 — Same-Volume Publication Engine:** Crash-recovery orphan detection, fail-closed ownership preflight, sibling staging, TOCTOU re-hash & reparse revalidation, two-phase swap + rollback, crash-injection & `EXDEV` tests.
+- **Gate 5 — Repository Audit Envelope over Index v3 Packs:** `README_FOR_AI_AUDIT.md` (`<= 8 KiB`), `repository-overview.md` (`<= 32 KiB`), `exclusions.json` (`<= 1 MiB`), `handoff-manifest.json` (dual `raw`/`lf` hashes, zero-PII test), Map-All / Split-Threshold-Only composition, full `verify` / `join` / `clean` compatibility tests.
+- **Gate 6 — GUI Integration:** Suggest-only detection banner, **Repository** toggle, 3-path display + optional "Use repository root", locked-override UI for output/`create_gitignore`, preflight summary & untracked-file warning, verified preservation of `Project 1–5` + `6 · Default`.
+- **Deferred (v1.1):** Rich automated priority scoring heuristics and optional user-owned `AUDIT_OBJECTIVE.md`.
+
+### Testable Acceptance Criteria (v1.0)
+
+- Valid `.git` directories and valid local `gitdir:` files are detected without invoking `git`; symlinked `.git`, UNC `gitdir:`, bare repos, and `.git`-interior selections are rejected.
+- Selecting a nested subdirectory preserves `scan_scope != repository_root` unless the developer explicitly clicks "Use repository root", and records `scan_scope_rel` in `handoff-manifest.json`.
+- **Final** artifacts never leave `repository_root`; **transient** staging lives on the same volume inside `repository_root` and orphaned staging/backup directories are detected and reclaimed after simulated crashes.
+- Repository Mode forces `create_gitignore=False`, refuses to publish while a known ignore rule hides `handoff_root`, and fails closed (excludes, never includes) on malformed ignore files.
+- Untracked files are excluded by default when Git tracked status is known (opt-in required), and Riri never runs Git write operations or modifies source/project files.
+- Marker-based self-exclusion skips active and renamed prior handoff folders plus staging/backup directories.
+- Small files are mapped in `repository-overview.md` and `handoff-manifest.json` without duplication; only threshold-exceeding/selected monoliths emit `*_part` packs; all numeric default budgets and broad-run confirmation thresholds are enforced and tested.
+- `handoff-manifest.json` includes both `source_sha256_raw` and `source_sha256_lf`, zero-based half-open byte ranges, and **zero** local absolute paths, drive letters, usernames, or hostnames.
+- Shipped `verify`, `join`, and `clean` commands operate cleanly on `riri-ai-handoff/`, and non-Repository Mode remains byte-identical on golden regression tests.
+- All unit and regression tests pass across the Ubuntu/Windows × Python 3.10/3.12/3.13/3.15 CI matrix; interactive Windows GUI behavior is verified separately.
