@@ -42,6 +42,14 @@ from typing import Any, Callable, Iterable, Optional
 
 from .version import VERSION
 from .log import timestamp_now
+from .repo_scope import (
+    DEFAULT_HANDOFF_REL,
+    MANUAL_NON_GIT_NOTICE,
+    ScopePathError,
+    detect_repository_root,
+    manual_repository_scope,
+    promote_scan_scope_to_repository_root,
+)
 
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
@@ -3494,7 +3502,101 @@ def _write_root_index(root: Path, results: list[dict[str, Any]], project_name: s
     raise RuntimeError("Could not allocate a unique generated project-index filename.")
 
 
+def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
+    """Validate Repository Mode without entering the legacy split pipeline.
+
+    Gate 2 intentionally supports read-only preflight only. Every rejection
+    happens before the legacy scanner or any output-directory creation runs.
+    """
+    repo_mode = getattr(args, "repo_mode", False) is True
+    repo_only_flags = (
+        ("--repo-handoff-dir", getattr(args, "repo_handoff_dir", None) is not None),
+        ("--include-untracked", getattr(args, "include_untracked", False) is True),
+        ("--use-repo-root", getattr(args, "use_repo_root", False) is True),
+        ("--manual-repo-root", getattr(args, "manual_repo_root", False) is True),
+    )
+
+    if not repo_mode:
+        supplied = [name for name, enabled in repo_only_flags if enabled]
+        if supplied:
+            _emit(
+                "Repository-only option(s) require --repo-mode: " + ", ".join(supplied),
+                "ERROR",
+            )
+            return 2
+        return None
+
+    if getattr(args, "create_gitignore", False):
+        _emit("--repo-mode cannot be combined with --create-gitignore.", "ERROR")
+        return 2
+    if getattr(args, "output", None) is not None:
+        _emit("--repo-mode cannot be combined with --output; the handoff path is repository-relative.", "ERROR")
+        return 2
+
+    try:
+        target = Path(args.target).expanduser()
+    except (TypeError, ValueError, OSError) as exc:
+        _emit(f"Invalid Repository Mode target: {exc}", "ERROR")
+        return 2
+
+    handoff_rel = (
+        getattr(args, "repo_handoff_dir", None)
+        if getattr(args, "repo_handoff_dir", None) is not None
+        else DEFAULT_HANDOFF_REL
+    )
+    detection = detect_repository_root(target)
+    status = getattr(detection, "status", "invalid_path")
+
+    if status == "invalid_path" and target.is_file():
+        _emit("Repository Mode requires an existing directory target; single-file targets are not supported.", "ERROR")
+        return 2
+
+    try:
+        if status == "detected":
+            scope = detection.to_scope(handoff_rel)
+            if getattr(args, "use_repo_root", False):
+                scope = promote_scan_scope_to_repository_root(scope)
+        elif status == "not_found":
+            if not getattr(args, "manual_repo_root", False):
+                _emit(
+                    "No validated Git repository root was found. Use --manual-repo-root to explicitly select a non-Git project.",
+                    "ERROR",
+                )
+                return 2
+            scope = manual_repository_scope(target, handoff_rel=handoff_rel)
+        else:
+            diagnostic = getattr(detection, "diagnostic", "") or "Repository scope detection failed."
+            _emit(f"Repository Mode rejected scope ({status}): {diagnostic}", "ERROR")
+            return 2
+    except ScopePathError as exc:
+        _emit(f"Repository Mode rejected unsafe scope: {exc}", "ERROR")
+        return 2
+
+    # This setting is forbidden in Repository Mode even after validation.
+    args.create_gitignore = False
+    if not getattr(args, "dry_run", False):
+        _emit(
+            "Repository Mode handoff generation is staged behind Gates 3–5; "
+            "use --dry-run for the Gate 2 read-only preflight.",
+            "ERROR",
+        )
+        return 2
+
+    _emit(f"repository_root={scope.repository_root}", "REPO")
+    _emit(f"scan_scope={scope.scan_scope}", "REPO")
+    _emit(f"handoff_root={scope.handoff_root}", "REPO")
+    _emit(f"is_git_repo={str(scope.is_git_repo).lower()}", "REPO")
+    _emit(f"include_untracked={str(getattr(args, 'include_untracked', False) is True).lower()}", "REPO")
+    _emit("create_gitignore=False", "REPO")
+    if scope.notice == MANUAL_NON_GIT_NOTICE:
+        _emit(MANUAL_NON_GIT_NOTICE, "REPO")
+    _emit("Repository Mode preflight complete; no files were written.", "RESULT")
+    return 0
+
 def cmd_split(args: argparse.Namespace) -> int:
+    repo_preflight = _repo_mode_preflight(args)
+    if repo_preflight is not None:
+        return repo_preflight
     run_started = time.perf_counter()
     wall_started = datetime.now()
     results: list[dict[str, Any]] = []
@@ -4638,6 +4740,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--compact-output", action="store_true", help="Write ordered source parts and their 0_INDEX_<source>.md; omit V4 context sidecars and JSON manifest")
     sp.add_argument("--no-subpart", action="store_true", help="Place per-source *_part folders directly under the output root instead of grouping multi-file scans under subpart/")
     sp.add_argument("--create-gitignore", action="store_true", help="Create a .gitignore for generated *_part/ folders (and legacy *.parts/); never overwrite an existing file")
+    sp.add_argument("--repo-mode", action="store_true", default=False, help="Enable the fail-closed Repository Mode scope preflight")
+    sp.add_argument("--repo-handoff-dir", default=None, help="Repository-relative handoff directory (Repository Mode only)")
+    sp.add_argument("--include-untracked", action="store_true", default=False, help="Allow untracked inputs in Repository Mode (reserved for later generation gates)")
+    sp.add_argument("--use-repo-root", action="store_true", default=False, help="Explicitly promote a nested selection to the Git repository root")
+    sp.add_argument("--manual-repo-root", action="store_true", default=False, help="Explicitly allow a non-Git directory as the Repository Mode project root")
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
