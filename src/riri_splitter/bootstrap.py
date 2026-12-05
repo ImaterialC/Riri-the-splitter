@@ -1,8 +1,53 @@
 """Minimal GUI bootstrap: paint the first window before importing the dashboard."""
 from __future__ import annotations
+
+import random
 from pathlib import Path
 import sys
 import time
+
+
+# Original, locally bundled flavour text inspired by Riri's polite, meticulous
+# manner and interests. Keep this data-only: no assets, network access, or I/O.
+STARTUP_MESSAGES = (
+    "Riri is getting ready...",
+    "Riri is brewing tea...",
+    "Riri greets Quria...",
+    "Riri is preparing the workspace with care...",
+    "Riri is arranging the files as carefully as flowers...",
+    "Riri is checking each document in order...",
+    "Riri is making sure every file has its proper place...",
+    "Riri is carefully sorting the source files...",
+    "Riri is preparing the splitting tools...",
+    "Riri is reviewing the output paths...",
+    "Riri is arranging a little ikebana...",
+    "Riri is consulting a classical volume...",
+    "Riri is gathering her notes and tools...",
+    "Riri is polishing the final details...",
+    "Riri is keeping the workroom in good order...",
+    "Riri is separating each fragment with care...",
+    "Riri is making order out of a little chaos...",
+    "Riri is checking the list once more, just in case...",
+    "Riri is preparing a calm and orderly start...",
+    "Riri is reviewing the task before beginning...",
+    "Riri hopes the day treats you kindly, Nii-sama...",
+    "Riri is ready to assist you, Nii-sama...",
+    "Riri would be honoured to help, Nii-sama...",
+    "Riri is placing everything where it belongs...",
+    "Riri is preparing a neat little workspace...",
+    "Riri is tending to the smallest details...",
+    "Riri is making the files bloom into order...",
+    "Riri is turning scattered pages into a tidy collection...",
+    "Riri is almost ready... one final check, perhaps?",
+    "Riri is straightening the files and her ribbons...",
+    "Riri is consulting her notes... where did she put them?",
+)
+
+
+def choose_startup_message() -> str:
+    """Choose one short, local startup line without performing any I/O."""
+    return random.choice(STARTUP_MESSAGES)
+
 
 def main() -> None:
     started = time.perf_counter()
@@ -33,7 +78,7 @@ def main() -> None:
     splash = ttk.Frame(root, padding=24)
     splash.pack(fill="both", expand=True)
     ttk.Label(splash, text="Riri Splitter", font=("Segoe UI", 14, "bold")).pack(pady=(120, 8))
-    ttk.Label(splash, text="Preparing project workspace…").pack()
+    ttk.Label(splash, text=choose_startup_message()).pack()
 
     def mount_dashboard() -> None:
         try:
@@ -51,6 +96,7 @@ def main() -> None:
     # Start the event loop before optional modules and workspace widgets load.
     root.after(80, mount_dashboard)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()
