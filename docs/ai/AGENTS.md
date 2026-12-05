@@ -6,7 +6,8 @@ This file is for coding agents. It is not an end-user manual. Human setup instru
 
 1. Resolve the live `main` head, application version, open pull requests, and latest CI state. Never treat an old commit hash or prior conversation summary as the current baseline.
 2. Read the technical specification and inspect the affected implementation and tests. Use chat history for current user intent, not as a replacement for repository truth.
-3. Keep changes on a dedicated branch and open a pull request to `main`. Do not commit implementation changes directly to `main`.
+3. Read [WISHLIST.md](WISHLIST.md) before auditing or changing AI navigation, indexes, symbol lookup, context generation, or AI handoff workflows. Do not re-propose completed items without new evidence.
+4. Keep changes on a dedicated branch and open a pull request to `main`. Do not commit implementation changes directly to `main`.
 
 ## Repository rules
 
@@ -15,6 +16,7 @@ This file is for coding agents. It is not an end-user manual. Human setup instru
 - Use package-relative imports inside `riri_splitter`. Keep `__init__.py` and the GUI bootstrap lightweight.
 - Preserve the GUI-first startup sequence: create and paint the initial window before importing the dashboard, then construct the workspace over separate Tk event-loop turns. Do not move scans, parsing, profile I/O, or engine imports back onto the initial paint path.
 - Preserve source-byte integrity, output ownership checks, profile compatibility, and documented CLI behavior. Treat the Technical Specification as the behavior contract; update it when an intentional contract change is made.
+- Keep the v3 primary index compact; put full symbol navigation in `3_SYMBOL_CATALOG.md`, use exact context links, and validate the index, catalog, manifest, and parts in Verify/Join/cache/Clean.
 - Keep documentation focused on current behavior. Do not retain historical issue inventories, resolved bug narratives, raw review dumps, or implementation diaries in active documentation.
 - Keep the human README short. Put detailed usage in the user guide and implementation details in the technical specification.
 

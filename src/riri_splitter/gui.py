@@ -532,7 +532,7 @@ class RiriDashboard:
         self.extended_context_check.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
         self._tip(
             self.extended_context_check,
-            "Off (default): keep the 0_INDEX_<source>.md navigation index and exact source parts; compact integrity data is embedded in the index. On: additionally write 1_MANIFEST.json, 2_README_AI.md, and Q-prefixed context sidecars. Source parts remain byte-exact.",
+            "Off (default): create a compact v3 0_INDEX_<source>.md, 3_SYMBOL_CATALOG.md, machine-only 1_MANIFEST.json, and exact source parts. On: additionally write 2_README_AI.md and per-part context sidecars. Use the exact context link in the index; Markdown parts use .context.md. Source parts remain byte-exact.",
         )
 
         self.group_parts_check = ttk.Checkbutton(
