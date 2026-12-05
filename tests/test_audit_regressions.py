@@ -795,7 +795,7 @@ class AuditRegressionTests(unittest.TestCase):
             base = Path(folder)
             source = base / "source.py"
             source.write_text(
-                "".join(f"def item_{index}():\\n    return {index}\\n\\n" for index in range(24)),
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
                 encoding="utf-8",
             )
             real_parent = base / "real-parent"
@@ -854,14 +854,14 @@ class AuditRegressionTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(ast, "TryStar"), "ast.TryStar requires Python 3.11+")
     def test_python_ast_visits_except_star_handler_suites(self) -> None:
         source = (
-            "try:\\n"
-            "    do_work()\\n"
-            "except* ValueError:\\n"
-            "    def handle_value_error():\\n"
-            "        return 1\\n"
-            "\\n"
-            "    def record_value_error():\\n"
-            "        return 2\\n"
+            "try:\n"
+            "    do_work()\n"
+            "except* ValueError:\n"
+            "    def handle_value_error():\n"
+            "        return 1\n"
+            "\n"
+            "    def record_value_error():\n"
+            "        return 2\n"
         )
         analysis = riri_engine.analyse_python(source)
         names = {symbol.name for symbol in analysis.symbols}
