@@ -8,7 +8,7 @@ from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from riri_splitter.profiles import DEFAULT_PROFILE, load_store, normalize_profile, save_store
+from riri_splitter.profiles import DEFAULT_PROFILE, load_store, make_default_preset, normalize_profile, save_store
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
