@@ -79,7 +79,7 @@ Use `_assert_no_reparse_points_in_path(output_root, "output root")` before Split
 
 #### Failure mode
 
-For valid Python that uses exception groups, `ast.parse()` succeeds, so the syntax-error fallback is not entered. However, when `visit_body()` encounters an `ast.TryStar` statement, it does not recurse into its handler suites. Function/class declarations, nested imports-as-context, and useful sibling statement boundaries inside those suites are omitted from the semantic analysis.
+For valid Python that uses exception groups, `ast.parse()` succeeds, so the syntax-error fallback is not entered. However, when `visit_body()` encounters an `ast.TryStar` statement, it does not recurse into its handler suites. Function/class declarations and useful sibling statement boundaries inside those suites are omitted from the semantic analysis.
 
 The later partitioner can still fall back to generic line boundaries, so byte reconstruction is not inherently affected. The impact is that symbol navigation and structure-aware split quality degrade specifically inside `except*` blocks; a large handler may be cut using fallback boundaries rather than the same semantic rules applied to ordinary `except` suites.
 
@@ -88,7 +88,7 @@ The later partitioner can still fall back to generic line boundaries, so byte re
 Run under Python 3.11 or newer:
 
 ```python
-source = """\\
+source = """
 try:
     do_work()
 except* ValueError:
