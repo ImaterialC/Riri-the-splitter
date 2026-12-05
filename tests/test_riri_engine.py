@@ -23,6 +23,11 @@ class EngineWorkflowTests(unittest.TestCase):
         candidates = sorted(root.glob("0_INDEX_*.md"))
         return candidates[0] if candidates else root / "INDEX.md"
 
+    @staticmethod
+    def _write_crlf(path: Path, content: str) -> None:
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        path.write_bytes(normalized.replace("\n", "\r\n").encode("utf-8"))
+
     def test_txt_analysis_materializes_physical_lines_only_once(self) -> None:
         text = "paragraph\n\n" * 250 + "final paragraph\n"
         with patch.object(
@@ -562,7 +567,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertIn("item&#95;0", catalog_text)
             self.assertNotIn("  - Source:", extended_index)
             extended_readme = (part_dirs[0] / riri_engine.README_AI).read_text(encoding="utf-8")
-            self.assertIn(f"Open {extended_manifest['index_filename']} first.", extended_readme)
+            self.assertIn(f"Open {extended_manifest['index_filename']} first, then search", extended_readme)
             self.assertIn("machine-only integrity data", extended_readme)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
@@ -1168,17 +1173,18 @@ class EngineWorkflowTests(unittest.TestCase):
                 index_path = self._source_index_file(part_dir)
                 (part_dir / riri_engine.SYMBOL_CATALOG).unlink()
                 if extended:
-                    index_path.write_text(riri_engine._render_source_index_v2(manifest), encoding="utf-8")
-                    (part_dir / riri_engine.README_AI).write_text(
-                        riri_engine._render_ai_readme_v2(manifest), encoding="utf-8"
+                    self._write_crlf(index_path, riri_engine._render_source_index_v2(manifest))
+                    self._write_crlf(
+                        part_dir / riri_engine.README_AI,
+                        riri_engine._render_ai_readme_v2(manifest),
                     )
-                    (part_dir / riri_engine.SOURCE_MANIFEST).write_text(
+                    self._write_crlf(
+                        part_dir / riri_engine.SOURCE_MANIFEST,
                         json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
-                        encoding="utf-8",
                     )
                 else:
                     (part_dir / riri_engine.SOURCE_MANIFEST).unlink()
-                    index_path.write_text(riri_engine._render_compact_source_index_v2(manifest), encoding="utf-8")
+                    self._write_crlf(index_path, riri_engine._render_compact_source_index_v2(manifest))
                 self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
     def test_legacy_riri_integrity_sidecar_remains_readable(self) -> None:
@@ -1201,11 +1207,13 @@ class EngineWorkflowTests(unittest.TestCase):
             (part_dir / riri_engine.SOURCE_MANIFEST).unlink()
             (part_dir / riri_engine.SYMBOL_CATALOG).unlink()
             self._source_index_file(part_dir).unlink()
-            (part_dir / riri_engine.LEGACY_INDEX_MD).write_text(
-                riri_engine._render_compact_source_index_legacy(manifest), encoding="utf-8"
+            self._write_crlf(
+                part_dir / riri_engine.LEGACY_INDEX_MD,
+                riri_engine._render_compact_source_index_legacy(manifest),
             )
-            (part_dir / riri_engine.COMPACT_METADATA).write_text(
-                riri_engine._serialize_compact_metadata(manifest), encoding="utf-8"
+            self._write_crlf(
+                part_dir / riri_engine.COMPACT_METADATA,
+                riri_engine._serialize_compact_metadata(manifest),
             )
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
@@ -1237,6 +1245,17 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertIn(f"[{name}]({name})", index_text)
                 self.assertTrue((part_dir / name).is_file())
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_empty_symbol_catalog_uses_four_column_fallback_row(self) -> None:
+        catalog = riri_engine.render_symbol_catalog({
+            "source_name": "plain.txt",
+            "source_relative_path": "plain.txt",
+            "parts": [],
+            "symbols": [],
+        })
+        fallback = "| No class/function declarations | — | — | — |"
+        self.assertIn(fallback, catalog)
+        self.assertEqual(fallback.count("|"), 5)
 
     def test_symbol_catalog_keeps_primary_index_bounded_for_240_symbols(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

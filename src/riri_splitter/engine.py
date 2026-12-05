@@ -1335,7 +1335,9 @@ def _read_text_limited(path: Path, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
         payload = handle.read(max_bytes + 1)
     if len(payload) > max_bytes:
         raise RuntimeError(f"{path.name} exceeds the {max_bytes // (1024 * 1024)} MiB safety limit.")
-    return payload.decode("utf-8")
+    # Generated metadata and Markdown may use platform-specific line endings.
+    # Treat CRLF and CR as universal newlines so legacy packs verify cross-platform.
+    return payload.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _load_json(path: Path) -> Optional[dict[str, Any]]:
@@ -2920,7 +2922,7 @@ def render_symbol_catalog(manifest: dict[str, Any]) -> str:
         )
         lines.append(f"| {_markdown_cell(name)} | {_markdown_cell(kind)} | L{start}–L{end} | {links} |")
     if not rows:
-        lines.append("| No class/function declarations | — | — |")
+        lines.append("| No class/function declarations | — | — | — |")
     cross = [row for row in rows if len(row[4]) > 1]
     lines.extend(["", "## Cross-part symbols", ""])
     if cross:
