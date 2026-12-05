@@ -179,6 +179,7 @@ class RiriDashboard:
             "output": tk.StringVar(value="—"), "time": tk.StringVar(value="—"),
         }
         self.profile_buttons: list[ttk.Button] = []
+        self.default_preset_button: ttk.Button | None = None
         self.action_buttons: list[ttk.Button] = []
         self.estimate_tree: ttk.Treeview | None = None
         self.estimate_note = tk.StringVar(value="No estimate yet. Per-part values are planning estimates.")
@@ -320,9 +321,22 @@ class RiriDashboard:
             self.profile_buttons.append(button)
             self._tip(button, f"Switch to Project Profile {index + 1}. Each profile keeps its own source, output, scan options, budgets, and output format.")
 
-        # Profile selection, naming, and saving share one compact toolbar row.
-        ttk.Separator(preset_row, orient="vertical").pack(side="left", fill="y", padx=(4, 6), pady=2)
-        name_row = preset_row
+        # Default is a sixth action button, not a sixth persistent profile slot.
+        self.default_preset_button = ttk.Button(
+            preset_row, text="6 · Default", command=self._apply_default_preset,
+            style="Profile.TButton", width=12,
+        )
+        self.default_preset_button.pack(side="left", padx=(0, 3), ipadx=0)
+        self._tip(
+            self.default_preset_button,
+            "Apply Riri's built-in baseline without replacing Project 1–5. "
+            "The source path and profile name are retained. Use Save explicitly "
+            "to store the resulting settings in the currently selected project profile.",
+        )
+
+        # Naming and saving stay on their own compact row beneath the six presets.
+        name_row = ttk.Frame(box)
+        name_row.pack(fill="x", pady=(2, 0))
         ttk.Label(name_row, text="Profile name").pack(side="left", padx=(2, 6))
         self.profile_name_entry = ttk.Entry(name_row, textvariable=self.profile_name, width=18)
         self.profile_name_entry.pack(side="left")
@@ -330,9 +344,6 @@ class RiriDashboard:
         save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
         save_button.pack(side="left", padx=(5, 0))
         self._tip(save_button, "Save the active profile's current settings immediately to your user configuration folder.")
-        default_button = ttk.Button(name_row, text="Default", command=self._apply_default_preset, style="Utility.TButton")
-        default_button.pack(side="left", padx=(5, 0))
-        self._tip(default_button, "Apply the built-in baseline to the current working settings without changing any saved project profile. Use Save to store it explicitly.")
 
 
     def _build_paths(self, parent: ttk.Frame) -> None:
@@ -817,8 +828,11 @@ class RiriDashboard:
     def _update_profile_buttons(self) -> None:
         for index, button in enumerate(self.profile_buttons):
             name = str(self.profiles[index].get("name", f"Project {index + 1}"))
-            active = "  *" if index == self.active_profile else ""
+            active = "  *" if index == self.active_profile and not self.default_preset_active else ""
             button.configure(text=f"{index + 1} · {name[:10]}{active}")
+        if self.default_preset_button is not None:
+            default_active = "  *" if self.default_preset_active else ""
+            self.default_preset_button.configure(text=f"6 · Default{default_active}")
 
     def _save_profile(self) -> None:
         if not self.profile_store_writable:
@@ -866,6 +880,11 @@ class RiriDashboard:
 
     def _switch_profile(self, index: int) -> None:
         if index == self.active_profile:
+            if self.default_preset_active:
+                self.default_preset_active = False
+                self._load_profile(index)
+                self.status.set(f"Restored saved {self.profiles[index]['name']} settings.")
+                self._log(f"[PROFILE] Restored saved slot {index + 1} after discarding the temporary Default preset.")
             return
         if not self.default_preset_active:
             self.profiles[self.active_profile] = self._capture_profile()
