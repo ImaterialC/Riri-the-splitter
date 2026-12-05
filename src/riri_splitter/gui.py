@@ -827,13 +827,23 @@ class RiriDashboard:
                 self.profile_store_error + "\n\nRestore or repair the original profile file before saving.",
             )
             return
-        self.profiles[self.active_profile] = self._capture_profile()
-        self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
+        captured = self._capture_profile()
+        if self.default_preset_active:
+            # Keep the in-memory saved slot intact until the explicit save
+            # succeeds; the temporary Default preset is not a profile edit.
+            updated_profiles = list(self.profiles)
+            updated_profiles[self.active_profile] = captured
+            store = {"active_profile": self.active_profile, "profiles": updated_profiles}
+        else:
+            self.profiles[self.active_profile] = captured
+            store = {"active_profile": self.active_profile, "profiles": self.profiles}
         try:
-            path = save_store(self.store)
+            path = save_store(store)
         except OSError as exc:
             messagebox.showerror("Profile Save Error", str(exc))
             return
+        self.profiles = store["profiles"]
+        self.store = store
         self.default_preset_active = False
         self._update_profile_buttons()
         self.status.set(f"Saved {self.profiles[self.active_profile]['name']} to {path}.")
