@@ -56,17 +56,21 @@ Estimate samples up to 64 KiB per candidate file. Small files may be read in ful
 
 The selected Output is an effective parent directory. For every eligible source file, Riri creates a per-source directory named `<source-stem>_part`. Multi-file scans may group those directories under `subpart/`; the independent Use subfolder option can add a container such as `part/` above the result layout. Existing unrelated files and folders are never cleared to make room for output. If a per-source destination is occupied by a foreign folder or a modified previous result, Riri preserves it and selects a free numbered sibling (for example, `module_2_part`). A matching, intact result can still be reused from cache when it remains at a Riri-generated name. If a user renames a generated folder to a noncanonical name (for example, `misora_part2`), Riri preserves it as a separate prior result but does not adopt it as the next destination; when the canonical `misora_part` path is free, a new folder with that name is created.
 
-The output root contains an ownership marker used by safe cleanup. A multi-file scan creates a project navigation index named `0_INDEX_<project>.md` in the effective output root. Every per-source directory contains its own `0_INDEX_<source>.md` plus exact-byte source parts. The index filename sorts before the machine manifest, AI guide, and source parts. The `subpart/` container itself has no third index.
+The output root contains an ownership marker used by safe cleanup. A multi-file scan creates a project navigation index named `0_INDEX_<project>.md` in the effective output root. Every per-source directory contains its own `0_INDEX_<source>.md`, `1_MANIFEST.json`, `3_SYMBOL_CATALOG.md`, and exact-byte source parts. Extended mode also adds `2_README_AI.md` and per-part context sidecars. The `subpart/` container itself has no third index.
 
 Source part names begin with `P` and carry the original line range, for example `P01L1-60_module.py`. The numeric width follows the total part count: one digit for 1–9 parts, two for 10–99, three for 100–999, and so on. In extended-context mode, each Markdown sidecar uses the exact same basename as its paired non-Markdown source part and changes only the extension, for example `P01L1-60_module.md`. When the source part is itself Markdown, the sidecar instead appends `.context.md` to the complete part filename (for example `P01L1-60_notes.md.context.md`) to avoid overwriting the source part.
 
 ### Compact mode (default for new profiles)
 
-Compact mode keeps the per-source directory focused on its `0_INDEX_<source>.md` navigation file and source parts. The machine integrity record is embedded in the index; no separate JSON metadata sidecar is written by default. Routine AI navigation is project index (when present) → per-source index → relevant source part(s). Do not load embedded machine metadata into an AI prompt.
+Compact mode keeps the AI-facing entry point small. Each per-source directory contains `0_INDEX_<source>.md`, `1_MANIFEST.json`, `3_SYMBOL_CATALOG.md`, and exact-byte source parts. The index includes source identity, part boundaries, parser status, warnings, and a link to the catalog; it contains no full symbol table or embedded JSON. The manifest is machine-only integrity data and must not be loaded into routine AI prompts.
 
 ### Extended context mode
 
-Extended mode adds `1_MANIFEST.json`, `2_README_AI.md`, and one `.md` sidecar beside each source part, using the same basename as the paired part. The index and machine metadata sort before the optional AI guide and source parts. The manifest is used by Riri for integrity and maintenance operations; it is not a first-pass reading guide.
+Extended mode adds `2_README_AI.md` and one context sidecar beside each source part; it uses the same basename as the paired part with the extension changed to `.md`, except Markdown source parts use `.context.md`. `1_MANIFEST.json` is always present as machine-only metadata in both output modes. The primary index links each context sidecar by its exact filename.
+
+### AI navigation formats
+
+New outputs use index format 3. The compact per-source index is O(parts), not O(symbols), and has no embedded JSON. `3_SYMBOL_CATALOG.md` contains the complete declaration map and clickable cross-part links. The catalog and external `1_MANIFEST.json` are required owned artifacts in compact and extended modes; Verify, Join, cache validation, refresh, and Clean validate them. Legacy v1 output (`INDEX.md`, `manifest.json`, `README_AI.md`, and `.riri-integrity.json`) and embedded v2 compact/extended output remain readable and verifiable.
 
 The optional generated `.gitignore` is a Git convenience only. It must not overwrite an existing `.gitignore`.
 

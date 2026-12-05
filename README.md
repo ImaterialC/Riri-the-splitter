@@ -25,7 +25,7 @@ The **Default** action applies the built-in baseline to the current session with
 4. Use the rightmost **Open Folder** action to open the folder containing the first navigation index. Start with `0_INDEX_<project>.md` for a multi-file scan, or `0_INDEX_<source>.md` for a single source file. Follow its links to `P…L…_<source>` part files.
 5. Use **Clean Output** to remove unchanged Riri-generated results that are still owned by the selected output root.
 
-Compact output is the default. Optional extended context adds AI guidance sidecars. Machine integrity metadata is for Riri's maintenance operations and is not part of the normal AI reading path.
+Compact output is the default. Each source folder contains a small navigation index, a separate symbol catalog, and machine-only 1_MANIFEST.json. Extended context adds 2_README_AI.md and exact per-part context links; do not load the manifest into an AI prompt.
 
 ## Documentation
 

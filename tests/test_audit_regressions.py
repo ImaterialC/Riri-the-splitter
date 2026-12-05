@@ -869,7 +869,107 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("record_value_error", names)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_symbol_catalog_integrity_fails_closed_across_maintenance_paths(self) -> None:
+        for mutation in ("missing", "corrupt", "edited", "symlink"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "catalog_guard.py"
+                output = base / "generated"
+                source.write_text(
+                    "".join(f"def work_{index}():\n    return {index}\n\n" for index in range(24)),
+                    encoding="utf-8",
+                )
+                self.assertEqual(riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "6", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ]), 0)
+                part_dir = next(output.glob("*_part"))
+                manifest = riri_engine.load_part_manifest(part_dir)
+                catalog = part_dir / riri_engine.SYMBOL_CATALOG
+                external_target = base / "outside-catalog.md"
+                external_target.write_text("outside user data", encoding="utf-8")
+
+                if mutation == "missing":
+                    catalog.unlink()
+                elif mutation == "corrupt":
+                    catalog.write_bytes(b"\xff\xfe not utf-8")
+                elif mutation == "edited":
+                    catalog.write_text("# manually edited catalog\n", encoding="utf-8")
+                else:
+                    catalog.unlink()
+                    try:
+                        catalog.symlink_to(external_target)
+                    except (OSError, NotImplementedError):
+                        continue
+
+                verify_output = io.StringIO()
+                with contextlib.redirect_stdout(verify_output):
+                    verify_code = riri_engine.main(["verify", str(part_dir)])
+                self.assertNotEqual(verify_code, 0)
+
+                restored = base / "restored.py"
+                join_output = io.StringIO()
+                with contextlib.redirect_stdout(join_output):
+                    join_code = riri_engine.main([
+                        "join", str(part_dir), "--output", str(restored),
+                        "--allow-modified",
+                    ])
+                self.assertNotEqual(join_code, 0)
+                self.assertFalse(restored.exists())
+
+                expected_config = {
+                    key: value for key, value in manifest["config"].items()
+                    if key != "tool_version"
+                }
+                self.assertFalse(riri_engine._part_dir_cache_valid(
+                    part_dir, manifest["source_sha256"], manifest["config_signature"],
+                    expected_config=expected_config,
+                ))
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(riri_engine.main(["clean", str(output), "--yes"]), 0)
+                self.assertTrue(part_dir.is_dir(), "Clean must preserve an incomplete or manually changed catalog")
+                if mutation in {"corrupt", "edited"}:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(riri_engine.main([
+                            "clean", str(output), "--yes", "--delete-modified",
+                        ]), 0)
+                    self.assertFalse(part_dir.exists())
+                elif mutation == "symlink":
+                    self.assertEqual(external_target.read_text(encoding="utf-8"), "outside user data")
+
+    def test_v3_external_manifest_missing_or_symlink_is_never_treated_as_legacy(self) -> None:
+        for mutation in ("missing", "symlink"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "manifest_guard.py"
+                output = base / "generated"
+                source.write_text("".join(f"def task_{i}():\n    return {i}\n\n" for i in range(20)), encoding="utf-8")
+                self.assertEqual(riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "6", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ]), 0)
+                part_dir = next(output.glob("*_part"))
+                manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
+                manifest_path.unlink()
+                if mutation == "symlink":
+                    target = base / "other-manifest.json"
+                    target.write_text("{}", encoding="utf-8")
+                    try:
+                        manifest_path.symlink_to(target)
+                    except (OSError, NotImplementedError):
+                        continue
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+                    self.assertNotEqual(riri_engine.main([
+                        "join", str(part_dir), "--output", str(base / "joined.py"),
+                    ]), 0)
+                    self.assertEqual(riri_engine.main(["clean", str(output), "--yes"]), 0)
+                self.assertTrue(part_dir.is_dir())
+
 if __name__ == "__main__":
     unittest.main()
