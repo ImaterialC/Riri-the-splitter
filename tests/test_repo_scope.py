@@ -312,7 +312,6 @@ class HandoffPathTests(unittest.TestCase):
                 with self.subTest(device=device):
                     with self.assertRaises(ScopePathError):
                         resolve_handoff_root(root, f"reports/{device}.txt")
-vice}.txt")
 
     def test_handoff_rejects_windows_invalid_characters_and_trailing_dot_space(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
