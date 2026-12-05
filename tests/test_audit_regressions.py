@@ -941,7 +941,7 @@ class AuditRegressionTests(unittest.TestCase):
                     self.assertEqual(external_target.read_text(encoding="utf-8"), "outside user data")
 
     def test_v3_external_manifest_missing_or_symlink_is_never_treated_as_legacy(self) -> None:
-        for mutation in ("missing", "symlink"):
+        for mutation in ("missing", "corrupt", "symlink"):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as folder:
                 base = Path(folder)
                 source = base / "manifest_guard.py"
@@ -955,8 +955,12 @@ class AuditRegressionTests(unittest.TestCase):
                 ]), 0)
                 part_dir = next(output.glob("*_part"))
                 manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
-                manifest_path.unlink()
-                if mutation == "symlink":
+                if mutation == "missing":
+                    manifest_path.unlink()
+                elif mutation == "corrupt":
+                    manifest_path.write_text("{not valid JSON", encoding="utf-8")
+                else:
+                    manifest_path.unlink()
                     target = base / "other-manifest.json"
                     target.write_text("{}", encoding="utf-8")
                     try:
