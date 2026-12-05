@@ -18,7 +18,7 @@ from typing import Any
 
 from .extensions import SUPPORTED_EXTENSIONS
 from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
-from .profiles import PROFILE_COUNT, load_store, save_store
+from .profiles import PROFILE_COUNT, load_store, make_default_preset, save_store
 from .paths import normalize_path_text, resolve_output_path
 from .version import VERSION
 from .log import SessionLog
@@ -129,6 +129,7 @@ class RiriDashboard:
         self.profiles: list[dict[str, Any]] = []
         self.active_profile = 0
         self.profile_ready = False
+        self.default_preset_active = False
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.history = SessionLog()
         self._history_error_reported = False
@@ -329,6 +330,9 @@ class RiriDashboard:
         save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
         save_button.pack(side="left", padx=(5, 0))
         self._tip(save_button, "Save the active profile's current settings immediately to your user configuration folder.")
+        default_button = ttk.Button(name_row, text="Default", command=self._apply_default_preset, style="Utility.TButton")
+        default_button.pack(side="left", padx=(5, 0))
+        self._tip(default_button, "Apply the built-in baseline to the current working settings without changing any saved project profile. Use Save to store it explicitly.")
 
 
     def _build_paths(self, parent: ttk.Frame) -> None:
@@ -823,27 +827,57 @@ class RiriDashboard:
                 self.profile_store_error + "\n\nRestore or repair the original profile file before saving.",
             )
             return
-        self.profiles[self.active_profile] = self._capture_profile()
-        self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
+        captured = self._capture_profile()
+        if self.default_preset_active:
+            # Keep the in-memory saved slot intact until the explicit save
+            # succeeds; the temporary Default preset is not a profile edit.
+            updated_profiles = list(self.profiles)
+            updated_profiles[self.active_profile] = captured
+            store = {"active_profile": self.active_profile, "profiles": updated_profiles}
+        else:
+            self.profiles[self.active_profile] = captured
+            store = {"active_profile": self.active_profile, "profiles": self.profiles}
         try:
-            path = save_store(self.store)
+            path = save_store(store)
         except OSError as exc:
             messagebox.showerror("Profile Save Error", str(exc))
             return
+        self.profiles = store["profiles"]
+        self.store = store
+        self.default_preset_active = False
         self._update_profile_buttons()
         self.status.set(f"Saved {self.profiles[self.active_profile]['name']} to {path}.")
         self._log(f"[PROFILE] Saved slot {self.active_profile + 1}: {path}")
 
+    def _apply_default_preset(self) -> None:
+        """Apply the built-in baseline without mutating a saved profile slot."""
+        profile_name = self.profile_name.get().strip() or f"Project {self.active_profile + 1}"
+        default_profile = make_default_preset(source=self.source.get(), name=profile_name)
+        saved_profile = self.profiles[self.active_profile]
+        self.profiles[self.active_profile] = default_profile
+        try:
+            self._load_profile(self.active_profile)
+        finally:
+            self.profiles[self.active_profile] = saved_profile
+        self.default_preset_active = True
+        self._update_profile_buttons()
+        self.status.set("Default preset applied for this session. Use Save to store it in the active profile.")
+        self._log(f"[PROFILE] Applied Default preset to slot {self.active_profile + 1}; saved profile remains unchanged.")
+
     def _switch_profile(self, index: int) -> None:
         if index == self.active_profile:
             return
-        self.profiles[self.active_profile] = self._capture_profile()
-        if self.profile_store_writable:
-            try:
-                save_store({"active_profile": self.active_profile, "profiles": self.profiles})
-            except OSError as exc:
-                messagebox.showerror("Profile Save Error", str(exc))
-                return
+        if not self.default_preset_active:
+            self.profiles[self.active_profile] = self._capture_profile()
+            if self.profile_store_writable:
+                try:
+                    save_store({"active_profile": self.active_profile, "profiles": self.profiles})
+                except OSError as exc:
+                    messagebox.showerror("Profile Save Error", str(exc))
+                    return
+        else:
+            self._log(f"[PROFILE] Discarded unsaved Default preset from slot {self.active_profile + 1}; saved profile was preserved.")
+        self.default_preset_active = False
         self._load_profile(index)
         self.store = {"active_profile": index, "profiles": self.profiles}
         if self.profile_store_writable:
