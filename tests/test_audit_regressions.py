@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import io
@@ -785,9 +786,90 @@ class AuditRegressionTests(unittest.TestCase):
                 ])
 
             self.assertEqual(code, 2)
-            self.assertIn("symbolic-link/junction output root", cli_output.getvalue())
+            self.assertIn("in output root", cli_output.getvalue())
             self.assertEqual(list(outside.iterdir()), [])
             self.assertFalse((outside / riri_engine.ROOT_MARKER).exists())
 
+    def test_split_rejects_reparse_point_in_output_root_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source.py"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            real_parent = base / "real-parent"
+            real_parent.mkdir()
+            alias_parent = base / "alias-parent"
+            try:
+                if os.name == "nt":
+                    self._create_junction(alias_parent, real_parent)
+                else:
+                    alias_parent.symlink_to(real_parent, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create an ancestor directory link: {exc}")
+
+            lexical_output = alias_parent / "new-output"
+            cli_output = io.StringIO()
+            with contextlib.redirect_stdout(cli_output):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(lexical_output),
+                    "--max-lines", "3", "--max-bytes", "1024",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0",
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("output root", cli_output.getvalue())
+            self.assertFalse((real_parent / "new-output").exists())
+
+    def test_clean_rejects_reparse_point_in_output_root_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source.py"
+            output = base / "real-parent" / "output"
+            output.parent.mkdir(parents=True)
+            part_dir = self._split(source, output)
+            original_part = next(part_dir.glob("P*"))
+            original_bytes = original_part.read_bytes()
+
+            alias_parent = base / "alias-parent"
+            try:
+                if os.name == "nt":
+                    self._create_junction(alias_parent, output.parent)
+                else:
+                    alias_parent.symlink_to(output.parent, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Could not create an ancestor directory link: {exc}")
+
+            cli_output = io.StringIO()
+            with contextlib.redirect_stdout(cli_output):
+                code = riri_engine.main(["clean", str(alias_parent / "output")])
+
+            self.assertEqual(code, 2)
+            self.assertIn("output root", cli_output.getvalue())
+            self.assertTrue(part_dir.is_dir())
+            self.assertEqual(original_part.read_bytes(), original_bytes)
+
+    @unittest.skipUnless(hasattr(ast, "TryStar"), "ast.TryStar requires Python 3.11+")
+    def test_python_ast_visits_except_star_handler_suites(self) -> None:
+        source = (
+            "try:\n"
+            "    do_work()\n"
+            "except* ValueError:\n"
+            "    def handle_value_error():\n"
+            "        return 1\n"
+            "\n"
+            "    def record_value_error():\n"
+            "        return 2\n"
+        )
+        analysis = riri_engine.analyse_python(source)
+        names = {symbol.name for symbol in analysis.symbols}
+        self.assertIn("handle_value_error", names)
+        self.assertIn("record_value_error", names)
+
+
+if __name__ == "__main__":
+    unittest.main()
 if __name__ == "__main__":
     unittest.main()
