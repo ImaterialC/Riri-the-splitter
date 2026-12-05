@@ -12,6 +12,34 @@ from riri_splitter.profiles import DEFAULT_PROFILE, load_store, normalize_profil
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
+    def test_default_preset_is_fresh_baseline_and_preserves_source_and_name(self) -> None:
+        source = str(Path("project") / "src")
+        preset = make_default_preset(source=source, name="My project")
+
+        self.assertEqual(preset["source"], source)
+        self.assertEqual(preset["name"], "My project")
+        self.assertEqual(preset["output"], "")
+        self.assertTrue(preset["output_is_auto"])
+        self.assertTrue(preset["include_subfolders"])
+        self.assertTrue(preset["filter_extensions"])
+        self.assertFalse(preset["extended_context"])
+        self.assertFalse(preset["include_sensitive"])
+        self.assertFalse(preset["force"])
+        self.assertFalse(preset["create_gitignore"])
+        self.assertEqual(preset["strategy"], "max_budget")
+        self.assertEqual(preset["max_lines"], DEFAULT_PROFILE["max_lines"])
+
+    def test_default_preset_does_not_mutate_default_profile_or_other_instances(self) -> None:
+        first = make_default_preset(source="one", name="One")
+        first["name"] = "Changed"
+        second = make_default_preset(source="two", name="Two")
+
+        self.assertEqual(second["name"], "Two")
+        self.assertEqual(second["source"], "two")
+        self.assertEqual(DEFAULT_PROFILE["name"], "Project")
+        self.assertEqual(DEFAULT_PROFILE["source"], "")
+
+
     def test_new_profiles_default_to_compact_low_context(self) -> None:
         profile = normalize_profile({}, 1)
         self.assertFalse(profile["extended_context"])
