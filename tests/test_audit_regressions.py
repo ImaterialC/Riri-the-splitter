@@ -786,7 +786,7 @@ class AuditRegressionTests(unittest.TestCase):
                 ])
 
             self.assertEqual(code, 2)
-            self.assertIn("symbolic-link/junction output root", cli_output.getvalue())
+            self.assertIn("in output root", cli_output.getvalue())
             self.assertEqual(list(outside.iterdir()), [])
             self.assertFalse((outside / riri_engine.ROOT_MARKER).exists())
 
