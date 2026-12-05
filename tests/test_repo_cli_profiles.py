@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from riri_splitter import engine
+from riri_splitter.repo_scope import MANUAL_NON_GIT_NOTICE
+
+
+class RepositoryCliPreflightTests(unittest.TestCase):
+    @staticmethod
+    def _run(*args: object) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = engine.main([str(arg) for arg in args])
+        return code, output.getvalue()
+
+    @staticmethod
+    def _snapshot(root: Path) -> tuple[str, ...]:
+        return tuple(sorted(item.relative_to(root).as_posix() for item in root.rglob("*")))
+
+    @staticmethod
+    def _make_git_repo(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".git").mkdir()
+        return root
+
+    def test_split_parser_repo_flags_are_safe_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            args = engine.build_parser().parse_args(["split", folder])
+        self.assertIs(args.repo_mode, False)
+        self.assertIsNone(args.repo_handoff_dir)
+        self.assertIs(args.include_untracked, False)
+        self.assertIs(args.use_repo_root, False)
+        self.assertIs(args.manual_repo_root, False)
+
+    def test_conflicting_and_repo_only_flags_fail_closed_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            source_file = root / "module.py"
+            source_file.write_text("print('safe')\n", encoding="utf-8")
+            cases = (
+                ("repo-mode + create-gitignore", ("--repo-mode", "--create-gitignore", "--dry-run")),
+                ("repo-mode + output", ("--repo-mode", "--output", str(root / "external"), "--dry-run")),
+                ("handoff-dir without repo-mode", ("--repo-handoff-dir", "handoff")),
+                ("include-untracked without repo-mode", ("--include-untracked",)),
+                ("use-repo-root without repo-mode", ("--use-repo-root",)),
+                ("manual-repo-root without repo-mode", ("--manual-repo-root",)),
+                ("single-file target", ("--repo-mode", "--dry-run")),
+            )
+            for label, flags in cases:
+                with self.subTest(case=label):
+                    before = self._snapshot(root)
+                    target = source_file if label == "single-file target" else root
+                    code, output = self._run("split", target, *flags)
+                    self.assertEqual(code, 2, output)
+                    self.assertEqual(self._snapshot(root), before)
+
+    def test_invalid_git_marker_bare_repo_and_git_metadata_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            invalid = parent / "invalid-marker"
+            invalid.mkdir()
+            (invalid / ".git").write_text("not a gitdir pointer\n", encoding="utf-8")
+            bare = parent / "bare"
+            bare.mkdir()
+            (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (bare / "objects").mkdir()
+            (bare / "refs").mkdir()
+            repo = self._make_git_repo(parent / "repo")
+            metadata = repo / ".git" / "objects"
+            metadata.mkdir()
+            cases = ((invalid, "invalid_marker"), (bare, "bare_repository"), (metadata, "inside_git_metadata"))
+            for target, expected_status in cases:
+                with self.subTest(status=expected_status):
+                    before = self._snapshot(parent)
+                    code, output = self._run("split", target, "--repo-mode", "--dry-run")
+                    self.assertEqual(code, 2, output)
+                    self.assertIn(expected_status, output)
+                    self.assertEqual(self._snapshot(parent), before)
+
+    def test_symlinked_target_is_rejected_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            real_repo = self._make_git_repo(parent / "real-repo")
+            link = parent / "linked-repo"
+            try:
+                link.symlink_to(real_repo, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            before = self._snapshot(parent)
+            code, output = self._run("split", link, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("reparse_point", output)
+            self.assertEqual(self._snapshot(parent), before)
+
+    def test_invalid_handoff_paths_and_case_collisions_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "Existing-Handoff").mkdir()
+            unsafe = (
+                "../escape",
+                chr(92) * 2 + "server" + chr(92) + "share",
+                "CON",
+                ".git/child",
+                "existing-handoff",
+            )
+            for handoff in unsafe:
+                with self.subTest(handoff=handoff):
+                    before = self._snapshot(root)
+                    code, output = self._run(
+                        "split", root, "--repo-mode", "--dry-run",
+                        "--repo-handoff-dir", handoff,
+                    )
+                    self.assertEqual(code, 2, output)
+                    self.assertIn("unsafe scope", output)
+                    self.assertEqual(self._snapshot(root), before)
+
+    def test_handoff_path_reparse_escape_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            root = self._make_git_repo(parent / "repo")
+            outside = parent / "outside"
+            outside.mkdir()
+            link = root / "redirect"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            before = self._snapshot(parent)
+            code, output = self._run(
+                "split", root, "--repo-mode", "--dry-run",
+                "--repo-handoff-dir", "redirect/handoff",
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("unsafe scope", output)
+            self.assertEqual(self._snapshot(parent), before)
+
+    def test_not_found_requires_explicit_manual_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "plain-project"
+            root.mkdir()
+            before = self._snapshot(root)
+            code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("--manual-repo-root", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_walk_limit_detection_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            detection = SimpleNamespace(status="walk_limit", diagnostic="bounded walk reached its limit")
+            before = self._snapshot(root)
+            with mock.patch("riri_splitter.engine.detect_repository_root", return_value=detection):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("walk_limit", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_valid_git_root_nested_scope_and_explicit_root_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            nested = root / "src" / "component"
+            nested.mkdir(parents=True)
+            canonical_root = root.resolve()
+            canonical_nested = nested.resolve()
+            before = self._snapshot(root)
+
+            code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
+            self.assertIn(f"[REPO] handoff_root={canonical_root / 'riri-ai-handoff'}", output)
+            self.assertIn("[REPO] is_git_repo=true", output)
+            self.assertIn("[REPO] include_untracked=false", output)
+            self.assertIn("[REPO] create_gitignore=False", output)
+
+            code, output = self._run("split", nested, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_nested}", output)
+            self.assertNotEqual(root, nested)
+
+            code, output = self._run(
+                "split", nested, "--repo-mode", "--dry-run", "--use-repo-root",
+            )
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_manual_non_git_root_emits_notice_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "manual-project"
+            root.mkdir()
+            canonical_root = root.resolve()
+            before = self._snapshot(root)
+            code, output = self._run(
+                "split", root, "--repo-mode", "--dry-run", "--manual-repo-root",
+            )
+            self.assertEqual(code, 0, output)
+            self.assertIn(MANUAL_NON_GIT_NOTICE, output)
+            self.assertIn("[REPO] is_git_repo=false", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_without_dry_run_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            before = self._snapshot(root)
+            code, output = self._run("split", root, "--repo-mode")
+            self.assertEqual(code, 2, output)
+            self.assertIn("staged behind Gates 3–5", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_non_repository_mode_stdout_matches_golden_legacy_snapshot(self) -> None:
+        fixed_time = "2026-01-01 00:00:00"
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "input"
+            target.mkdir()
+            source = target / "sample.py"
+            source.write_text("print('hello')\n", encoding="utf-8")
+            resolved_target = target.resolve()
+            args = engine.build_parser().parse_args(["split", str(target), "--dry-run"])
+            self.assertIs(args.repo_mode, False)
+            capture = io.StringIO()
+            with (
+                mock.patch.object(engine, "timestamp_now", return_value=fixed_time),
+                mock.patch.object(engine.time, "perf_counter", return_value=5.0),
+                mock.patch.object(engine, "collect_targets", return_value=([source], target)),
+                contextlib.redirect_stdout(capture),
+            ):
+                code = engine.main(["split", str(target), "--dry-run"])
+            expected = (
+                f"[{fixed_time}] [SPLIT] Split started\n"
+                f"[{fixed_time}] [CONFIG] Configuration: Maximum budgets; output=Extended AI context; "
+                f"budgets=600 lines / 64.00 KB / ~9,000 estimated tokens; neighbor context=0 lines; "
+                f"source root={resolved_target}; output root={resolved_target.parent}\n"
+                f"[{fixed_time}] [SCAN] Starting target scan: input\n"
+                f"[{fixed_time}] [SCAN] Scan complete: 1 candidate file(s).\n"
+                f"[{fixed_time}] [SOURCES] Sources (1):\n"
+                f"[{fixed_time}] [SOURCE] sample.py\n"
+                f"[{fixed_time}] [RESULT] Dry run complete in 00:00.000; no files were written.\n"
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(capture.getvalue(), expected)
+            self.assertEqual(tuple(sorted(p.name for p in resolved_target.iterdir())), ("sample.py",))
+
+
+if __name__ == "__main__":
+    unittest.main()
