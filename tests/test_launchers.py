@@ -5,11 +5,30 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from riri_splitter.bootstrap import STARTUP_MESSAGES, choose_startup_message
 
 
 def _quote_windows_argument(value: str) -> str:
     # Matches the quoting helper in run_gui.vbs for valid Windows paths.
     return '"' + value.replace('"', '""') + '"'
+
+
+class StartupMessageTests(unittest.TestCase):
+    def test_startup_message_pool_is_local_unique_and_compact(self) -> None:
+        self.assertGreaterEqual(len(STARTUP_MESSAGES), 20)
+        self.assertEqual(len(STARTUP_MESSAGES), len(set(STARTUP_MESSAGES)))
+        self.assertTrue(all(message.startswith("Riri ") for message in STARTUP_MESSAGES))
+        self.assertLessEqual(max(map(len, STARTUP_MESSAGES)), 75)
+        self.assertIn("Riri greets Quria...", STARTUP_MESSAGES)
+        self.assertIn("Riri is brewing tea...", STARTUP_MESSAGES)
+
+    def test_startup_message_uses_one_random_choice_from_the_local_pool(self) -> None:
+        expected = STARTUP_MESSAGES[0]
+        with mock.patch("riri_splitter.bootstrap.random.choice", return_value=expected) as chooser:
+            self.assertEqual(choose_startup_message(), expected)
+        chooser.assert_called_once_with(STARTUP_MESSAGES)
 
 
 class WindowsLauncherTests(unittest.TestCase):
