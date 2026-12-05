@@ -153,21 +153,21 @@ The repository is expected to become temporarily “dirty” after generation. T
 
 ## 7. Default preset status — implemented separately
 
-The discoverable **Default** action is no longer an open item in this Repository Mode proposal. It was implemented in [PR #44](https://github.com/ImaterialC/Riri-the-splitter/pull/44) and merged into main.
+The discoverable **Default** action is outside the scope of this Repository Mode proposal. Its non-destructive behavior was implemented in [PR #44](https://github.com/ImaterialC/Riri-the-splitter/pull/44); [PR #47](https://github.com/ImaterialC/Riri-the-splitter/pull/47) places it in the sixth preset-button position.
 
 The shipped behavior:
-- provides a visible Default action separate from the five saved project-profile slots;
+- provides **6 · Default** as the sixth button in the same preset row as Project 1–5;
 - applies the canonical `DEFAULT_PROFILE` baseline while retaining the current source path and profile name;
 - treats the preset as transient until the user explicitly presses Save;
 - preserves the saved profile when the user switches away from an unsaved Default preset;
 - does not require a profile-store schema migration.
 
-Repository Mode should reuse this existing preset mechanism rather than introduce a second competing Default control. Any future task-specific presets (Repository Overview, Documentation, Codebase Audit) should be designed separately and must preserve the same non-destructive profile semantics.
+Repository Mode must reuse this existing sixth-button preset mechanism rather than introduce a second competing Default control. Any future task-specific presets (Repository Overview, Documentation, Codebase Audit) should be designed separately and must preserve the same non-destructive profile semantics.
 
 ## 8. Proposed implementation sequence
 
 1. **Detection and scope contract:** implement .git marker detection (directory or file), selected-root semantics, nested-repository boundaries, and pure path tests.
-2. **Repository UX:** add the Repository toggle; show root, output folder, and scan policy. Reuse the already-shipped Default action from PR #44.
+2. **Repository UX:** add the Repository toggle; show root, output folder, and scan policy. Do not bundle the separately shipped Default preset into this feature.
 3. **Repository inventory:** add bounded traversal, project classification, exclusion reasons, monolith candidates, and deterministic prioritization while preserving non-repository behavior.
 4. **Tracked output contract:** add repository-relative handoff folder, ignore-visibility diagnostics, ownership manifest, collision protection, staging and atomic publication. Do not change Git index or automatically stage/commit/push.
 5. **AI audit handoff:** generate overview, manifest, exclusions, ordered parts, and README_FOR_AI_AUDIT.md with provenance and reading guidance.
