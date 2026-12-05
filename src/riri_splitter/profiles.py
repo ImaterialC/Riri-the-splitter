@@ -84,6 +84,19 @@ def config_path() -> Path:
     return base / "RiriSplitter" / "profiles.json"
 
 
+def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str, Any]:
+    """Return a fresh baseline preset while retaining the caller's source/name.
+
+    The result is intentionally separate from the five persisted project
+    profiles. Applying it in the GUI is transient until the user explicitly
+    saves the current settings to a profile.
+    """
+    return normalize_profile(
+        {**DEFAULT_PROFILE, "source": normalize_path_text(source), "name": name},
+        1,
+    )
+
+
 def default_profiles() -> list[dict[str, Any]]:
     return [
         {**DEFAULT_PROFILE, "name": f"Project {index}"}

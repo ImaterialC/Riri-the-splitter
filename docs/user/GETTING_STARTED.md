@@ -27,6 +27,9 @@ Use **Estimate** before a large split. It reports eligible files, likely part co
 
 ## 4. Generate and navigate
 
+Use **Default** in the Projects toolbar to apply Riri's built-in baseline to the current working settings while keeping the selected source and current profile name. This is a temporary preset: it does not overwrite any of the five saved project profiles. Use the Save button only when you explicitly want to store the resulting settings in the active profile. Switching away from an unsaved Default preset discards that temporary configuration and restores the selected saved profile.
+
+
 Choose **Split Now**. The activity tab reports progress and phase timing. The rightmost **Open Folder** action opens the folder containing the navigation index: for one source file it opens that file's part folder; for a multi-file scan it opens the effective output folder (including the selected Use subfolder). Start with the project-level `0_INDEX_<project>.md` when present, then open the relevant per-source `0_INDEX_<source>.md` and follow its links. Source parts use compact sortable names such as `P01L1-60_name.py`; the part number width grows with the total part count. Extended mode places `1_MANIFEST.json` and `2_README_AI.md` after the index and before the part files.
 
 Compact mode keeps output focused on source parts and navigation. Enable **Generate extended AI context (V4)** in the profile settings only when the additional per-part context notes and AI guide are useful.

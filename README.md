@@ -16,6 +16,9 @@ To create a desktop shortcut with the Riri icon, double-click `Create Riri Short
 
 ## Typical workflow
 
+The **Default** action applies the built-in baseline to the current session without replacing any of the five saved project profiles. Use the adjacent Save control to explicitly store those settings in the active profile.
+
+
 1. Select a source file or project folder and an output parent folder.
 2. Run **Estimate** to review approximate file, part, size, token, and time projections.
 3. Optionally use **Dry Run** from the command line to preview file selection and destination without writing output; it is not required for normal use. Then choose **Split Now**.

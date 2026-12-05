@@ -556,7 +556,10 @@ def analyse_python(text: str) -> Analysis:
                             block_name = f"{type(node).__name__.lower()}@L{start}:{label}"
                             scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
                             visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
-                elif isinstance(node, ast.Try):
+                elif isinstance(node, ast.Try) or (
+                    getattr(ast, "TryStar", None) is not None
+                    and isinstance(node, getattr(ast, "TryStar"))
+                ):
                     suites = [("try", node.body), ("else", node.orelse), ("finally", node.finalbody)]
                     suites.extend((f"except@L{getattr(h, 'lineno', start)}", h.body) for h in node.handlers)
                     for label, suite in suites:
@@ -1374,6 +1377,8 @@ def _ensure_output_root(root: Path) -> None:
     Riri-owned part directories. A conflicting ownership-marker filename is
     never overwritten.
     """
+    # Reject links in every existing component, not only the final directory.
+    _assert_no_reparse_points_in_path(root, "output root")
     # Keep the lexical path so a selected symlink/junction is not silently followed.
     if root.is_symlink() or _is_junction(root):
         raise RuntimeError(f"Refusing a symbolic-link/junction output root: {root}")
@@ -3265,6 +3270,12 @@ def cmd_split(args: argparse.Namespace) -> int:
         _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
         return 2
     output_root = Path(args.output).expanduser().absolute() if args.output else target.parent
+    try:
+        _assert_no_reparse_points_in_path(output_root, "output root")
+    except RuntimeError as exc:
+        _emit(f"Refusing unsafe output path: {exc}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
 
     def rollback_staged_purge() -> None:
         nonlocal purge_rolled_back
@@ -4171,6 +4182,11 @@ def cmd_join(args: argparse.Namespace) -> int:
 
 def cmd_clean(args: argparse.Namespace) -> int:
     requested_root = Path(args.output_root).expanduser()
+    try:
+        _assert_no_reparse_points_in_path(requested_root, "output root")
+    except RuntimeError as exc:
+        print(f"[ERROR] Refusing to clean unsafe output path: {exc}")
+        return 2
     if requested_root.is_symlink() or _is_junction(requested_root):
         print(f"[ERROR] Refusing to clean a symbolic-link/junction output root: {requested_root}")
         return 2
