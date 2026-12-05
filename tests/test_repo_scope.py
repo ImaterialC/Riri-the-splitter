@@ -33,6 +33,14 @@ from riri_splitter.repo_scope import (  # noqa: E402
 )
 
 
+def _assert_same_path(test_case: unittest.TestCase, actual: Path, expected: Path) -> None:
+    """Compare filesystem identity, including Windows 8.3/long-name aliases."""
+    test_case.assertTrue(
+        os.path.samefile(actual, expected),
+        f"Paths do not identify the same filesystem object: {actual!s} != {expected!s}",
+    )
+
+
 def _make_repo(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / ".git").mkdir()
@@ -57,16 +65,19 @@ class RepositoryDetectionTests(unittest.TestCase):
             self.assertIsInstance(at_root, RepoDetectionResult)
             self.assertTrue(at_root.is_git_repo)
             self.assertEqual(at_root.status, "detected")
-            self.assertEqual(at_root.repository_root, root.resolve())
-            self.assertEqual(at_root.scan_scope, root.resolve())
-            self.assertEqual(at_root.handoff_root, root.resolve() / DEFAULT_HANDOFF_REL)
+            _assert_same_path(self, at_root.repository_root, root)
+            _assert_same_path(self, at_root.scan_scope, root)
+            self.assertEqual(at_root.handoff_root.name, DEFAULT_HANDOFF_REL)
+            _assert_same_path(self, at_root.handoff_root.parent, root)
 
             from_nested = detect_repository_root(nested)
             self.assertTrue(from_nested.is_git_repo)
-            self.assertEqual(from_nested.repository_root, root.resolve())
-            self.assertEqual(from_nested.scan_scope, nested.resolve())
+            _assert_same_path(self, from_nested.repository_root, root)
+            _assert_same_path(self, from_nested.scan_scope, nested)
             self.assertNotEqual(from_nested.scan_scope, from_nested.repository_root)
-            self.assertEqual(from_nested.to_scope().handoff_root, root.resolve() / DEFAULT_HANDOFF_REL)
+            nested_scope_handoff = from_nested.to_scope().handoff_root
+            self.assertEqual(nested_scope_handoff.name, DEFAULT_HANDOFF_REL)
+            _assert_same_path(self, nested_scope_handoff.parent, root)
 
     def test_valid_git_file_relative_and_absolute_local_targets(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -78,7 +89,7 @@ class RepositoryDetectionTests(unittest.TestCase):
             (relative_root / ".git").write_text("gitdir: ../metadata-relative\n", encoding="utf-8")
             relative_result = detect_repository_root(relative_root)
             self.assertTrue(relative_result.is_git_repo)
-            self.assertEqual(relative_result.repository_root, relative_root.resolve())
+            _assert_same_path(self, relative_result.repository_root, relative_root)
 
             absolute_root = base / "absolute-worktree"
             absolute_root.mkdir()
@@ -87,7 +98,7 @@ class RepositoryDetectionTests(unittest.TestCase):
             (absolute_root / ".git").write_text(f"gitdir: {absolute_metadata}\n", encoding="utf-8")
             absolute_result = detect_repository_root(absolute_root)
             self.assertTrue(absolute_result.is_git_repo)
-            self.assertEqual(absolute_result.repository_root, absolute_root.resolve())
+            _assert_same_path(self, absolute_result.repository_root, absolute_root)
 
             submodule_root = base / "outer" / "submodule"
             submodule_root.mkdir(parents=True)
@@ -197,8 +208,8 @@ class RepositoryDetectionTests(unittest.TestCase):
             selected.mkdir()
 
             result = detect_repository_root(selected)
-            self.assertEqual(result.repository_root, child.resolve())
-            self.assertEqual(result.scan_scope, selected.resolve())
+            _assert_same_path(self, result.repository_root, child)
+            _assert_same_path(self, result.scan_scope, selected)
             self.assertTrue(is_nested_repo_boundary(child, outer))
             self.assertFalse(is_nested_repo_boundary(child / "src", outer))
             self.assertFalse(is_nested_repo_boundary(outer, outer))
@@ -247,13 +258,14 @@ class RepositoryScopeTests(unittest.TestCase):
             self.assertIsInstance(scope, RepositoryScope)
             self.assertFalse(scope.is_git_repo)
             self.assertIn("Git tracking and ignore visibility cannot be inferred", scope.notice)
-            self.assertEqual(scope.repository_root, root.resolve())
-            self.assertEqual(scope.scan_scope, nested.resolve())
-            self.assertEqual(scope.handoff_root, root.resolve() / DEFAULT_HANDOFF_REL)
+            _assert_same_path(self, scope.repository_root, root)
+            _assert_same_path(self, scope.scan_scope, nested)
+            self.assertEqual(scope.handoff_root.name, DEFAULT_HANDOFF_REL)
+            _assert_same_path(self, scope.handoff_root.parent, root)
 
             promoted = promote_scan_scope_to_repository_root(scope)
             self.assertEqual(promoted.scan_scope, promoted.repository_root)
-            self.assertEqual(scope.scan_scope, nested.resolve())  # immutable original
+            _assert_same_path(self, scope.scan_scope, nested)  # immutable original
 
     def test_manual_scope_rejects_scan_scope_outside_project_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -273,9 +285,11 @@ class HandoffPathTests(unittest.TestCase):
             root.mkdir()
             default = resolve_handoff_root(root)
             nested = resolve_handoff_root(root, "audit/handoff")
-            self.assertEqual(default, root.resolve() / "riri-ai-handoff")
-            self.assertEqual(nested, root.resolve() / "audit" / "handoff")
-            self.assertTrue(default.is_relative_to(root.resolve()))
+            self.assertEqual(default.name, "riri-ai-handoff")
+            _assert_same_path(self, default.parent, root)
+            self.assertEqual(nested.name, "handoff")
+            self.assertEqual(nested.parent.name, "audit")
+            _assert_same_path(self, nested.parent.parent, root)
 
     def test_handoff_rejects_empty_absolute_drive_unc_traversal_and_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -349,7 +363,8 @@ class HandoffPathTests(unittest.TestCase):
             root = Path(temporary)
             (root / "Riri-AI-Handoff").mkdir()
             collision = find_case_insensitive_collision(root, "riri-ai-handoff")
-            self.assertEqual(collision, root / "Riri-AI-Handoff")
+            self.assertEqual(collision.name, "Riri-AI-Handoff")
+            _assert_same_path(self, collision, root / "Riri-AI-Handoff")
             self.assertTrue(has_case_insensitive_collision(root, "riri-ai-handoff"))
             with self.assertRaises(ScopePathError):
                 resolve_handoff_root(root, "riri-ai-handoff")
@@ -359,7 +374,7 @@ class HandoffPathTests(unittest.TestCase):
             root = Path(temporary)
             existing = root / DEFAULT_HANDOFF_REL
             existing.mkdir()
-            self.assertEqual(resolve_handoff_root(root), existing.resolve())
+            _assert_same_path(self, resolve_handoff_root(root), existing)
 
 
 class RelativePathAndIdTests(unittest.TestCase):
