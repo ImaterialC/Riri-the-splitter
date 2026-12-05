@@ -403,7 +403,7 @@ class RelativePathAndIdTests(unittest.TestCase):
         self.assertLessEqual(len(upper), MAX_STABLE_SOURCE_ID_LENGTH)
 
     def test_stable_ids_sanitize_invalid_characters_and_reserved_names(self) -> None:
-        cases = ("CON", "src/NUL.txt", "src/bad:name.py", "\u6df1\u3044/\u30d1\u30b9/\u30d5\u30a1\u30a4\u30eb.py")
+        cases = ("CON", "CON.txt", "NUL.py", "COM1.json", "src/NUL.txt", "src/bad:name.py", "\u6df1\u3044/\u30d1\u30b9/\u30d5\u30a1\u30a4\u30eb.py")
         for source in cases:
             with self.subTest(source=source):
                 stable_id = make_stable_source_id(source)

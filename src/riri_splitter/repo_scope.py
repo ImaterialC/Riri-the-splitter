@@ -27,6 +27,13 @@ MANUAL_NON_GIT_NOTICE = (
     "cannot be inferred because no validated Git working-tree marker was detected."
 )
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"com{number}" for number in range(1, 10)),
+    *(f"lpt{number}" for number in range(1, 10)),
+    "com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³",
+})
+
 _STATUS_DETECTED = "detected"
 _STATUS_NOT_FOUND = "not_found"
 _STATUS_INVALID_MARKER = "invalid_marker"
@@ -175,7 +182,7 @@ def _validate_gitdir_pointer(marker_file: Path, working_tree: Path) -> tuple[boo
             return False, "The .git marker file exceeds the 4096-byte limit."
         with os.fdopen(fd, "rb") as stream:
             fd = None
-            payload = stream.read(MAX_GIT_FILE_BYTES)
+            payload = stream.read(MAX_GIT_FILE_BYTES + 1)
             if os.fstat(stream.fileno()).st_size > MAX_GIT_FILE_BYTES:
                 return False, "The .git marker file exceeds the 4096-byte limit."
     except OSError:
@@ -432,19 +439,13 @@ def _validate_repo_relative_parts(value: PathLike, *, label: str) -> tuple[str, 
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise ScopePathError(f"{label} must not contain empty, dot, or traversal components")
 
-    reserved = {
-        "con", "prn", "aux", "nul", "conin$", "conout$",
-        *(f"com{number}" for number in range(1, 10)),
-        *(f"lpt{number}" for number in range(1, 10)),
-        "com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³",
-    }
     for part in parts:
         if part.endswith((" ", ".")):
             raise ScopePathError(f"{label} components must not end in a space or dot")
         if any(char in part for char in '<>:"|?*'):
             raise ScopePathError(f"{label} contains a Windows-invalid path character")
         windows_name = part.split(".", 1)[0].rstrip(" .").casefold()
-        if windows_name in reserved:
+        if windows_name in _WINDOWS_RESERVED_NAMES:
             raise ScopePathError(f"{label} contains a reserved Windows device name")
         if part.casefold().rstrip(" .") == ".git":
             raise ScopePathError(f"{label} must not target .git metadata")
@@ -596,8 +597,9 @@ def make_stable_source_id(
     suffix = "--" + digest
     prefix_length = bounded_length - len(suffix)
     prefix = slug[:prefix_length].rstrip(" ._-_") or "source"
+    if prefix.split(".", 1)[0].rstrip(" .").casefold() in _WINDOWS_RESERVED_NAMES:
+        prefix = ("file_" + prefix)[:prefix_length].rstrip(" ._-_") or "file"
     stable_id = prefix + suffix
-    # Suffixing also prevents exact Windows device-name matches (e.g. CON).
     return stable_id[:bounded_length]
 
 
