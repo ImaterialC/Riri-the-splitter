@@ -459,8 +459,8 @@ class RiriDashboard:
             except (OSError, tk.TclError):
                 self._icon_photo = None
         self.root.title(f"Riri Splitter {VERSION}")
-        self.root.geometry("760x460")
-        self.root.minsize(700, 430)
+        self.root.geometry("760x510")
+        self.root.minsize(700, 480)
         self.startup_paths = list(startup_paths or [])
         self.startup_started = startup_started
         # Replace the already-painted bootstrap surface with a lightweight shell.
@@ -764,50 +764,30 @@ class RiriDashboard:
         self._update_output_subfolder_state()
 
 
-        repo_box = ttk.LabelFrame(box, text="Repository Mode", padding=3)
-        repo_box.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(4, 1))
-        repo_box.columnconfigure(1, weight=1)
+        repo_row = ttk.Frame(box)
+        repo_row.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(2, 0))
+        repo_row.columnconfigure(1, weight=1)
         self.repo_mode_check = ttk.Checkbutton(
-            repo_box, text="Enable Repository Mode", variable=self.repo_mode,
+            repo_row, text="Repository Mode", variable=self.repo_mode,
             command=self._repo_mode_changed,
         )
-        self.repo_mode_check.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=1)
+        self.repo_mode_check.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=0)
         self._tip(
             self.repo_mode_check,
             "Opt in to a validated repository-relative handoff. Detection only suggests this mode; it never enables it automatically.",
         )
-        ttk.Label(repo_box, text="Handoff folder").grid(row=0, column=1, sticky="e", padx=(0, 5))
-        self.repo_handoff_dir_entry = ttk.Entry(
-            repo_box, textvariable=self.repo_handoff_dir, width=24,
+        self.repo_compact_banner = tk.StringVar(
+            value="Select a folder to check for a Git repository."
         )
-        self.repo_handoff_dir_entry.grid(row=0, column=2, sticky="ew", pady=1)
+        self.repo_compact_banner_label = ttk.Label(
+            repo_row, textvariable=self.repo_compact_banner, width=68,
+            anchor="w", foreground="#555555",
+        )
+        self.repo_compact_banner_label.grid(row=0, column=1, sticky="ew")
         self._tip(
-            self.repo_handoff_dir_entry,
-            "Repository-relative destination for the generated handoff. Unsafe paths are rejected during background scope validation.",
+            self.repo_compact_banner_label,
+            "Repository detection and active/blocked status. Open the Repository tab for full paths and handoff settings.",
         )
-        self.repo_banner = tk.StringVar(value="Repository detection runs for folder sources.")
-        self.repo_banner_label = ttk.Label(
-            repo_box, textvariable=self.repo_banner, wraplength=690,
-            justify="left", foreground="#555555",
-        )
-        self.repo_banner_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 3))
-        self.repo_repository_root = tk.StringVar(value="—")
-        self.repo_scan_scope = tk.StringVar(value="—")
-        self.repo_handoff_root = tk.StringVar(value="—")
-        for row, (label, variable) in enumerate((
-            ("Repository root", self.repo_repository_root),
-            ("Scan scope", self.repo_scan_scope),
-            ("Handoff root", self.repo_handoff_root),
-        ), start=2):
-            ttk.Label(repo_box, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
-            path_label = ttk.Label(repo_box, textvariable=variable, foreground="#555555")
-            path_label.grid(row=row, column=1, columnspan=2, sticky="ew")
-            self._tip(path_label, "Read-only path derived from the current source selection. These runtime paths are never saved in project profiles.")
-        self.repo_use_root_button = ttk.Button(
-            repo_box, text="Use repository root", command=self._use_repository_root,
-        )
-        self.repo_use_root_button.grid(row=5, column=0, sticky="w", pady=(3, 0))
-        self.repo_use_root_button.configure(state="disabled")
 
 
     def _build_settings(self, parent: ttk.Frame) -> None:
@@ -817,12 +797,77 @@ class RiriDashboard:
 
         split = ttk.Frame(settings, padding=4)
         options = ttk.Frame(settings, padding=4)
+        repository = ttk.Frame(settings, padding=4)
         self.split_panel = split
         self.options_panel = options
+        self.repo_settings_tab = repository
         settings.add(split, text="Split")
         settings.add(options, text="Options")
+        settings.add(repository, text="Repository")
         settings.bind("<<NotebookTabChanged>>", self._fit_settings_tab, add="+")
         self.root.after_idle(self._fit_settings_tab)
+
+        repository.columnconfigure(1, weight=1)
+        ttk.Label(repository, text="Handoff folder").grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=2,
+        )
+        self.repo_handoff_dir_entry = ttk.Entry(
+            repository, textvariable=self.repo_handoff_dir, width=36,
+        )
+        self.repo_handoff_dir_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        self._tip(
+            self.repo_handoff_dir_entry,
+            "Repository-relative destination for the generated handoff. Unsafe paths are rejected during background scope validation.",
+        )
+        self.repo_banner = tk.StringVar(value="Repository detection runs for folder sources.")
+        self.repo_banner_label = ttk.Label(
+            repository, textvariable=self.repo_banner, wraplength=690,
+            justify="left", foreground="#555555",
+        )
+        self.repo_banner_label.grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(4, 6),
+        )
+        self.repo_repository_root = tk.StringVar(value="—")
+        self.repo_scan_scope = tk.StringVar(value="—")
+        self.repo_handoff_root = tk.StringVar(value="—")
+        for row, (label, variable) in enumerate((
+            ("Repository root", self.repo_repository_root),
+            ("Scan scope", self.repo_scan_scope),
+            ("Handoff root", self.repo_handoff_root),
+        ), start=2):
+            ttk.Label(repository, text=label).grid(
+                row=row, column=0, sticky="nw", padx=(0, 8), pady=2,
+            )
+            path_label = ttk.Label(
+                repository, textvariable=variable, foreground="#555555",
+                wraplength=690, justify="left",
+            )
+            path_label.grid(row=row, column=1, sticky="ew", pady=2)
+            self._tip(
+                path_label,
+                "Read-only path derived from the current source selection. These runtime paths are never saved in project profiles.",
+            )
+        self.repo_use_root_button = ttk.Button(
+            repository, text="Use repository root", command=self._use_repository_root,
+        )
+        self.repo_use_root_button.grid(
+            row=5, column=0, sticky="w", pady=(5, 0),
+        )
+        self.repo_use_root_button.configure(state="disabled")
+        repository.bind(
+            "<Configure>",
+            lambda event: self.repo_banner_label.configure(
+                wraplength=max(300, event.width - 24)
+            ),
+            add="+",
+        )
+        self.repo_banner_label.bind(
+            "<Configure>",
+            lambda event: self.repo_banner_label.configure(
+                wraplength=max(300, event.width - 12)
+            ),
+            add="+",
+        )
 
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
@@ -946,7 +991,7 @@ class RiriDashboard:
         self._tip(self.gitignore_check, "Optionally ignore generated part folders in Git. Off by default; existing .gitignore files are never overwritten.")
 
     def _fit_settings_tab(self, _event: Any = None) -> None:
-        """Fit Split / Options to the selected settings page, not the tallest page."""
+        """Fit the settings notebook to its selected page, not the tallest page."""
         try:
             self.root.update_idletasks()
             selected_path = self.settings_notebook.select()
@@ -1458,6 +1503,10 @@ class RiriDashboard:
             self.open_generated_button.configure(state="normal" if can_open else "disabled")
 
     def _repo_mode_changed(self) -> None:
+        if self.repo_mode.get():
+            self.settings_notebook.select(self.repo_settings_tab)
+        elif self.settings_notebook.select() == str(self.repo_settings_tab):
+            self.settings_notebook.select(self.split_panel)
         self._apply_widget_states()
         if self._source_kind == "folder":
             self._schedule_source_probe()
@@ -1504,6 +1553,32 @@ class RiriDashboard:
             )
         self._repo_view = view
         self.repo_banner.set(view["banner_text"] or "Repository detection runs for folder sources.")
+        if self._source_kind == "checking":
+            compact_banner = "Checking repository scope..."
+        elif self.repo_mode.get():
+            if view.get("banner_kind") == "blocked":
+                compact_banner = f"Blocked: {view.get('diagnostic') or view.get('banner_text', '')}"
+            elif view.get("can_run_repo") and view.get("handoff_root"):
+                handoff_name = Path(str(view["handoff_root"])).name or "handoff"
+                compact_banner = f"Active: {handoff_name}/"
+            elif view.get("manual_repo_root"):
+                compact_banner = "Active: manual project root"
+            elif view.get("banner_kind") == "warning":
+                compact_banner = "Blocked: Repository Mode requires a folder source"
+            else:
+                compact_banner = "Repository Mode is active"
+        elif view.get("show_suggest_enable"):
+            compact_banner = "Git repository detected (opt-in)"
+        elif status == "not_found":
+            compact_banner = "No Git repository detected"
+        elif view.get("banner_kind") == "warning":
+            compact_banner = "Choose a folder for repository detection"
+        else:
+            compact_banner = view.get("banner_text") or "Repository detection is opt-in"
+        compact_banner = " ".join(str(compact_banner).split())
+        if len(compact_banner) > 72:
+            compact_banner = compact_banner[:69].rstrip() + "..."
+        self.repo_compact_banner.set(compact_banner)
         if self.repo_mode.get():
             self.repo_repository_root.set(view.get("repository_root") or "—")
             self.repo_scan_scope.set(view.get("scan_scope") or "—")
