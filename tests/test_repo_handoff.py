@@ -214,15 +214,20 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["git_head_sha"], expected_head)
             self.assertEqual(manifest["git_head_status"], "resolved")
+            self.assertEqual(
+                manifest["ignore_evaluation_mode"],
+                "fallback_subset_global_unknown",
+                "The existing Gate 3 check-ignore probe falls back safely on stock Git.",
+            )
             self.assertTrue(manifest["inventory_complete"])
             records = {item["canonical_path"]: item for item in manifest["files"]}
             small = records["src/small.py"]
             large = records["src/large.py"]
             self.assertFalse(small["split"])
-            self.assertEqual(small["tracking_status"], "tracked")
+            self.assertEqual(small["tracking_status"], "tracked_unknown")
             self.assertIsNotNone(small["source_sha256_raw"])
             self.assertTrue(large["split"])
-            self.assertEqual(large["tracking_status"], "tracked")
+            self.assertEqual(large["tracking_status"], "tracked_unknown")
             self.assertEqual(
                 large["source_sha256_raw"],
                 repo_publish.hash_source_raw(root / "src" / "large.py")[0],
