@@ -1603,13 +1603,16 @@ class RiriDashboard:
         if self._source_kind not in {"file", "folder"}:
             raise ValueError(f"Source path is not an existing file or folder: {source_text}")
         source = Path(source_text).expanduser()
-        if not output_text:
+        repo_mode = bool(self.repo_mode.get())
+        if not output_text and not repo_mode:
             raise ValueError("Choose an output folder.")
-        output_base = Path(output_text).expanduser()
-        output = resolve_output_path(
-            output_base,
-            bool(self.output_subfolder_enabled.get()),
-            self.output_subfolder.get(),
+        output_base = Path(output_text).expanduser() if output_text else None
+        output = (
+            None if repo_mode else resolve_output_path(
+                output_base,
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
         )
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
@@ -1637,6 +1640,8 @@ class RiriDashboard:
             "source_kind": self._source_kind,
             "output": output,
             "output_base": output_base,
+            "repo_mode": repo_mode,
+            "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
             "strategy": strategy,
             "target_parts": integer("Exact part count", self.target_parts.get(), 2),
             "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),
@@ -1699,8 +1704,7 @@ class RiriDashboard:
         self.busy = busy
         for button in self.action_buttons:
             button.configure(state="disabled" if busy else "normal")
-        if self.open_generated_button is not None and not busy and self.last_generated_folder is None:
-            self.open_generated_button.configure(state="disabled")
+        self._apply_widget_states()
 
     def _estimate(self) -> None:
         if self.busy:
@@ -1710,6 +1714,22 @@ class RiriDashboard:
             config = self._read_settings()
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
+            return
+        if self.repo_mode.get():
+            if not self._repo_view.get("can_run_repo"):
+                messagebox.showwarning("Repository Mode", self.repo_banner.get())
+                return
+            try:
+                repo_args = build_repo_engine_args(
+                    config["source"], config,
+                    use_repo_root=self._repo_use_root,
+                    manual_repo_root=bool(self._repo_view.get("manual_repo_root")),
+                    dry_run=True,
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Repository Estimate", str(exc))
+                return
+            self._run_engine(repo_args, "repo_estimate")
             return
         estimate_config = {
             **config,
@@ -1983,6 +2003,29 @@ class RiriDashboard:
             config = self._read_settings()
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
+            return
+        if self.repo_mode.get():
+            if not self._repo_view.get("can_run_repo"):
+                messagebox.showwarning("Repository Mode", self.repo_banner.get())
+                return
+            try:
+                repo_args = build_repo_engine_args(
+                    config["source"], config,
+                    use_repo_root=self._repo_use_root,
+                    manual_repo_root=bool(self._repo_view.get("manual_repo_root")),
+                    dry_run=dry_run,
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Repository Mode", str(exc))
+                return
+            if dry_run:
+                self.pending_split_args = None
+                self.pending_existing_outputs = None
+                self._run_engine(repo_args, "repo_estimate")
+                return
+            self.pending_split_args = list(repo_args)
+            self.pending_existing_outputs = None
+            self._run_engine(repo_args, "split")
             return
         args = self._engine_args(config, dry_run=dry_run)
         if dry_run:
