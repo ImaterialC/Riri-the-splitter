@@ -109,7 +109,7 @@ def build_repo_engine_args(
 
     seen: set[str] = set()
     for flag in retry_flags:
-        if flag not in _REPO_RETRY_FLAGS:
+        if not isinstance(flag, str) or flag not in _REPO_RETRY_FLAGS:
             raise ValueError(f"Unsupported Repository Mode retry flag: {flag}")
         if flag not in seen:
             args.append(flag)
@@ -143,7 +143,11 @@ def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
                 "orphans_pending_recovery": "--recover-orphans",
                 "modified_or_extra": None,
             }
-            if reason not in retry_by_reason or payload.get("retry_flag") != retry_by_reason[reason]:
+            if (
+                not isinstance(reason, str)
+                or reason not in retry_by_reason
+                or payload.get("retry_flag") != retry_by_reason[reason]
+            ):
                 return None
             if reason == "requires_untracked_opt_in":
                 if not isinstance(payload.get("ignore_evaluation_mode"), str):
@@ -165,7 +169,8 @@ def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
                 if (
                     not isinstance(payload.get("handoff_rel"), str)
                     or not payload["handoff_rel"]
-                    or payload.get("operation") not in {"split", "clean"}
+                    or not isinstance(payload.get("operation"), str)
+                    or payload["operation"] not in {"split", "clean"}
                 ):
                     return None
         else:
@@ -338,11 +343,11 @@ def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
     ):
         return "fallback"
     reason = decision.get("reason")
-    if reason in {
+    if isinstance(reason, str) and reason in {
         "requires_untracked_opt_in", "requires_confirmation",
         "orphans_pending_recovery", "modified_or_extra",
     }:
-        return str(reason)
+        return reason
     return "fallback"
 
 
