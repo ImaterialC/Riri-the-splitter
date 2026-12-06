@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -250,6 +251,91 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(capture.getvalue(), expected)
             self.assertEqual(tuple(sorted(p.name for p in resolved_target.iterdir())), ("sample.py",))
+
+
+    def test_repo_mode_dry_run_runs_inventory_plan_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            source = root / "sample.py"
+            source.write_text("print('inventory')\n", encoding="utf-8")
+            before = self._snapshot(root)
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn("ignore_evaluation_mode=fallback_subset_global_unknown", output)
+            self.assertIn("requires_untracked_opt_in=true", output)
+            self.assertIn("RepositoryPlan: ", output)
+            plan_line = next(
+                line.split("RepositoryPlan: ", 1)[1]
+                for line in output.splitlines()
+                if "RepositoryPlan: " in line
+            )
+            plan = json.loads(plan_line)
+            self.assertEqual(plan["selected_files"][0]["canonical_path"], "sample.py")
+            self.assertEqual(plan["selected_files"][0]["tracking_status"], "tracked_unknown")
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_broad_confirmation_still_returns_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            for index in range(51):
+                (root / f"module_{index:03}.py").write_text("abc\n", encoding="utf-8")
+            before = self._snapshot(root)
+            flags = (
+                "--repo-mode", "--dry-run", "--threshold-lines", "0",
+                "--threshold-bytes", "0", "--max-lines", "1",
+                "--max-bytes", "1", "--max-tokens", "1000000",
+            )
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, *flags)
+            self.assertEqual(code, 0, output)
+            self.assertIn("requires_confirmation=true", output)
+            plan_line = next(
+                line.split("RepositoryPlan: ", 1)[1]
+                for line in output.splitlines()
+                if "RepositoryPlan: " in line
+            )
+            plan = json.loads(plan_line)
+            self.assertTrue(plan["requires_confirmation"])
+            self.assertIn("split_files>50", plan["confirmation_reasons"])
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_root_ignore_conflict_returns_two_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / ".gitignore").write_text("riri-ai-handoff/\n", encoding="utf-8")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            before = self._snapshot(root)
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("handoff path is ignored", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_hard_plan_cap_returns_two(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            before = self._snapshot(root)
+            error = engine.repo_inventory.RepositoryInventoryError(
+                "Repository plan exceeds max_total_parts", 2
+            )
+            with mock.patch.object(
+                engine.repo_inventory, "build_repository_plan", side_effect=error
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("max_total_parts", output)
+            self.assertEqual(self._snapshot(root), before)
 
 
 if __name__ == "__main__":
