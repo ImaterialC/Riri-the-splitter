@@ -50,7 +50,7 @@ from .repo_scope import (
     manual_repository_scope,
     promote_scan_scope_to_repository_root,
 )
-from . import repo_inventory
+from . import repo_inventory, repo_publish
 
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
@@ -3664,7 +3664,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         return 3
 
     try:
-        from . import repo_handoff, repo_publish
+        from . import repo_handoff
 
         orphan_state = repo_publish.inspect_orphaned_handoff_dirs(scope)
         if orphan_state.status == "modified_or_extra":
