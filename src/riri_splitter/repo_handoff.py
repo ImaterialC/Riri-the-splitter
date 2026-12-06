@@ -387,7 +387,8 @@ def _safe_exclusion_rows(plan: Mapping[str, Any], root: Path, engine_module: Any
             continue
         reason = _scrub_host_text(raw.get("reason", "unknown"), root)[:120]
         raw_count = raw.get("count", 1)
-        counts[reason] = counts.get(reason, 0) + (raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 1)
+        count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 1
+        counts[reason] = counts.get(reason, 0) + count
         row = {"reason": reason}
         path = raw.get("path")
         if isinstance(path, str):
@@ -400,9 +401,12 @@ def _safe_exclusion_rows(plan: Mapping[str, Any], root: Path, engine_module: Any
                 continue
             if relative:
                 row["path"] = relative
-        for key in ("budget", "rule", "count"):
+        # Git ignore rule text can itself disclose a private filename (for
+        # example ".env.local"). The audit envelope records the reason, not
+        # the user-authored rule spelling.
+        for key in ("budget", "count"):
             if key in raw:
-                row[key] = _scrub_host_text(raw[key], root)[:240] if key == "rule" else raw[key]
+                row[key] = raw[key]
         rows.append(row)
     return rows, {"category_counts": dict(sorted(counts.items())), "sensitive_paths_redacted": redacted}
 
@@ -410,14 +414,17 @@ def _safe_exclusion_rows(plan: Mapping[str, Any], root: Path, engine_module: Any
 def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -> tuple[dict[str, Any], bool]:
     exclusions, count_data = _safe_exclusion_rows(plan, root, engine_module)
     rollups: list[dict[str, Any]] = []
+    category_counts = dict(count_data["category_counts"])
     for raw in plan.get("exclusion_rollups", []) or []:
         if not isinstance(raw, Mapping):
             continue
-        item: dict[str, Any] = {}
         reason = _scrub_host_text(raw.get("reason", "unknown"), root)[:120]
-        item["reason"] = reason
-        if "count" in raw:
-            item["count"] = raw["count"]
+        count = raw.get("count", 1)
+        if isinstance(count, int) and not isinstance(count, bool):
+            category_counts[reason] = category_counts.get(reason, 0) + count
+        item: dict[str, Any] = {"reason": reason}
+        if isinstance(count, int) and not isinstance(count, bool):
+            item["count"] = count
         path = raw.get("path")
         if isinstance(path, str):
             try:
@@ -436,6 +443,7 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
                 if isinstance(value, int) and not isinstance(value, bool)
             }
         rollups.append(item)
+
     scan_errors: list[dict[str, str]] = []
     for raw in plan.get("scan_errors", []) or []:
         if not isinstance(raw, Mapping):
@@ -445,14 +453,21 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
             relative = _safe_rel(path_value) if isinstance(path_value, str) else ""
         except repo_publish.PublishError:
             relative = ""
-        if relative and _path_is_sensitive(root, relative, engine_module):
+        sensitive = bool(relative and _path_is_sensitive(root, relative, engine_module))
+        message = _scrub_host_text(raw.get("message", ""), root)
+        if sensitive:
+            basename = Path(relative).name
+            message = message.replace(relative, "<redacted>").replace(basename, "<redacted>")
             relative = "<redacted>"
             count_data["sensitive_paths_redacted"] += 1
         scan_errors.append({
             "path": relative or "<repository-scope>",
             "error": _scrub_host_text(raw.get("error", "Error"), root)[:100],
-            "message": _scrub_host_text(raw.get("message", ""), root)[:240],
+            "message": message[:240],
         })
+    if scan_errors:
+        category_counts["scan_error"] = len(scan_errors)
+
     missing: list[str] = []
     for value in plan.get("missing_from_worktree", []) or []:
         try:
@@ -463,10 +478,18 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
             count_data["sensitive_paths_redacted"] += 1
             continue
         missing.append(relative)
+    if missing:
+        category_counts["missing_from_worktree"] = len(missing)
+
+    sensitive_skips = {}
+    for key, value in sorted((plan.get("sensitive_skips", {}) or {}).items(), key=lambda pair: str(pair[0])):
+        if isinstance(value, int) and not isinstance(value, bool):
+            sensitive_skips[_scrub_host_text(key, root)[:80]] = value
+
     payload: dict[str, Any] = {
         "schema_version": 1,
-        "sensitive_skips": dict(plan.get("sensitive_skips", {}) or {}),
-        "category_counts": count_data["category_counts"],
+        "sensitive_skips": sensitive_skips,
+        "category_counts": dict(sorted(category_counts.items())),
         "sensitive_paths_redacted": count_data["sensitive_paths_redacted"],
         "exclusion_rollups": rollups,
         "scan_errors": scan_errors,
@@ -477,11 +500,14 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
     payload["exclusion_rollups"].sort(key=lambda item: (item["reason"], item.get("path", "")))
     payload["scan_errors"].sort(key=lambda item: (item["path"], item["error"], item["message"]))
     payload["exclusions"].sort(key=lambda item: (item["reason"], item.get("path", "")))
-    encoded = _json_bytes(payload)
+
+    def encode() -> bytes:
+        return _json_bytes(payload)
+
+    encoded = encode()
     trimmed = False
+    targets = ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree")
     while len(encoded) > EXCLUSIONS_MAX_BYTES:
-        trimmed = True
-        targets = ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree")
         removed = False
         for key in targets:
             if payload[key]:
@@ -490,17 +516,26 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
                 break
         if not removed:
             raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
+        trimmed = True
         payload["truncated"] = True
-        encoded = _json_bytes(payload)
+        encoded = encode()
     if trimmed:
         payload["truncation_note"] = EXCLUSIONS_TRUNCATION_NOTE
-        encoded = _json_bytes(payload)
+        encoded = encode()
         while len(encoded) > EXCLUSIONS_MAX_BYTES:
-            for key in ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree"):
+            removed = False
+            for key in targets:
                 if payload[key]:
                     payload[key].pop()
+                    removed = True
                     break
-            encoded = _json_bytes(payload)
+            if not removed:
+                payload.pop("truncation_note", None)
+                encoded = encode()
+                if len(encoded) > EXCLUSIONS_MAX_BYTES:
+                    raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
+                break
+            encoded = encode()
     return payload, trimmed
 
 
@@ -513,8 +548,8 @@ def _overview(
     mapped_hashes_complete: bool,
     engine_module: Any,
 ) -> tuple[bytes, bool]:
-    split_rows = []
-    mapped_rows = []
+    split_rows: list[str] = []
+    mapped_rows: list[str] = []
     for record in records:
         path = _markdown_cell(record["canonical_path"], engine_module, root)
         size = int(record["byte_size"])
@@ -522,7 +557,7 @@ def _overview(
         eol = _markdown_cell(record["detected_eol"], engine_module, root)
         digest = record.get("source_sha256_raw") or "omitted"
         if record["split"]:
-            pack = record["pack_rel_path"]
+            pack = _markdown_cell(record["pack_rel_path"], engine_module, root)
             split_rows.append(
                 f"| {path} | {size} | {line_count} | {eol} | "
                 f"[Index]({pack}/{Path(record['index_rel_path']).name}) | "
@@ -530,6 +565,7 @@ def _overview(
             )
         else:
             mapped_rows.append(f"| {path} | {size} | {line_count} | {eol} | {digest} |")
+
     header = [
         "# Repository Overview",
         "",
@@ -543,9 +579,16 @@ def _overview(
         f"- Git HEAD: {_markdown_cell(git_head_sha or 'unavailable', engine_module, root)}",
         f"- Inventory complete: {str(bool(plan.get('inventory_complete'))).lower()}",
         f"- Mapped hashes complete: {str(mapped_hashes_complete).lower()}",
-        f"- Selected files: {len(records)}; split files: {sum(1 for row in records if row['split'])}",
-        "",
+        f"- Selected files: {len(records)}; split files: {len(split_rows)}",
     ]
+    if not mapped_hashes_complete:
+        header.extend([
+            "",
+            "> **Notice:** one or more mapped files exceeded the aggregate hash budget; "
+            "their content hashes are omitted and stale verification will report them as unhashed.",
+        ])
+    header.append("")
+
     nested = [
         row for row in plan.get("exclusion_rollups", []) or []
         if isinstance(row, Mapping) and "nested" in str(row.get("reason", "")).casefold()
@@ -555,6 +598,7 @@ def _overview(
         for row in sorted(nested, key=lambda item: (str(item.get("path", "")).casefold(), str(item.get("path", "")))):
             header.append(f"- {_markdown_cell(row.get('path', '<nested>'), engine_module, root)} ({int(row.get('count', 1))})")
         header.append("")
+
     header.extend([
         "## Split source packs",
         "",
@@ -568,37 +612,47 @@ def _overview(
         "| Repository path | Bytes | Lines | EOL | Raw SHA-256 |",
         "|---|---:|---:|---|---|",
     ]
-    rows = split_rows + mapped_rows
-    retained: list[str] = []
+
+    kept_split: list[str] = []
+    kept_mapped: list[str] = []
+    all_count = len(split_rows) + len(mapped_rows)
     omitted = 0
     truncated = False
 
     def render() -> bytes:
         lines = list(header)
-        split_count = len(split_rows)
-        lines.extend(retained[:split_count])
+        lines.extend(kept_split)
         lines.extend(mapped_header)
-        lines.extend(retained[split_count:])
+        lines.extend(kept_mapped)
         if truncated:
             lines.extend(["", OVERVIEW_TRUNCATION_BANNER, f"> Omitted inventory rows: {omitted}."])
         return ("\n".join(lines).rstrip() + "\n").encode("utf-8")
 
-    for row in rows:
-        retained.append(row)
-        candidate = render()
-        if len(candidate) > OVERVIEW_MAX_BYTES:
-            retained.pop()
+    for row in split_rows:
+        kept_split.append(row)
+        if len(render()) > OVERVIEW_MAX_BYTES:
+            kept_split.pop()
             truncated = True
-            omitted = len(rows) - len(retained)
             break
+    if not truncated:
+        for row in mapped_rows:
+            kept_mapped.append(row)
+            if len(render()) > OVERVIEW_MAX_BYTES:
+                kept_mapped.pop()
+                truncated = True
+                break
+    omitted = all_count - len(kept_split) - len(kept_mapped)
     encoded = render()
-    while len(encoded) > OVERVIEW_MAX_BYTES and retained:
-        retained.pop()
+    while len(encoded) > OVERVIEW_MAX_BYTES:
+        if kept_mapped:
+            kept_mapped.pop()
+        elif kept_split:
+            kept_split.pop()
+        else:
+            raise repo_publish.PublishSafetyError("The repository overview header exceeds its 32 KiB ceiling.")
         truncated = True
-        omitted = len(rows) - len(retained)
+        omitted = all_count - len(kept_split) - len(kept_mapped)
         encoded = render()
-    if len(encoded) > OVERVIEW_MAX_BYTES:
-        raise repo_publish.PublishSafetyError("The repository overview header exceeds its 32 KiB ceiling.")
     return encoded, truncated
 
 
@@ -812,7 +866,40 @@ def _build_stage(
     }
     _check_deadline(deadline)
     repo_publish.write_handoff_manifest(stage_dir, run_id, extra_fields=extra)
+    _assert_no_host_pii(stage_dir, root)
 
+
+
+
+def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
+    """Fail closed if any committed handoff artifact contains host-local identity."""
+    needles: list[bytes] = []
+    candidates = [str(repository_root), repository_root.as_posix(), os.path.dirname(str(repository_root))]
+    for key in ("USERNAME", "USER", "LOGNAME"):
+        candidates.append(os.environ.get(key, ""))
+    try:
+        candidates.append(socket.gethostname())
+    except OSError:
+        pass
+    for candidate in candidates:
+        if candidate and len(candidate) >= 3:
+            for form in {candidate, candidate.replace("\\", "/"), candidate.replace("/", "\\")}:
+                encoded = form.encode("utf-8", errors="ignore")
+                if len(encoded) >= 3:
+                    needles.append(encoded)
+    drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
+    unc = re.compile(rb"(?<!\S)(?:\\\\|//)[^\\/\s]+[\\/]")
+    for path, _relative in repo_publish._iter_regular_files(stage_dir):
+        payload = path.read_bytes()
+        for needle in needles:
+            if needle.lower() in payload.lower():
+                raise repo_publish.PublishSafetyError(
+                    "A generated handoff artifact contains host-local path or identity material."
+                )
+        if drive.search(payload) or unc.search(payload):
+            raise repo_publish.PublishSafetyError(
+                "A generated handoff artifact contains a drive-prefixed or UNC path."
+            )
 
 def generate_repository_handoff(
     scope: Any,
@@ -968,9 +1055,10 @@ def _lock_root_for_clean(folder: Path) -> Path:
 
 def clean_repository_handoff(handoff_root: Path | str, *, yes: bool = False) -> int:
     """Delete only a fully verified handoff, while holding the publication lock."""
-    folder = Path(handoff_root).resolve(strict=True)
+    folder = Path(handoff_root)
     try:
         repo_publish._assert_no_reparse_points(folder, require_exists=True)
+        folder = folder.resolve(strict=True)
         if not _safe_handoff_marker_state(folder):
             return 2
         lock_root = _lock_root_for_clean(folder)
