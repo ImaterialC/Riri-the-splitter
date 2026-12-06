@@ -1548,6 +1548,9 @@ class RiriDashboard:
         threading.Thread(target=worker, daemon=True).start()
 
     def _open_generated_folder(self) -> None:
+        if self.repo_mode.get():
+            self._prepare_repo_action("open")
+            return
         folder = self.last_generated_folder
         if folder is None:
             messagebox.showinfo("Open Folder", "Run Split Now or Clean Output first.")
@@ -2255,6 +2258,9 @@ class RiriDashboard:
 
     def _verify(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("verify")
+            return
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to verify",
             initialdir=self._output_initial_dir(),
@@ -2264,6 +2270,9 @@ class RiriDashboard:
 
     def _join(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("join")
+            return
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to join",
             initialdir=self._output_initial_dir(),
@@ -2277,6 +2286,9 @@ class RiriDashboard:
 
     def _clean(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("clean")
+            return
         try:
             folder = resolve_output_path(
                 self.output.get(),
@@ -2341,10 +2353,127 @@ class RiriDashboard:
                     self.open_generated_button.configure(state="normal")
             elif kind == "existing_output_confirmation":
                 self.pending_existing_outputs = payload if isinstance(payload, dict) else {"paths": []}
-            elif kind == "process_done":
-                label, code = payload
+
+            elif kind == "repo_action_ready":
+                token, raw, action, handoff_text, _root_text, _scan_text = payload
                 self._set_busy(False)
-                if label == "split" and code == 3 and self.pending_split_args is not None:
+                if token != self._source_probe_token or raw != self.source.get().strip().strip('"') or not self.repo_mode.get():
+                    continue
+                if action == "verify":
+                    check_stale = messagebox.askyesno(
+                        "Verify Repository Handoff",
+                        f"Verify the complete Repository Mode handoff at:\n\n{handoff_text}\n\n"
+                        "Include the optional stale-source check?",
+                    )
+                    verify_args = ["verify", handoff_text]
+                    if check_stale:
+                        verify_args.append("--check-stale")
+                    self._run_engine(verify_args, "verify")
+                elif action == "join":
+                    packs_dir = Path(handoff_text) / "packs"
+                    selected = filedialog.askdirectory(
+                        title="Choose one *_part pack inside Repository handoff / packs",
+                        initialdir=str(packs_dir),
+                    )
+                    if not selected:
+                        self.status.set("Repository Join cancelled.")
+                        continue
+                    selected_path = Path(selected)
+                    if (
+                        not selected_path.name.casefold().endswith("_part")
+                        or selected_path.parent.name.casefold() != "packs"
+                    ):
+                        messagebox.showwarning(
+                            "Choose One Part Pack",
+                            "Join requires one individual *_part directory located directly inside the handoff packs folder. "
+                            "The handoff root itself cannot be joined.",
+                        )
+                        continue
+                    initial = selected_path.name[:-5]
+                    destination = filedialog.asksaveasfilename(
+                        title="Save reconstructed source as", initialfile=initial,
+                    )
+                    if destination:
+                        self._run_engine(["join", str(selected_path), "--output", destination], "join")
+                    else:
+                        self.status.set("Repository Join cancelled.")
+                elif action == "clean":
+                    approved = messagebox.askyesno(
+                        "Clean Repository Handoff",
+                        f"This deletes the entire verified Repository Mode handoff directory:\n\n{handoff_text}\n\n"
+                        "The engine verifies ownership and integrity immediately before deletion. "
+                        "Any modified or extra file causes Clean to refuse with exit code 3 rather than deleting user edits. "
+                        "Continue?",
+                    )
+                    if approved:
+                        self._run_engine(["clean", handoff_text, "--yes"], "repo_clean")
+                    else:
+                        self.status.set("Repository Clean cancelled; the handoff directory was left untouched.")
+                elif action == "open":
+                    self._open_repo_handoff_path(handoff_text)
+            elif kind == "repo_action_error":
+                token, raw, action, error = payload
+                self._set_busy(False)
+                if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
+                    self.status.set(f"Repository Mode {action} was blocked by scope validation.")
+                    messagebox.showerror(
+                        "Repository Scope Validation",
+                        f"Could not safely resolve the handoff directory for {action}:\n\n{error}",
+                    )
+            elif kind == "repo_action_missing":
+                self.status.set("The Repository Mode handoff has not been generated yet.")
+                messagebox.showinfo(
+                    "Repository Handoff Not Found",
+                    f"No published handoff directory exists yet:\n\n{payload}\n\nRun Estimate or Split Now after reviewing the detected scope.",
+                )
+            elif kind == "process_done":
+                label, code, repo_decision, repo_plan, repo_published = (
+                    (*payload, None, None, None)[:5]
+                    if isinstance(payload, tuple) else (str(payload), 2, None, None, None)
+                )
+                self._set_busy(False)
+                if label == "repo_estimate":
+                    if code == 0 and isinstance(repo_plan, dict):
+                        self._show_repo_estimate(repo_plan)
+                    else:
+                        self.status.set(f"Repository Estimate returned exit code {code}.")
+                        messagebox.showwarning(
+                            "Repository Estimate",
+                            "The engine did not return a valid RepositoryPlan. Review the activity log for details.",
+                        )
+                elif label == "split" and code == 0 and self.repo_mode.get():
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    if isinstance(repo_published, dict) and repo_published.get("schema_version") == 1:
+                        handoff = str(repo_published.get("handoff_root", ""))
+                        self._last_published_handoff = Path(handoff) if handoff else None
+                        self.last_generated_folder = self._last_published_handoff
+                        self._apply_widget_states()
+                    self.status.set(
+                        "Repository handoff published. Review git status and manually stage/commit only the files you intend."
+                    )
+                    self._log(
+                        "[REPO] Handoff published. Manual review and Git staging are required; Riri never commits automatically."
+                    )
+                elif label == "split" and code == 3 and self.repo_mode.get():
+                    self.pending_existing_outputs = None
+                    self._handle_repo_split_refusal(repo_decision)
+                elif label == "repo_clean" and code == 3:
+                    self._last_published_handoff = None
+                    self.last_generated_folder = None
+                    self._apply_widget_states()
+                    messagebox.showwarning(
+                        "Repository Clean Refused",
+                        "Clean refused because the handoff contains modified or extra files. "
+                        "No files were deleted. Review the handoff manually and preserve user changes.",
+                    )
+                    self.status.set("Repository Clean refused; modified or extra content was preserved.")
+                elif label == "repo_clean" and code == 0:
+                    self._last_published_handoff = None
+                    self.last_generated_folder = None
+                    self._apply_widget_states()
+                    self.status.set("Verified Repository Mode handoff removed.")
+                elif label == "split" and code == 3 and self.pending_split_args is not None:
                     action = self._ask_existing_output_action(self.pending_existing_outputs or {"paths": []})
                     split_args = self.pending_split_args
                     self.pending_split_args = None
