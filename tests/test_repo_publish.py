@@ -184,22 +184,26 @@ class RepositoryPublishTests(unittest.TestCase):
         (destination / "packs" / "one.bin").write_bytes(b"tampered")
         result = inspect_handoff_destination(_scope(self.root))
         self.assertEqual((result.status, result.exit_code), ("modified_or_extra", 3))
+        shutil.rmtree(destination)
 
         self.publish(RUN_B)
         manifest = destination / "handoff-manifest.json"
         manifest.write_bytes(manifest.read_bytes() + b" ")
         result = inspect_handoff_destination(_scope(self.root))
         self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+        shutil.rmtree(destination)
 
         self.publish(RUN_C)
         marker = destination / ".riri-handoff-marker.json"
         marker.write_bytes(marker.read_bytes().replace(b'"schema_version":1', b'"schema_version":2'))
         result = inspect_handoff_destination(_scope(self.root))
         self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+        shutil.rmtree(destination)
 
         self.publish("20261206T100003Z-dddddddddddd")
         (destination / "user-extra.txt").write_text("extra", encoding="utf-8")
         self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "modified_or_extra")
+        shutil.rmtree(destination)
 
         self.publish("20261206T100004Z-eeeeeeeeeeee")
         (destination / "empty-user-dir").mkdir()
@@ -345,7 +349,7 @@ class RepositoryPublishTests(unittest.TestCase):
         self.publish()
         live = self.root / "riri-ai-handoff"
         mismatched = self.root / f".riri-handoff-prev-{RUN_B}"
-        shutil.copytree(live, mismatched)
+        _finalize_owned_folder(mismatched, RUN_B, b"different previous run")
         with self.assertRaises(AmbiguousOrphansError):
             reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         shutil.rmtree(mismatched)
