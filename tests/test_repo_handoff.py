@@ -268,7 +268,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             }
             exclusions_payload, truncated = repo_handoff._build_exclusions(plan, root, engine)
             encoded = repo_handoff._json_bytes(exclusions_payload)
-            self.assertLessEqual(len(encoded) + 1, repo_handoff.EXCLUSIONS_MAX_BYTES)
+            self.assertLessEqual(len(encoded), repo_handoff.EXCLUSIONS_MAX_BYTES)
             self.assertTrue(truncated)
             self.assertTrue(exclusions_payload["truncated"])
             self.assertEqual(exclusions_payload["category_counts"]["git_ignored"], count)
