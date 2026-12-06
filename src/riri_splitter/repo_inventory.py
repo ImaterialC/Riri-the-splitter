@@ -538,13 +538,16 @@ def _git_handoff_visibility(
     root = Path(scope.repository_root)
     handoff_rel = _repo_rel(Path(scope.handoff_root), root)
     child_rel = handoff_rel.rstrip("/") + "/" + HANDOFF_MANIFEST_FILENAME
+    input_bytes = (
+        handoff_rel + "\x00"
+        + handoff_rel.rstrip("/") + "/\x00"
+        + child_rel + "\x00"
+    ).encode("utf-8")
     result = _git_call(
         context,
-        [
-            "check-ignore", "--no-index", "-v", "-z", "--",
-            handoff_rel, child_rel,
-        ],
+        ["check-ignore", "--no-index", "--stdin", "-v", "-z"],
         deadline,
+        input_bytes=input_bytes,
     )
     if result.returncode not in {0, 1}:
         detail = (result.stderr or b"").decode("utf-8", errors="replace")[:240]
