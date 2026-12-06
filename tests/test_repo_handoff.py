@@ -316,6 +316,18 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             with self.assertRaises(repo_publish.PublishSafetyError):
                 repo_handoff._assert_no_host_pii(stage, root)
 
+    def test_zero_pii_scanner_rejects_unc_paths_embedded_in_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repository"
+            stage = root / "stage"
+            stage.mkdir(parents=True)
+            (stage / "artifact.txt").write_text(
+                "read failure filename=\\\\server\\share\\private.txt",
+                encoding="utf-8",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._assert_no_host_pii(stage, root)
+
     def test_exclusions_and_overview_are_bounded_and_redact_sensitive_names(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
