@@ -157,8 +157,15 @@ class RepositoryPublishTests(unittest.TestCase):
             link.symlink_to(outside, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"Directory symlinks are unavailable: {exc}")
+        from types import SimpleNamespace
+        raw_scope = SimpleNamespace(
+            repository_root=self.root,
+            scan_scope=self.root,
+            handoff_root=link / "handoff",
+            is_git_repo=False,
+        )
         with self.assertRaises(PublishSafetyError):
-            self.publish(RUN_A, "audit/handoff")
+            publish_handoff(raw_scope, RUN_A, _builder(), lock_dir=self.lock_dir)
         self.assertTrue(outside.is_dir())
         self.assertFalse((outside / "handoff").exists())
 
@@ -411,9 +418,10 @@ class RepositoryPublishTests(unittest.TestCase):
         state = {"failed": False}
 
         def fail_once(src, dst, *args, **kwargs):
-            if Path(src).name == f".riri-handoff-stage-{RUN_B}" and not state["failed"]:
+            source = Path(src)
+            if source.name == f".riri-handoff-stage-{RUN_B}" and Path(dst).name == "riri-ai-handoff":
                 state["failed"] = True
-                raise OSError(errno.EACCES, "injected stage promotion lock")
+                raise OSError(errno.EACCES, "injected persistent stage promotion lock")
             return original_rename(src, dst, *args, **kwargs)
 
         with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=fail_once):
