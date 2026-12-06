@@ -2008,6 +2008,8 @@ class RiriDashboard:
 
     def _handle_repo_split_refusal(self, decision: Optional[Mapping[str, Any]]) -> None:
         route = repo_exit3_route(decision)
+        if not self.pending_split_args:
+            route = "fallback"
         retry_for = {
             "requires_untracked_opt_in": "--include-untracked",
             "requires_confirmation": "--confirm-broad-run",
@@ -2318,11 +2320,16 @@ class RiriDashboard:
             except queue.Empty:
                 break
             if kind == "source_probe_done":
-                token, raw, probed_kind = payload
+                token, raw, probed_kind, repo_details = (
+                    (*payload, {})[:4] if isinstance(payload, tuple)
+                    else (None, "", "missing", {})
+                )
                 if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
                     self._source_kind = probed_kind
+                    self._repo_detection = repo_details if isinstance(repo_details, dict) else {}
                     self._update_source_indicator()
                     self._update_source_controls()
+                    self._render_repo_detection()
                     if self._pending_drop_raw == raw:
                         self._pending_drop_raw = None
                         if probed_kind == "missing":
