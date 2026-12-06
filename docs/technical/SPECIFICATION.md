@@ -90,6 +90,34 @@ Both output modes preserve byte-exact source parts and SHA-256 integrity. Machin
 
 A Split run returns a nonzero exit status for scan errors, file-processing errors, or when every scanned candidate is skipped and no source file is split, reused from cache, or kept. Skips remain non-fatal in a mixed scan when at least one eligible file is processed; they are reported in the per-file status and run summary.
 
+## Repository Mode v1.0
+
+Repository Mode is an explicit, directory-only pipeline that inventories a project and publishes one verified handoff beneath the validated repository root. Its scope is represented by three distinct paths:
+
+- `repository_root`: the validated Git working-tree root, or the explicitly selected manual project root when no Git marker is found.
+- `scan_scope`: the selected source directory; nested selections remain narrow by default. Promotion to `repository_root` requires the explicit GUI action or `--use-repo-root`.
+- `handoff_root`: a validated repository-relative destination (default `riri-ai-handoff/`) resolved with path-component containment and reparse-point/collision checks.
+
+GUI detection runs in the debounced source-probe worker, not the Tk event thread. Results are applied only when both the probe token and the raw lexical source selection still match. Repository detection is suggest-only: a detected Git root never enables Repository Mode automatically. A non-Git directory requires explicit manual-root selection and surfaces the limitation that Git tracking and global ignore state are unknown. File targets and invalid marker, bare repository, Git metadata interior, reparse-point, walk-limit, and invalid-path states block the mode.
+
+Repository Mode profile persistence is limited to `repo_mode` and `repo_handoff_dir`; repository root, scan scope, handoff root, root-promotion choice, and last-published location are transient. The GUI locks the ordinary output entry/picker, subfolder controls, `.gitignore` creation, extended context, multi-file subpart grouping, and Force refresh without mutating the underlying profile values. `6 · Default` resets the working Repository Mode toggle to off and the handoff folder to `riri-ai-handoff`, while preserving saved Project 1–5 slots unless the user explicitly saves.
+
+### Typed GUI protocol
+
+Repository Mode refusal and publication events are emitted under the `[REPO]` log level using compact, sorted, ASCII JSON. The GUI accepts only timestamped lines with the exact `[REPO]` event prefix and supported schema:
+
+- `RepoDecision`: `schema_version: 1`, a typed `reason`, the single explicit `retry_flag` (or null), and the relevant inventory counts/reasons. Reasons are `requires_untracked_opt_in`, `requires_confirmation`, `orphans_pending_recovery`, and `modified_or_extra`. Preflight order is fixed: untracked opt-in, broad-run confirmation, orphan recovery, then modified/extra handoff refusal.
+- `RepositoryPlan`: the `repository_inventory_plan` payload from the dry-run inventory planner, consumed by the GUI Estimate adapter.
+- `RepoHandoffPublished`: `schema_version: 1`, `handoff_root`, and `handoff_rel` emitted after a successful publication.
+
+Non-Repository Mode output remains on the legacy logging path and retains its golden stdout contract. Unknown or malformed Repository Mode exit-3 decisions are handled as read-only refusals; they never fall through to Purge or Check Integrity. Retry actions append only the one flag authorized by the typed decision and re-run the complete preflight.
+
+### Repository Mode actions and ownership
+
+Estimate runs `split --repo-mode --dry-run` through the engine worker and adapts the returned plan for the Estimate view, so it shares the inventory/exclusion planner with Split and does not publish output. Split emits the publication event and reminds the developer that review and Git staging are manual. Riri performs no index mutations, Git staging, or commits.
+
+Verify targets the freshly revalidated lexical handoff root and may add `--check-stale`. Join selects one individual `*_part` pack directly under `handoff_root/packs/`; the handoff root itself is not a join target. Clean targets the full handoff root and deletes only an intact, verified handoff. Modified or extra files cause exit code 3 and are preserved. Open Folder uses the most recently published handoff or the validated configured location.
+
 ## Profiles and configuration
 
 The GUI provides five independent profiles. Profiles are persisted outside the source project in the user's configuration directory. Each profile stores source/output paths, scan filters, split strategy and budgets, encoding, ignore rules, safety options, grouping, output mode, and context settings. A missing profile store is a normal first-run condition. Existing unreadable, malformed, or unsupported profile data must not be silently replaced by defaults.
