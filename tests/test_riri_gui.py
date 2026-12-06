@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
-from riri_splitter.gui import _centered_window_origin
+from riri_splitter.dnd import single_drop_path
+from riri_splitter.gui import (
+    RiriDashboard,
+    _centered_window_origin,
+    build_repo_engine_args,
+    classify_repo_detection,
+    compute_widget_states,
+    parse_repo_protocol_line,
+    plan_to_estimate_view,
+    repo_exit3_route,
+)
+from riri_splitter.paths import normalize_path_text
+from riri_splitter.profiles import make_default_preset, normalize_profile
 
 
 class DialogPlacementTests(unittest.TestCase):
@@ -38,6 +54,285 @@ class DialogPlacementTests(unittest.TestCase):
             ),
             (0, 0),
         )
+
+
+
+class RepositoryModePureHelperTests(unittest.TestCase):
+    def test_repo_args_omit_legacy_output_and_mutation_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            settings = {
+                "repo_handoff_dir": "riri-ai-handoff",
+                "max_lines": 600,
+                "max_bytes": 65536,
+                "max_tokens": 9000,
+                "threshold_lines": 300,
+                "threshold_bytes": 32768,
+                "max_file_mb": 128,
+                "encoding": "auto",
+                "extensions": ".py,.ts",
+                "ignore_patterns": "tests/*, *.log",
+                "include_subfolders": True,
+                "filter_extensions": True,
+                "include_sensitive": False,
+            }
+            args = build_repo_engine_args(
+                folder, settings,
+                retry_flags=("--include-untracked", "--include-untracked", "--recover-orphans"),
+            )
+            self.assertEqual(args[:5], [
+                "split", folder, "--repo-mode", "--repo-handoff-dir", "riri-ai-handoff",
+            ])
+            self.assertEqual(args.count("--include-untracked"), 1)
+            self.assertEqual(args.count("--recover-orphans"), 1)
+            forbidden = {
+                "--output", "--confirm-existing", "--purge-existing", "--check-integrity",
+                "--force", "--create-gitignore", "--no-subpart",
+            }
+            self.assertTrue(forbidden.isdisjoint(args))
+            self.assertIn("--max-lines", args)
+            self.assertIn("--max-bytes", args)
+            self.assertIn("--threshold-lines", args)
+            self.assertIn("--encoding", args)
+            self.assertIn("--extensions", args)
+            self.assertEqual(args.count("--ignore"), 2)
+
+    def test_repo_args_root_and_manual_flags_are_explicit_only(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            settings = {"repo_handoff_dir": "handoff"}
+            ordinary = build_repo_engine_args(folder, settings)
+            self.assertNotIn("--use-repo-root", ordinary)
+            self.assertNotIn("--manual-repo-root", ordinary)
+            explicit = build_repo_engine_args(
+                folder, settings, use_repo_root=True, manual_repo_root=True, dry_run=True,
+            )
+            self.assertIn("--use-repo-root", explicit)
+            self.assertIn("--manual-repo-root", explicit)
+            self.assertIn("--dry-run", explicit)
+
+    def test_repo_args_reject_blank_and_file_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            file_path = Path(folder) / "sample.py"
+            file_path.write_text("pass\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "directory"):
+                build_repo_engine_args("", {})
+            with self.assertRaisesRegex(ValueError, "directory"):
+                build_repo_engine_args(file_path, {})
+
+    def test_protocol_parser_accepts_only_exact_repo_events_and_schema(self) -> None:
+        prefix = "[2026-12-07 12:00:00] [REPO] "
+        valid = {
+            "RepoDecision": {"schema_version": 1, "reason": "requires_untracked_opt_in", "retry_flag": "--include-untracked"},
+            "RepositoryPlan": {"mode": "repository_inventory_plan", "selected_file_count": 2},
+            "RepoHandoffPublished": {"schema_version": 1, "handoff_rel": "riri-ai-handoff", "handoff_root": "/repo/riri-ai-handoff"},
+        }
+        for kind, payload in valid.items():
+            with self.subTest(kind=kind):
+                parsed = parse_repo_protocol_line(prefix + kind + ": " + json.dumps(payload))
+                self.assertEqual(parsed, (kind, payload))
+        invalid = (
+            "[INFO] filename ] [REPO] RepoDecision: " + json.dumps(valid["RepoDecision"]),
+            prefix + "RepoDecision: {bad json",
+            prefix + "RepoDecision: " + json.dumps({"schema_version": 2, "reason": "requires_confirmation"}),
+            prefix + "RepositoryPlan: " + json.dumps({"mode": "legacy"}),
+            prefix + "RepoHandoffPublished: " + json.dumps({"schema_version": 0}),
+            "[2026-12-07 12:00:00] [INFO] RepoDecision: " + json.dumps(valid["RepoDecision"]),
+        )
+        for line in invalid:
+            with self.subTest(line=line):
+                self.assertIsNone(parse_repo_protocol_line(line))
+
+    def test_detection_classification_is_suggest_only_and_shows_three_paths(self) -> None:
+        paths = {
+            "repository_root": "/work/repo",
+            "scan_scope": "/work/repo/src/nested",
+            "handoff_root": "/work/repo/riri-ai-handoff",
+        }
+        suggested = classify_repo_detection(
+            "detected", is_directory=True, repo_mode=False, **paths,
+        )
+        self.assertTrue(suggested["show_suggest_enable"])
+        self.assertFalse(suggested["can_run_repo"])
+        enabled = classify_repo_detection(
+            "detected", is_directory=True, repo_mode=True, **paths,
+        )
+        self.assertTrue(enabled["can_run_repo"])
+        self.assertTrue(enabled["show_use_repo_root"])
+        self.assertEqual(enabled["repository_root"], paths["repository_root"])
+        self.assertEqual(enabled["scan_scope"], paths["scan_scope"])
+        self.assertEqual(enabled["handoff_root"], paths["handoff_root"])
+
+    def test_detection_classification_manual_file_and_blocking_statuses(self) -> None:
+        manual = classify_repo_detection("not_found", is_directory=True, repo_mode=True)
+        self.assertTrue(manual["can_run_repo"])
+        self.assertTrue(manual["manual_repo_root"])
+        self.assertIn("Git tracking", manual["banner_text"])
+        file_result = classify_repo_detection(
+            "invalid_path", is_directory=False, repo_mode=True,
+        )
+        self.assertFalse(file_result["can_run_repo"])
+        self.assertIn("folder source", file_result["banner_text"])
+        for status in (
+            "invalid_marker", "bare_repository", "inside_git_metadata",
+            "reparse_point", "walk_limit", "invalid_path", "unknown_status",
+        ):
+            with self.subTest(status=status):
+                blocked = classify_repo_detection(
+                    status, is_directory=True, repo_mode=True,
+                    diagnostic="safe diagnostic",
+                )
+                self.assertFalse(blocked["can_run_repo"])
+                self.assertEqual(blocked["banner_kind"], "blocked")
+                self.assertIn("safe diagnostic", blocked["banner_text"])
+
+    def test_repo_widget_lock_includes_force_and_restores_profile_controls(self) -> None:
+        locked = compute_widget_states(
+            source_kind="folder", repo_mode=True, subfolder_enabled=True,
+            strategy="exact_parts", busy=False,
+        )
+        required = (
+            "output_entry", "output_browse", "output_subfolder_check",
+            "output_subfolder_entry", "create_gitignore_check",
+            "extended_context_check", "group_parts_check", "force_check",
+        )
+        for key in required:
+            self.assertEqual(locked[key], "disabled", key)
+        self.assertEqual(locked["repo_handoff_dir_entry"], "normal")
+        unlocked = compute_widget_states(
+            source_kind="folder", repo_mode=False, subfolder_enabled=True,
+            strategy="exact_parts", busy=False,
+        )
+        for key in required:
+            self.assertEqual(unlocked[key], "normal", key)
+        self.assertEqual(unlocked["repo_handoff_dir_entry"], "disabled")
+        busy = compute_widget_states(
+            source_kind="folder", repo_mode=True, subfolder_enabled=True,
+            strategy="exact_parts", busy=True,
+        )
+        self.assertTrue(all(state == "disabled" for state in busy.values()))
+
+    def test_repository_plan_adapter_maps_summary_and_safety_fields(self) -> None:
+        plan = {
+            "selected_file_count": 12,
+            "split_file_count": 3,
+            "projected_parts": 18,
+            "projected_output_bytes": 2 * 1024 * 1024,
+            "ignore_evaluation_mode": "git_check_ignore",
+            "inventory_complete": False,
+            "truncation_reasons": ["max_depth"],
+            "requires_confirmation": True,
+            "confirmation_reasons": ["split_files>50"],
+            "requires_untracked_opt_in": True,
+            "untracked_files": ["new.py"],
+            "secret_warnings": [{"canonical_path": "config.py"}],
+            "monolith_over_limit_candidates": [{"canonical_path": "large.py"}],
+            "handoff_rel": "riri-ai-handoff",
+        }
+        view = plan_to_estimate_view(plan)
+        self.assertEqual(view["files"], 12)
+        self.assertEqual(view["split_candidates"], 3)
+        self.assertEqual(view["parts"], 18)
+        self.assertEqual(view["output_mb"], 2)
+        self.assertFalse(view["inventory_complete"])
+        self.assertEqual(view["truncation_reasons"], ["max_depth"])
+        self.assertTrue(view["requires_confirmation"])
+        self.assertTrue(view["requires_untracked_opt_in"])
+        self.assertEqual(view["handoff_rel"], "riri-ai-handoff")
+
+    def test_exit_three_routes_all_typed_reasons_to_safe_distinct_handlers(self) -> None:
+        reasons = (
+            "requires_untracked_opt_in", "requires_confirmation",
+            "orphans_pending_recovery", "modified_or_extra",
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    repo_exit3_route({"schema_version": 1, "reason": reason}),
+                    reason,
+                )
+        self.assertEqual(repo_exit3_route(None), "fallback")
+        self.assertEqual(repo_exit3_route({"schema_version": 1, "reason": "unknown"}), "fallback")
+        self.assertEqual(repo_exit3_route({"schema_version": 2, "reason": "modified_or_extra"}), "fallback")
+
+    def test_profile_capture_round_trip_keeps_legacy_values_and_excludes_runtime_paths(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+
+        dashboard = SimpleNamespace(
+            active_profile=0,
+            profile_name=Value("Audit"),
+            source=Value("project-link/src"),
+            output=Value("old-output"),
+            output_is_auto=True,
+            output_subfolder=Value("part"),
+            output_subfolder_enabled=Value(True),
+            include_subfolders=Value(False),
+            filter_extensions=Value(True),
+            extended_context=Value(True),
+            group_multi_file_parts=Value(False),
+            create_gitignore=Value(True),
+            strategy=Value("max_budget"),
+            target_parts=Value("4"),
+            max_lines=Value("600"),
+            max_bytes_kb=Value("64"),
+            max_tokens=Value("9000"),
+            threshold_lines=Value("300"),
+            threshold_bytes_kb=Value("32"),
+            context_lines=Value("0"),
+            max_file_mb=Value("128"),
+            encoding=Value("auto"),
+            extensions=Value(".py"),
+            ignore_patterns=Value("tests/*"),
+            include_sensitive=Value(True),
+            force=Value(True),
+            repo_mode=Value(True),
+            repo_handoff_dir=Value("custom/handoff"),
+            _repo_detection={"repository_root": "/private/repo"},
+            _repo_use_root=True,
+            _last_published_handoff=Path("/private/repo/custom/handoff"),
+        )
+        captured = RiriDashboard._capture_profile(dashboard)
+        normalized = normalize_profile(captured, 1)
+        self.assertTrue(normalized["repo_mode"])
+        self.assertEqual(normalized["repo_handoff_dir"], "custom/handoff")
+        for key in (
+            "output", "create_gitignore", "extended_context", "force",
+            "output_is_auto", "group_multi_file_parts",
+        ):
+            self.assertEqual(normalized[key], captured[key], key)
+        self.assertFalse({"repository_root", "scan_scope", "handoff_root", "repo_use_root"} & set(captured))
+
+    def test_default_preset_isolated_from_saved_project_profiles(self) -> None:
+        saved_profiles = [
+            normalize_profile(
+                {"name": f"Project {index}", "repo_mode": True, "repo_handoff_dir": f"handoff-{index}"},
+                index,
+            )
+            for index in range(1, 6)
+        ]
+        saved_before = [dict(item) for item in saved_profiles]
+        default = make_default_preset(source="project-link", name="Temporary")
+        self.assertFalse(default["repo_mode"])
+        self.assertEqual(default["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertEqual(saved_profiles, saved_before)
+        self.assertFalse({"repository_root", "scan_scope", "handoff_root"} & set(default))
+
+    def test_lexical_symlink_path_is_preserved_by_drop_and_normalization_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "real-project"
+            target.mkdir()
+            link = root / "project-link"
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            dropped = single_drop_path([str(link)])
+            self.assertEqual(Path(dropped), link)
+            self.assertEqual(normalize_path_text(str(link)), str(link))
+            self.assertTrue(Path(dropped).is_symlink())
 
 
 if __name__ == "__main__":
