@@ -1911,7 +1911,20 @@ class RiriDashboard:
                 )
                 assert process.stdout is not None
                 history_error = ""
+                repo_decision: dict[str, Any] | None = None
+                repo_plan: dict[str, Any] | None = None
+                repo_published: dict[str, Any] | None = None
                 for line in process.stdout:
+                    protocol = parse_repo_protocol_line(line)
+                    if protocol is not None:
+                        protocol_kind, protocol_payload = protocol
+                        if protocol_kind == "RepoDecision":
+                            repo_decision = protocol_payload
+                        elif protocol_kind == "RepositoryPlan":
+                            repo_plan = protocol_payload
+                        elif protocol_kind == "RepoHandoffPublished":
+                            repo_published = protocol_payload
+                        self.messages.put(("repo_protocol", (label, protocol_kind, protocol_payload)))
                     confirm_marker = "[CONFIRM] Existing Riri output: "
                     if confirm_marker in line:
                         payload_text = line.split(confirm_marker, 1)[1].strip()
@@ -1933,9 +1946,200 @@ class RiriDashboard:
                             history_error = str(exc)
                 if history_error:
                     self.messages.put(("history_error", history_error))
-                self.messages.put(("process_done", (label, process.wait())))
+                self.messages.put((
+                    "process_done",
+                    (label, process.wait(), repo_decision, repo_plan, repo_published),
+                ))
             except Exception as exc:
                 self.messages.put(("process_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+    def _show_repo_estimate(self, plan: Mapping[str, Any]) -> None:
+        view = plan_to_estimate_view(plan)
+        self.metrics["files"].set(f"{view['files']:,}")
+        self.metrics["split"].set(f"{view['split_candidates']:,}")
+        self.metrics["parts"].set(f"~{view['parts']:,}")
+        self.metrics["tokens"].set("—")
+        self.metrics["output"].set(f"~{view['output_mb']:.2f} MB")
+        self.metrics["time"].set("CLI plan")
+        status = "complete" if view["inventory_complete"] else "incomplete"
+        notes = [
+            view["summary"],
+            f"Inventory: {status}; ignore evaluation: {view['ignore_evaluation_mode']}.",
+            f"Untracked opt-in required: {'yes' if view['requires_untracked_opt_in'] else 'no'}.",
+        ]
+        if view["confirmation_reasons"]:
+            notes.append("Broad-run confirmation: " + ", ".join(view["confirmation_reasons"]) + ".")
+        if view["truncation_reasons"]:
+            notes.append("Truncation: " + ", ".join(view["truncation_reasons"]) + ".")
+        if view["secret_warnings"]:
+            notes.append(f"Secret-pattern warnings: {len(view['secret_warnings'])}.")
+        if view["monolith_over_limit_candidates"]:
+            notes.append(f"Over-limit monolith candidates: {len(view['monolith_over_limit_candidates'])}.")
+        self.estimate_note.set(" ".join(notes))
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+            selected = plan.get("selected_files", [])
+            if isinstance(selected, list):
+                for item in selected[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("canonical_path", item.get("path", "(unknown file)")))
+                    tracking = str(item.get("tracking_status", "unknown")).upper()
+                    status_text = "SELECTED"
+                    if tracking != "TRACKED":
+                        status_text += f" · {tracking}"
+                    self.estimate_tree.insert(
+                        "", "end", text=name,
+                        values=(status_text, "—", "—", "—", "Repository plan", "Full"),
+                        tags=("file",),
+                    )
+        self.status.set(
+            f"Repository Estimate complete: {view['files']:,} selected · "
+            f"{view['split_candidates']:,} split candidates · {view['parts']:,} projected parts."
+        )
+        self._log(f"[REPO ESTIMATE] {view['summary']}")
+
+    def _handle_repo_split_refusal(self, decision: Optional[Mapping[str, Any]]) -> None:
+        route = repo_exit3_route(decision)
+        retry_for = {
+            "requires_untracked_opt_in": "--include-untracked",
+            "requires_confirmation": "--confirm-broad-run",
+            "orphans_pending_recovery": "--recover-orphans",
+        }
+        if route in retry_for:
+            flag = retry_for[route]
+            if not isinstance(decision, Mapping) or decision.get("retry_flag") != flag:
+                route = "fallback"
+            else:
+                if route == "requires_untracked_opt_in":
+                    title = "Review Untracked Files"
+                    message = (
+                        "Git tracking state or global excludes are unknown. Repository Mode cannot safely infer "
+                        "which local files are tracked. Review the candidate list in the activity log before opting in.\\n\\n"
+                        "Retry the complete preflight with --include-untracked?"
+                    )
+                elif route == "requires_confirmation":
+                    reasons = decision.get("confirmation_reasons", [])
+                    reasons_text = ", ".join(str(item) for item in reasons) if isinstance(reasons, list) else "not supplied"
+                    message = (
+                        "This Repository Mode run exceeds a broad-run confirmation threshold.\\n\\n"
+                        f"Selected files: {decision.get('selected_file_count', 'unknown')}\\n"
+                        f"Files to split: {decision.get('split_file_count', 'unknown')}\\n"
+                        f"Projected parts: {decision.get('projected_parts', 'unknown')}\\n"
+                        f"Projected output bytes: {decision.get('projected_output_bytes', 'unknown')}\\n"
+                        f"Reasons: {reasons_text}\\n\\n"
+                        "Retry the complete preflight with --confirm-broad-run?"
+                    )
+                    title = "Confirm Broad Repository Run"
+                else:
+                    title = "Recover Interrupted Handoff"
+                    message = (
+                        "Interrupted Repository Mode stage or backup directories were detected. "
+                        f"Reported orphan count: {decision.get('orphan_count', 'unknown')}.\\n\\n"
+                        "Retry with --recover-orphans to run the explicit recovery step and repeat preflight?"
+                    )
+                approved = messagebox.askyesno(title, message)
+                if approved:
+                    retry_args = list(self.pending_split_args or [])
+                    if flag not in retry_args:
+                        retry_args.append(flag)
+                    self.pending_split_args = retry_args
+                    self._log(f"[REPO] User explicitly approved retry with {flag}.")
+                    self._run_engine(retry_args, "split")
+                else:
+                    self.pending_split_args = None
+                    self.status.set("Repository Mode split cancelled; no handoff was published.")
+                    self._log(f"[REPO] User cancelled the {route} preflight refusal.")
+                return
+
+        if route == "modified_or_extra":
+            handoff = str(decision.get("handoff_rel", "the configured handoff directory")) if isinstance(decision, Mapping) else "the configured handoff directory"
+            operation = str(decision.get("operation", "split")) if isinstance(decision, Mapping) else "split"
+            messagebox.showwarning(
+                "Repository Handoff Needs Manual Review",
+                f"Repository Mode refused to {operation} because {handoff} contains modified or extra files. "
+                "No automatic overwrite, purge, or cleanup is offered. Review the handoff manually and preserve any user edits.",
+            )
+            self.status.set("Repository Mode refused the operation; manual handoff review is required.")
+            self._log("[REPO] Modified or extra handoff content; automatic destructive actions are disabled.")
+        else:
+            messagebox.showwarning(
+                "Repository Mode Refused",
+                "The engine returned exit code 3 without a recognized, schema-valid Repository Mode decision. "
+                "No automatic retry, purge, or integrity action is available. Review the activity log and inspect the handoff manually.",
+            )
+            self.status.set("Repository Mode returned an unrecognized refusal; no destructive action was offered.")
+            self._log("[REPO] Unknown or missing RepoDecision; safe read-only fallback shown.")
+        self.pending_split_args = None
+
+    def _prepare_repo_action(self, action: str) -> None:
+        raw = self.source.get().strip().strip('"')
+        token = self._source_probe_token
+        if not raw or self._source_kind != "folder" or not self.repo_mode.get():
+            messagebox.showwarning("Repository Mode", "Select a folder and enable Repository Mode first.")
+            return
+        if not self._repo_view.get("can_run_repo"):
+            messagebox.showwarning("Repository Mode", self.repo_banner.get())
+            return
+        handoff_rel = self.repo_handoff_dir.get().strip() or "riri-ai-handoff"
+        use_repo_root = bool(self._repo_use_root)
+        manual_repo_root = bool(self._repo_view.get("manual_repo_root"))
+        published = self._last_published_handoff
+        self.status.set(f"Validating Repository Mode handoff before {action}...")
+        self._set_busy(True)
+
+        def worker() -> None:
+            try:
+                from .repo_scope import (
+                    ScopePathError, detect_repository_root,
+                    manual_repository_scope, resolve_handoff_root,
+                )
+                detection = detect_repository_root(Path(raw).expanduser())
+                if detection.status == "detected" and detection.repository_root is not None:
+                    root = detection.repository_root
+                    scan_scope = detection.scan_scope
+                    handoff_root = resolve_handoff_root(root, handoff_rel)
+                    if use_repo_root:
+                        scan_scope = root
+                elif detection.status == "not_found" and manual_repo_root:
+                    scope = manual_repository_scope(Path(raw).expanduser(), handoff_rel=handoff_rel)
+                    root, scan_scope, handoff_root = scope.repository_root, scope.scan_scope, scope.handoff_root
+                else:
+                    raise ScopePathError(
+                        detection.diagnostic or f"Repository detection is blocked: {detection.status}"
+                    )
+                if action == "open" and published is not None:
+                    handoff_root = published
+                self.messages.put((
+                    "repo_action_ready",
+                    (token, raw, action, str(handoff_root), str(root), str(scan_scope)),
+                ))
+            except Exception as exc:
+                self.messages.put(("repo_action_error", (token, raw, action, str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_repo_handoff_path(self, handoff_text: str) -> None:
+        folder = Path(handoff_text)
+
+        def worker() -> None:
+            try:
+                if not folder.is_dir():
+                    self.messages.put(("repo_action_missing", str(folder)))
+                    return
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except OSError as exc:
+                self.messages.put(("open_folder_error", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
