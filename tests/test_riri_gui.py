@@ -132,6 +132,76 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "Repository Mode refusal dialogs must use actual newline escapes, not literal backslash-n text",
         )
 
+    def test_repository_details_are_in_the_repository_settings_tab(self) -> None:
+        gui_path = Path(__file__).resolve().parents[1] / "src" / "riri_splitter" / "gui.py"
+        gui_tree = ast.parse(gui_path.read_text(encoding="utf-8"))
+        functions = {
+            node.name: node
+            for node in ast.walk(gui_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        build_paths = functions["_build_paths"]
+        build_settings = functions["_build_settings"]
+
+        settings_tabs: set[str] = set()
+        for node in ast.walk(build_settings):
+            if (
+                not isinstance(node, ast.Call)
+                or not isinstance(node.func, ast.Attribute)
+                or not isinstance(node.func.value, ast.Name)
+                or node.func.value.id != "settings"
+                or node.func.attr != "add"
+            ):
+                continue
+            for keyword in node.keywords:
+                if (
+                    keyword.arg == "text"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                ):
+                    settings_tabs.add(keyword.value.value)
+        self.assertTrue(
+            {"Split", "Options", "Repository"}.issubset(settings_tabs),
+            f"Expected Split, Options, and Repository tabs; found {sorted(settings_tabs)}",
+        )
+
+        path_self_attributes = {
+            node.attr
+            for node in ast.walk(build_paths)
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            )
+        }
+        self.assertIn("repo_mode_check", path_self_attributes)
+        self.assertIn("repo_compact_banner", path_self_attributes)
+        self.assertNotIn(
+            "repo_repository_root", path_self_attributes,
+            "Repository root path must live in the Repository settings tab",
+        )
+        self.assertNotIn(
+            "repo_use_root_button", path_self_attributes,
+            "Use repository root must live in the Repository settings tab",
+        )
+
+        settings_self_attributes = {
+            node.attr
+            for node in ast.walk(build_settings)
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            )
+        }
+        for attribute in (
+            "repo_settings_tab", "repo_handoff_dir_entry", "repo_banner_label",
+            "repo_repository_root", "repo_scan_scope", "repo_handoff_root",
+            "repo_use_root_button",
+        ):
+            self.assertIn(attribute, settings_self_attributes, attribute)
+
     def test_repo_args_omit_legacy_output_and_mutation_flags(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             settings = {

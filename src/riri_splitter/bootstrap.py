@@ -73,8 +73,8 @@ def main() -> None:
 
     startup_paths = sys.argv[1:]
     root.title("Riri Splitter")
-    root.geometry("760x460")
-    root.minsize(700, 430)
+    root.geometry("760x510")
+    root.minsize(700, 480)
     splash = ttk.Frame(root, padding=24)
     splash.pack(fill="both", expand=True)
     ttk.Label(splash, text="Riri Splitter", font=("Segoe UI", 14, "bold")).pack(pady=(120, 8))
