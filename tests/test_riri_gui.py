@@ -16,6 +16,7 @@ from riri_splitter.gui import (
     parse_repo_protocol_line,
     plan_to_estimate_view,
     repo_exit3_route,
+    repo_process_completion_route,
 )
 from riri_splitter.paths import normalize_path_text
 from riri_splitter.profiles import make_default_preset, normalize_profile
@@ -252,6 +253,40 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         self.assertEqual(repo_exit3_route(None), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 1, "reason": "unknown"}), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 2, "reason": "modified_or_extra"}), "fallback")
+
+    def test_exit_three_process_routing_never_uses_legacy_modal_in_repository_mode(self) -> None:
+        reasons = (
+            "requires_untracked_opt_in", "requires_confirmation",
+            "orphans_pending_recovery", "modified_or_extra",
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                route = repo_process_completion_route(
+                    "split", 3, repo_mode=True,
+                    decision={"schema_version": 1, "reason": reason},
+                )
+                self.assertEqual(route, "repo_refusal")
+                self.assertNotEqual(route, "legacy_existing_output")
+        for payload in (None, {"schema_version": 2, "reason": "modified_or_extra"}, {"schema_version": 1, "reason": "unknown"}):
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    repo_process_completion_route(
+                        "split", 3, repo_mode=True, decision=payload,
+                    ),
+                    "repo_fallback",
+                )
+        self.assertEqual(
+            repo_process_completion_route(
+                "split", 3, repo_mode=False, decision=None,
+            ),
+            "legacy_existing_output",
+        )
+        self.assertEqual(
+            repo_process_completion_route(
+                "split", 0, repo_mode=True, decision=None,
+            ),
+            "normal",
+        )
 
     def test_profile_capture_round_trip_keeps_legacy_values_and_excludes_runtime_paths(self) -> None:
         class Value:
