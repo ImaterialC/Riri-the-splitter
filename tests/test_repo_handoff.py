@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from riri_splitter import engine, repo_handoff, repo_publish
+from riri_splitter import engine, repo_handoff, repo_publish, repo_scope
 
 
 class RepositoryHandoffTestSupport(unittest.TestCase):
@@ -178,7 +178,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
                 large["source_sha256_raw"],
                 repo_publish.hash_source_raw(root / "src" / "large.py")[0],
             )
-            expected_pack_id = engine.repo_scope.make_stable_source_id(
+            expected_pack_id = repo_scope.make_stable_source_id(
                 "src/large.py", max_length=64
             ).lower()
             self.assertEqual(large["stable_source_id"], expected_pack_id)
