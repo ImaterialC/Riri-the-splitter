@@ -2361,7 +2361,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                        "reason": reason + (f"; {stale_note}" if stale_note else ""),
                        **diagnostics})
 
-    source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
+    if source.resolve().is_relative_to(input_root.resolve()):
+        source_relative_path = source.resolve().relative_to(input_root.resolve())
+        source_rel = source_relative_path.as_posix() if part_dir_override is not None else str(source_relative_path)
+    else:
+        source_rel = source.name
     source_lines = lines
     secret_count = _secret_warning_count(text)
     try:
