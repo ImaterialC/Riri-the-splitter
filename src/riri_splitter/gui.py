@@ -680,7 +680,7 @@ class RiriDashboard:
         self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
         self.output_browse = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
         self.output_browse.grid(row=1, column=2, padx=(4, 0), pady=2)
-        self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
+        self._tip(self.output_browse, "Choose the parent output directory. Riri never modifies the source files.")
         open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
         open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
         self._tip(open_output, "Open the selected output parent/effective container. Use the bottom-right Open Folder after Split Now to jump directly to the generated index folder.")
