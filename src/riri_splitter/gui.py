@@ -449,6 +449,12 @@ class RiriDashboard:
         self.ignore_patterns = tk.StringVar()
         self.include_sensitive = tk.BooleanVar()
         self.force = tk.BooleanVar()
+        self.repo_mode = tk.BooleanVar(value=False)
+        self.repo_handoff_dir = tk.StringVar(value="riri-ai-handoff")
+        self._repo_detection: dict[str, Any] | None = None
+        self._repo_view: dict[str, Any] = {}
+        self._repo_use_root = False
+        self._last_published_handoff: Path | None = None
         self.metrics = {
             "files": tk.StringVar(value="—"), "split": tk.StringVar(value="—"),
             "parts": tk.StringVar(value="—"), "tokens": tk.StringVar(value="—"),
@@ -484,6 +490,7 @@ class RiriDashboard:
         self._build_settings(self.project_tab)
         self.source.trace_add("write", self._source_changed)
         self.output.trace_add("write", self._output_changed)
+        self.repo_handoff_dir.trace_add("write", self._repo_handoff_changed)
         self.store = load_store()
         self.profile_store_writable = self.store.get("_store_writable", True) is True
         self.profile_store_error = str(self.store.get("_store_error", ""))
@@ -671,8 +678,8 @@ class RiriDashboard:
         self.output_entry.grid(row=1, column=1, sticky="ew", pady=2)
         self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
         self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
-        browse_output = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
-        browse_output.grid(row=1, column=2, padx=(4, 0), pady=2)
+        self.output_browse = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
+        self.output_browse.grid(row=1, column=2, padx=(4, 0), pady=2)
         self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
         open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
         open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
@@ -689,6 +696,51 @@ class RiriDashboard:
 
         self._update_output_subfolder_state()
 
+
+        repo_box = ttk.LabelFrame(box, text="Repository Mode", padding=3)
+        repo_box.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(4, 1))
+        repo_box.columnconfigure(1, weight=1)
+        self.repo_mode_check = ttk.Checkbutton(
+            repo_box, text="Enable Repository Mode", variable=self.repo_mode,
+            command=self._repo_mode_changed,
+        )
+        self.repo_mode_check.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=1)
+        self._tip(
+            self.repo_mode_check,
+            "Opt in to a validated repository-relative handoff. Detection only suggests this mode; it never enables it automatically.",
+        )
+        ttk.Label(repo_box, text="Handoff folder").grid(row=0, column=1, sticky="e", padx=(0, 5))
+        self.repo_handoff_dir_entry = ttk.Entry(
+            repo_box, textvariable=self.repo_handoff_dir, width=24,
+        )
+        self.repo_handoff_dir_entry.grid(row=0, column=2, sticky="ew", pady=1)
+        self._tip(
+            self.repo_handoff_dir_entry,
+            "Repository-relative destination for the generated handoff. Unsafe paths are rejected during background scope validation.",
+        )
+        self.repo_banner = tk.StringVar(value="Repository detection runs for folder sources.")
+        self.repo_banner_label = ttk.Label(
+            repo_box, textvariable=self.repo_banner, wraplength=690,
+            justify="left", foreground="#555555",
+        )
+        self.repo_banner_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 3))
+        self.repo_repository_root = tk.StringVar(value="—")
+        self.repo_scan_scope = tk.StringVar(value="—")
+        self.repo_handoff_root = tk.StringVar(value="—")
+        for row, (label, variable) in enumerate((
+            ("Repository root", self.repo_repository_root),
+            ("Scan scope", self.repo_scan_scope),
+            ("Handoff root", self.repo_handoff_root),
+        ), start=2):
+            ttk.Label(repo_box, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
+            path_label = ttk.Label(repo_box, textvariable=variable, foreground="#555555")
+            path_label.grid(row=row, column=1, columnspan=2, sticky="ew")
+            self._tip(path_label, "Read-only path derived from the current source selection. These runtime paths are never saved in project profiles.")
+        self.repo_use_root_button = ttk.Button(
+            repo_box, text="Use repository root", command=self._use_repository_root,
+        )
+        self.repo_use_root_button.grid(row=5, column=0, sticky="w", pady=(3, 0))
+        self.repo_use_root_button.configure(state="disabled")
 
 
     def _build_settings(self, parent: ttk.Frame) -> None:
@@ -822,6 +874,7 @@ class RiriDashboard:
             output_options, text="Create optional .gitignore",
             variable=self.create_gitignore,
         )
+        self.create_gitignore_check = self.gitignore_check
         self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
         self._tip(self.gitignore_check, "Optionally ignore generated part folders in Git. Off by default; existing .gitignore files are never overwritten.")
 
@@ -1060,6 +1113,12 @@ class RiriDashboard:
         self.ignore_patterns.set(profile["ignore_patterns"])
         self.include_sensitive.set(profile["include_sensitive"])
         self.force.set(profile["force"])
+        self.repo_mode.set(profile.get("repo_mode") is True)
+        self.repo_handoff_dir.set(str(profile.get("repo_handoff_dir") or "riri-ai-handoff"))
+        self._repo_detection = None
+        self._repo_view = {}
+        self._repo_use_root = False
+        self._last_published_handoff = None
         if self.source.get() and not self.output.get():
             self._update_default_output()
         self.loading_profile = False
@@ -1070,7 +1129,8 @@ class RiriDashboard:
         self._clear_metrics()
         self._update_source_indicator()
         self._update_source_controls()
-        self._update_output_subfolder_state()
+        self._apply_widget_states()
+        self._render_repo_detection()
 
     def _capture_profile(self) -> dict[str, Any]:
         return {
@@ -1099,6 +1159,8 @@ class RiriDashboard:
             "ignore_patterns": self.ignore_patterns.get().strip(),
             "include_sensitive": bool(self.include_sensitive.get()),
             "force": bool(self.force.get()),
+            "repo_mode": bool(self.repo_mode.get()),
+            "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
         }
 
     def _update_profile_buttons(self) -> None:
@@ -1186,6 +1248,13 @@ class RiriDashboard:
         # Do not touch the filesystem on Tk's event thread. In particular, a
         # saved UNC/network path must not delay the first window paint.
         raw = self.source.get().strip().strip('"')
+        self._repo_detection = None
+        self._repo_view = {}
+        self._repo_use_root = False
+        self._last_published_handoff = None
+        self.last_generated_folder = None
+        if self.open_generated_button is not None:
+            self.open_generated_button.configure(state="disabled")
         if self._pending_drop_raw is not None and raw != self._pending_drop_raw:
             self._pending_drop_raw = None
         self._schedule_source_probe()
@@ -1214,13 +1283,57 @@ class RiriDashboard:
 
     def _start_source_probe(self, raw: str, token: int) -> None:
         self._source_probe_after = None
+        repo_mode = bool(self.repo_mode.get())
+        handoff_rel = self.repo_handoff_dir.get().strip() or "riri-ai-handoff"
+        use_repo_root = bool(self._repo_use_root)
 
         def worker() -> None:
             try:
                 kind = source_kind(raw)
             except OSError:
                 kind = "missing"
-            self.messages.put(("source_probe_done", (token, raw, kind)))
+            details: dict[str, Any] = {
+                "status": "invalid_path", "repository_root": "",
+                "scan_scope": raw, "handoff_root": "", "diagnostic": "",
+                "scope_error": "",
+            }
+            if kind == "folder":
+                try:
+                    from .repo_scope import (
+                        ScopePathError, detect_repository_root,
+                        manual_repository_scope,
+                    )
+                    detection = detect_repository_root(Path(raw).expanduser())
+                    details.update({
+                        "status": detection.status,
+                        "repository_root": str(detection.repository_root or ""),
+                        "scan_scope": str(detection.scan_scope),
+                        "diagnostic": detection.diagnostic,
+                    })
+                    scope = None
+                    if detection.status == "detected":
+                        details["handoff_root"] = (
+                            str(detection.repository_root / handoff_rel)
+                            if detection.repository_root is not None else ""
+                        )
+                        if repo_mode:
+                            scope = detection.to_scope(handoff_rel)
+                            if use_repo_root:
+                                scope = scope.promote_scan_scope_to_repository_root()
+                    elif detection.status == "not_found" and repo_mode:
+                        scope = manual_repository_scope(Path(raw).expanduser(), handoff_rel=handoff_rel)
+                    if scope is not None:
+                        details.update({
+                            "repository_root": str(scope.repository_root),
+                            "scan_scope": str(scope.scan_scope),
+                            "handoff_root": str(scope.handoff_root),
+                        })
+                except ScopePathError as exc:
+                    details["scope_error"] = str(exc)
+                except Exception as exc:
+                    details["diagnostic"] = f"Repository detection failed safely: {type(exc).__name__}: {exc}"
+                    details["status"] = "invalid_path"
+            self.messages.put(("source_probe_done", (token, raw, kind, details)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1235,13 +1348,101 @@ class RiriDashboard:
             variable.set(normalized)
 
     def _update_source_controls(self) -> None:
-        enabled = self._source_kind == "folder"
-        state = "normal" if enabled else "disabled"
-        self.include_subfolders_check.configure(state=state)
-        self.filter_extensions_check.configure(state=state)
-        self.extensions_entry.configure(
-            state="normal" if enabled and self.filter_extensions.get() else "disabled"
+        self._apply_widget_states()
+
+    def _apply_widget_states(self) -> None:
+        states = compute_widget_states(
+            source_kind=self._source_kind,
+            repo_mode=bool(self.repo_mode.get()),
+            subfolder_enabled=bool(self.output_subfolder_enabled.get()),
+            strategy=self.strategy.get(),
+            busy=bool(self.busy),
         )
+        widgets = {
+            "output_entry": getattr(self, "output_entry", None),
+            "output_browse": getattr(self, "output_browse", None),
+            "output_subfolder_check": getattr(self, "output_subfolder_check", None),
+            "output_subfolder_entry": getattr(self, "output_subfolder_entry", None),
+            "create_gitignore_check": getattr(self, "create_gitignore_check", None),
+            "extended_context_check": getattr(self, "extended_context_check", None),
+            "group_parts_check": getattr(self, "group_parts_check", None),
+            "force_check": getattr(self, "force_check", None),
+            "repo_handoff_dir_entry": getattr(self, "repo_handoff_dir_entry", None),
+            "repo_mode_check": getattr(self, "repo_mode_check", None),
+            "include_subfolders_check": getattr(self, "include_subfolders_check", None),
+            "filter_extensions_check": getattr(self, "filter_extensions_check", None),
+            "extensions_entry": getattr(self, "extensions_entry", None),
+            "parts_entry": getattr(self, "parts_entry", None),
+            "parts_label": getattr(self, "parts_label", None),
+        }
+        for name, widget in widgets.items():
+            if widget is not None:
+                try:
+                    widget.configure(state=states[name])
+                except tk.TclError:
+                    pass
+        if self.open_generated_button is not None and not self.busy:
+            can_open = self.last_generated_folder is not None or (
+                bool(self.repo_mode.get()) and bool(self._repo_view.get("can_run_repo"))
+            )
+            self.open_generated_button.configure(state="normal" if can_open else "disabled")
+
+    def _repo_mode_changed(self) -> None:
+        self._apply_widget_states()
+        if self._source_kind == "folder":
+            self._schedule_source_probe()
+        else:
+            self._render_repo_detection()
+
+    def _repo_handoff_changed(self, *_args: Any) -> None:
+        if self.loading_profile:
+            return
+        if self._source_kind == "folder":
+            self._schedule_source_probe()
+        else:
+            self._render_repo_detection()
+
+    def _render_repo_detection(self) -> None:
+        details = self._repo_detection or {}
+        status = str(details.get("status", "invalid_path"))
+        view = classify_repo_detection(
+            status,
+            is_directory=self._source_kind == "folder",
+            repo_mode=bool(self.repo_mode.get()),
+            repository_root=str(details.get("repository_root", "")),
+            scan_scope=(
+                str(details.get("repository_root", ""))
+                if self._repo_use_root and details.get("repository_root")
+                else str(details.get("scan_scope", self.source.get()))
+            ),
+            handoff_root=str(details.get("handoff_root", "")),
+            diagnostic=str(details.get("diagnostic", "")),
+        )
+        scope_error = str(details.get("scope_error", ""))
+        if scope_error and self.repo_mode.get():
+            view.update(
+                banner_kind="blocked",
+                banner_text=f"Invalid Repository handoff folder: {scope_error}",
+                can_run_repo=False,
+                diagnostic=scope_error,
+            )
+        self._repo_view = view
+        self.repo_banner.set(view["banner_text"] or "Repository detection runs for folder sources.")
+        self.repo_repository_root.set(view.get("repository_root") or "—")
+        self.repo_scan_scope.set(view.get("scan_scope") or "—")
+        self.repo_handoff_root.set(view.get("handoff_root") or "—")
+        self.repo_use_root_button.configure(
+            state="normal" if view.get("show_use_repo_root") and not self._repo_use_root else "disabled"
+        )
+        self._apply_widget_states()
+
+    def _use_repository_root(self) -> None:
+        if not self._repo_view.get("show_use_repo_root"):
+            return
+        self._repo_use_root = True
+        self._render_repo_detection()
+        self.status.set("Repository root selected as the scan scope; the source path is unchanged.")
+        self._log("[REPO] Scan scope promoted to repository root for this session only.")
 
     def _source_options_changed(self) -> None:
         self._update_source_controls()
@@ -1249,9 +1450,7 @@ class RiriDashboard:
         self._clear_metrics()
 
     def _update_output_subfolder_state(self) -> None:
-        self.output_subfolder_entry.configure(
-            state="normal" if self.output_subfolder_enabled.get() else "disabled"
-        )
+        self._apply_widget_states()
 
     def _update_source_indicator(self) -> None:
         raw = self.source.get().strip().strip('"')
