@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .paths import normalize_path_text
+from .repo_scope import DEFAULT_HANDOFF_REL
 
 PROFILE_COUNT = 5
 STORE_VERSION = 1
@@ -73,6 +74,8 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "ignore_patterns": "",
     "include_sensitive": False,
     "force": False,
+    "repo_mode": False,
+    "repo_handoff_dir": DEFAULT_HANDOFF_REL,
 }
 
 
@@ -92,7 +95,13 @@ def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str,
     saves the current settings to a profile.
     """
     return normalize_profile(
-        {**DEFAULT_PROFILE, "source": normalize_path_text(source), "name": name},
+        {
+            **DEFAULT_PROFILE,
+            "source": normalize_path_text(source),
+            "name": name,
+            "repo_mode": False,
+            "repo_handoff_dir": DEFAULT_HANDOFF_REL,
+        },
         1,
     )
 
@@ -135,6 +144,12 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     except (TypeError, ValueError, OverflowError):
         profile["max_file_mb"] = DEFAULT_PROFILE["max_file_mb"]
     profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
+    handoff_dir = profile.get("repo_handoff_dir")
+    profile["repo_handoff_dir"] = (
+        handoff_dir.strip()
+        if isinstance(handoff_dir, str) and handoff_dir.strip()
+        else DEFAULT_HANDOFF_REL
+    )
     for key in ("source", "output"):
         profile[key] = normalize_path_text(profile[key])
     for key in ("encoding", "extensions", "ignore_patterns", "output_subfolder"):
@@ -174,8 +189,11 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
 
     # Preserve safe defaults when reading older profiles. Only JSON booleans
     # enable controls; strings such as "false" must never be truthy.
-    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context", "group_multi_file_parts", "create_gitignore"):
+    for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context", "group_multi_file_parts", "create_gitignore", "repo_mode"):
         profile[key] = profile[key] is True
+    # Repository roots belong to the current runtime selection, never a profile.
+    for key in ("repository_root", "scan_scope", "handoff_root"):
+        profile.pop(key, None)
     return profile
 
 

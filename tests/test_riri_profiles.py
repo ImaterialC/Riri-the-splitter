@@ -135,5 +135,67 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), original)
 
 
+    def test_repository_mode_profile_defaults_and_strict_normalization(self) -> None:
+        default = normalize_profile({}, 1)
+        self.assertIs(default["repo_mode"], False)
+        self.assertEqual(default["repo_handoff_dir"], "riri-ai-handoff")
+
+        enabled = normalize_profile({
+            "repo_mode": True,
+            "repo_handoff_dir": "  audit-handoff  ",
+        }, 2)
+        self.assertIs(enabled["repo_mode"], True)
+        self.assertEqual(enabled["repo_handoff_dir"], "audit-handoff")
+
+        for invalid in ("true", "false", 1, None):
+            normalized = normalize_profile({"repo_mode": invalid}, 3)
+            self.assertIs(normalized["repo_mode"], False)
+
+        for invalid in (None, 7, "", "   "):
+            normalized = normalize_profile({"repo_handoff_dir": invalid}, 4)
+            self.assertEqual(normalized["repo_handoff_dir"], "riri-ai-handoff")
+
+    def test_repository_runtime_roots_are_never_normalized_or_persisted(self) -> None:
+        runtime_roots = {
+            "repository_root": "D:/old/repository",
+            "scan_scope": "D:/old/repository/subdir",
+            "handoff_root": "D:/old/repository/riri-ai-handoff",
+        }
+        profile = normalize_profile({
+            "repo_mode": True,
+            "repo_handoff_dir": "handoff",
+            **runtime_roots,
+        }, 1)
+        for key in runtime_roots:
+            self.assertNotIn(key, profile)
+
+        with tempfile.TemporaryDirectory() as folder:
+            store_path = Path(folder) / "profiles.json"
+            save_store({"active_profile": 0, "profiles": [{
+                "repo_mode": True,
+                "repo_handoff_dir": "  review-bundle ",
+                **runtime_roots,
+            }]}, store_path)
+            raw = store_path.read_text(encoding="utf-8")
+            loaded = load_store(store_path)
+            self.assertNotIn('"repository_root"', raw)
+            self.assertNotIn('"scan_scope"', raw)
+            self.assertNotIn('"handoff_root"', raw)
+            self.assertIs(loaded["profiles"][0]["repo_mode"], True)
+            self.assertEqual(loaded["profiles"][0]["repo_handoff_dir"], "review-bundle")
+
+    def test_default_preset_resets_repository_settings_without_mutating_saved_profile(self) -> None:
+        saved = normalize_profile({
+            "name": "Saved project",
+            "repo_mode": True,
+            "repo_handoff_dir": "custom-handoff",
+        }, 1)
+        before = dict(saved)
+
+        preset = make_default_preset(source="project", name="Temporary")
+        self.assertIs(preset["repo_mode"], False)
+        self.assertEqual(preset["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertEqual(saved, before)
+
 if __name__ == "__main__":
     unittest.main()
