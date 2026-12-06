@@ -267,7 +267,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
                 "sensitive_skips": {"credential_file": 1},
             }
             exclusions_payload, truncated = repo_handoff._build_exclusions(plan, root, engine)
-            encoded = json.dumps(exclusions_payload, ensure_ascii=False).encode("utf-8")
+            encoded = repo_handoff._json_bytes(exclusions_payload)
             self.assertLessEqual(len(encoded) + 1, repo_handoff.EXCLUSIONS_MAX_BYTES)
             self.assertTrue(truncated)
             self.assertTrue(exclusions_payload["truncated"])
