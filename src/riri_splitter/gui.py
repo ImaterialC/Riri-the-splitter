@@ -302,6 +302,21 @@ def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
     return "fallback"
 
 
+def repo_process_completion_route(
+    label: str,
+    exit_code: int,
+    *,
+    repo_mode: bool,
+    decision: Optional[Mapping[str, Any]],
+) -> str:
+    """Keep Repository Mode exit-3 outcomes out of legacy Purge/Integrity UX."""
+    if label != "split" or exit_code != 3:
+        return "normal"
+    if not repo_mode:
+        return "legacy_existing_output"
+    return "repo_refusal" if repo_exit3_route(decision) != "fallback" else "repo_fallback"
+
+
 
 
 def _centered_window_origin(
@@ -2465,7 +2480,10 @@ class RiriDashboard:
                     self._log(
                         "[REPO] Handoff published. Manual review and Git staging are required; Riri never commits automatically."
                     )
-                elif label == "split" and code == 3 and self.repo_mode.get():
+                elif repo_process_completion_route(
+                    label, code, repo_mode=bool(self.repo_mode.get()),
+                    decision=repo_decision,
+                ) in {"repo_refusal", "repo_fallback"}:
                     self.pending_existing_outputs = None
                     self._handle_repo_split_refusal(repo_decision)
                 elif label == "repo_clean" and code == 3:
