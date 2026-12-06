@@ -31,6 +31,50 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
         (root / ".git").mkdir()
         return root
 
+    @staticmethod
+    def _commit_git_files(root: Path, paths: tuple[str, ...]) -> str:
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for key, value in (
+            ("user.name", "Riri Gate 5 Tests"),
+            ("user.email", "riri-gate5-tests@example.invalid"),
+        ):
+            subprocess.run(
+                ["git", "config", key, value],
+                cwd=root,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        subprocess.run(
+            ["git", "add", "--", *paths],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "commit", "-qm", "Gate 5 tracked fixture"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return result.stdout.strip()
+
     def _generate(
         self,
         root: Path,
@@ -150,6 +194,9 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             ).encode("utf-8")
             (root / "src" / "small.py").write_bytes(small_bytes)
             (root / "src" / "large.py").write_bytes(large_bytes)
+            expected_head = self._commit_git_files(
+                root, ("src/small.py", "src/large.py")
+            )
 
             code, output, handoff = self._generate(
                 root,
@@ -165,15 +212,17 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             manifest = self._load_manifest(handoff)
             self.assertEqual(manifest["mode"], "repository_handoff")
             self.assertEqual(manifest["schema_version"], 1)
-            self.assertEqual(manifest["git_head_sha"], None)
-            self.assertEqual(manifest["git_head_status"], "unavailable")
+            self.assertEqual(manifest["git_head_sha"], expected_head)
+            self.assertEqual(manifest["git_head_status"], "resolved")
             self.assertTrue(manifest["inventory_complete"])
             records = {item["canonical_path"]: item for item in manifest["files"]}
             small = records["src/small.py"]
             large = records["src/large.py"]
             self.assertFalse(small["split"])
+            self.assertEqual(small["tracking_status"], "tracked")
             self.assertIsNotNone(small["source_sha256_raw"])
             self.assertTrue(large["split"])
+            self.assertEqual(large["tracking_status"], "tracked")
             self.assertEqual(
                 large["source_sha256_raw"],
                 repo_publish.hash_source_raw(root / "src" / "large.py")[0],
@@ -428,6 +477,34 @@ class RepositoryHandoffDispatchTests(RepositoryHandoffTestSupport):
             code, output = self._run("verify", handoff)
             self.assertEqual(code, 1, output)
             self.assertIn("modified_or_extra", output)
+
+    def test_verify_fails_on_overview_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            code, output, handoff = self._generate(root)
+            self.assertEqual(code, 0, output)
+            overview = handoff / "repository-overview.md"
+            overview.write_bytes(overview.read_bytes() + b"\nmanual edit\n")
+            code, output = self._run("verify", handoff)
+            self.assertEqual(code, 1, output)
+            self.assertIn("modified_or_extra", output)
+
+    def test_legacy_clean_prunes_handoff_marker_subtree(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            code, output, handoff = self._generate(root)
+            self.assertEqual(code, 0, output)
+            (root / engine.ROOT_MARKER).write_text(
+                json.dumps({
+                    "tool_id": engine.TOOL_ID,
+                    "marker_version": 1,
+                }),
+                encoding="utf-8",
+            )
+            code, output = self._run("clean", root, "--yes")
+            self.assertEqual(code, 0, output)
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
 
     def test_orphan_recovery_and_ownership_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
