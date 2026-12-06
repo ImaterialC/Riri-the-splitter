@@ -312,13 +312,13 @@ def _read_git_head(scope: Any) -> tuple[Optional[str], str]:
                 value = raw_ref.decode("ascii", errors="strict").strip()
                 if _HEX_SHA_RE.fullmatch(value):
                     return value.lower(), "resolved"
-            except (OSError, UnicodeError):
+            except (OSError, UnicodeError, repo_publish.PublishError):
                 pass
         for base in (common_dir, git_dir):
             packed = base / "packed-refs"
             try:
                 raw_packed = _read_regular_bounded(packed, 4 * 1024 * 1024)
-            except (OSError, ValueError):
+            except (OSError, ValueError, repo_publish.PublishError):
                 continue
             try:
                 for line in raw_packed.decode("ascii", errors="strict").splitlines():
@@ -667,13 +667,21 @@ def _worst_case_part_filename(source: Path, engine_module: Any) -> str:
 
 
 def _check_windows_path_budget(scope: Any, pack_id: str, source: Path, engine_module: Any) -> None:
-    candidate = (
-        Path(scope.handoff_root)
+    filename = _worst_case_part_filename(source, engine_module)
+    final_candidate = (
+        Path(scope.handoff_root) / "packs" / f"{pack_id}_part" / filename
+    )
+    # The publisher stages directly under repository_root before atomically
+    # renaming the finished tree into handoff_root. Check both spellings; the
+    # run-id stage directory is deliberately the worst-case legal length.
+    stage_candidate = (
+        Path(scope.repository_root)
+        / ".riri-handoff-stage-99999999T235959Z-ffffffffffff"
         / "packs"
         / f"{pack_id}_part"
-        / _worst_case_part_filename(source, engine_module)
+        / filename
     )
-    if len(os.fspath(candidate)) > 240:
+    if max(len(os.fspath(final_candidate)), len(os.fspath(stage_candidate))) > 240:
         raise repo_publish.PublishSafetyError(
             "Repository handoff pack path exceeds the 240-character Windows safety limit."
         )
