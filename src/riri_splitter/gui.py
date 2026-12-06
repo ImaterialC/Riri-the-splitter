@@ -1446,11 +1446,16 @@ class RiriDashboard:
             )
         self._repo_view = view
         self.repo_banner.set(view["banner_text"] or "Repository detection runs for folder sources.")
-        self.repo_repository_root.set(view.get("repository_root") or "—")
-        self.repo_scan_scope.set(view.get("scan_scope") or "—")
-        self.repo_handoff_root.set(view.get("handoff_root") or "—")
+        if self.repo_mode.get():
+            self.repo_repository_root.set(view.get("repository_root") or "—")
+            self.repo_scan_scope.set(view.get("scan_scope") or "—")
+            self.repo_handoff_root.set(view.get("handoff_root") or "—")
+        else:
+            self.repo_repository_root.set("—")
+            self.repo_scan_scope.set("—")
+            self.repo_handoff_root.set("—")
         self.repo_use_root_button.configure(
-            state="normal" if view.get("show_use_repo_root") and not self._repo_use_root else "disabled"
+            state="normal" if view.get("show_use_repo_root") and self.repo_mode.get() and not self._repo_use_root else "disabled"
         )
         self._apply_widget_states()
 
