@@ -414,6 +414,12 @@ def _global_excludes_path(
     candidate = Path(value).expanduser()
     if not candidate.is_absolute():
         candidate = Path.home() / candidate
+    try:
+        # Inspect the configured spelling before resolving it: resolve() alone
+        # would hide a symlink that redirects outside the trusted config path.
+        _assert_no_reparse_points(candidate)
+    except _GitOperationalError as exc:
+        raise _GitOperationalError("The user-global excludes path crosses a reparse point.") from exc
     candidate = _canonical(candidate)
     if _within(candidate, repository_root):
         raise _GitOperationalError("The user-global excludes file resolves inside the untrusted repository.")
@@ -1817,12 +1823,17 @@ def build_repository_plan(
 
     deadline = _Deadline(deadline_seconds)
     try:
-        root = Path(scope.repository_root).resolve(strict=True)
-        scan_scope = Path(scope.scan_scope).resolve(strict=True)
-        handoff_root = _canonical(Path(scope.handoff_root))
-        _assert_no_reparse_points(root, require_exists=True)
-        _assert_no_reparse_points(scan_scope, require_exists=True)
-        _assert_no_reparse_points(handoff_root)
+        root_input = Path(scope.repository_root)
+        scan_input = Path(scope.scan_scope)
+        handoff_input = Path(scope.handoff_root)
+        # Check the original spelling before resolve(), otherwise a symlinked
+        # scope can disappear from the safety check after canonicalization.
+        _assert_no_reparse_points(root_input, require_exists=True)
+        _assert_no_reparse_points(scan_input, require_exists=True)
+        _assert_no_reparse_points(handoff_input)
+        root = root_input.resolve(strict=True)
+        scan_scope = scan_input.resolve(strict=True)
+        handoff_root = _canonical(handoff_input)
         scan_scope.relative_to(root)
         handoff_root.relative_to(root)
         if scan_scope == handoff_root or scan_scope.is_relative_to(handoff_root):

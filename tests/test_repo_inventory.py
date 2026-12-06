@@ -1085,5 +1085,48 @@ class RepositoryInventoryTests(unittest.TestCase):
             )
 
 
+    def test_scan_scope_symlink_is_rejected_before_canonicalization(self):
+        root, _scope = self.make_scope()
+        child = root / "child"
+        child.mkdir()
+        link = self.base / "linked-scan"
+        try:
+            link.symlink_to(child, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks unavailable: {exc}")
+        bad_scope = SimpleNamespace(
+            repository_root=root.resolve(),
+            scan_scope=link,
+            handoff_root=(root / "riri-ai-handoff"),
+            is_git_repo=True,
+        )
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(bad_scope)
+        self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_global_excludes_symlink_is_rejected_before_resolving(self):
+        root, _scope = self.make_scope()
+        target = self.base / "actual-global-ignore"
+        target.write_text("*.ignored\n", encoding="utf-8")
+        link = self.base / "linked-global-ignore"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"File symlinks unavailable: {exc}")
+        response = subprocess.CompletedProcess(
+            args=["git"], returncode=0,
+            stdout=(str(link) + "\n").encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(repo_inventory, "_run_process", return_value=response):
+            with self.assertRaises(repo_inventory._GitOperationalError):
+                repo_inventory._global_excludes_path(
+                    Path("/trusted/git"),
+                    repo_inventory._git_environment(),
+                    root,
+                    repo_inventory._Deadline(),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
