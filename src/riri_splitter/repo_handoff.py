@@ -908,6 +908,7 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
                     needles.append(encoded)
     drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
     unc = re.compile(rb"(?<!\S)(?:\\\\|//)[^\\/\s]+[\\/]")
+    posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
     for path, _relative in repo_publish._iter_regular_files(stage_dir):
         payload = path.read_bytes()
         for needle in needles:
@@ -915,9 +916,9 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
                 raise repo_publish.PublishSafetyError(
                     "A generated handoff artifact contains host-local path or identity material."
                 )
-        if drive.search(payload) or unc.search(payload):
+        if drive.search(payload) or unc.search(payload) or posix_local.search(payload):
             raise repo_publish.PublishSafetyError(
-                "A generated handoff artifact contains a drive-prefixed or UNC path."
+                "A generated handoff artifact contains a host-local absolute path."
             )
 
 def generate_repository_handoff(
