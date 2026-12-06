@@ -42,6 +42,7 @@ MAX_SECRET_PER_FILE = 20
 MAX_SECRET_PER_RUN = 200
 HANDOFF_MARKER_FILENAME = ".riri-handoff-marker.json"
 HANDOFF_MANIFEST_FILENAME = "handoff-manifest.json"
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
 class RepositoryInventoryError(RuntimeError):
@@ -132,6 +133,11 @@ def _is_reparse(path: Path, info: Optional[os.stat_result] = None) -> bool:
         return False
     except OSError:
         return True
+    try:
+        if path.is_symlink():
+            return True
+    except (OSError, ValueError):
+        return True
     if stat.S_ISLNK(result.st_mode):
         return True
     checker = getattr(os.path, "isjunction", None)
@@ -218,8 +224,10 @@ def _resolve_git_executable(
         if not entry or entry.strip() in {".", os.curdir}:
             continue
         directory = Path(entry)
+        # Relative PATH entries are CWD-relative and therefore not trusted:
+        # the working directory may itself be attacker-controlled.
         if not directory.is_absolute():
-            directory = Path.cwd() / directory
+            continue
         for name in names:
             try:
                 candidate = Path(os.path.abspath(os.fspath(directory / name)))
@@ -603,7 +611,6 @@ def _git_ignore_candidates(
         for (query, original, is_dir), record in zip(chunk, records):
             source, line, pattern, output_path = record
             if any(value is None for value in record):
-                invalid_count += 1
                 reason = "invalid_utf8_git_path"
                 if is_dir:
                     ignored_directories[original] = reason
@@ -661,7 +668,7 @@ def _glob_regex(pattern: str) -> str:
                     result.append(".*")
                     index += 2
                     continue
-                result.append(".*")
+                result.append("[^/]*")
                 index += 2
                 continue
             result.append("[^/]*")
@@ -1349,11 +1356,22 @@ def _walk_inventory(
                 if scan_rel and relative.startswith(scan_rel.rstrip("/") + "/")
                 else relative
             )
-            if fallback and _is_ignored(
-                relative, False, current_rules or [], fallback_case_sensitive
-            )[0]:
-                continue
+            if fallback:
+                ignored, provenance = _is_ignored(
+                    relative, False, current_rules or [], fallback_case_sensitive
+                )
+                if ignored:
+                    file_exclusions.append({
+                        "path": relative,
+                        "reason": "git_ignored",
+                        "rule": provenance or "",
+                    })
+                    continue
             if _user_ignore(relative_to_scan, path.name, user_patterns):
+                file_exclusions.append({
+                    "path": relative,
+                    "reason": "user_ignore_pattern",
+                })
                 continue
             files.append(
                 _FileEntry(
@@ -1645,7 +1663,7 @@ def _secret_findings(
     seen: set[tuple[int, int]] = set()
     carry = ""
     chars_before_carry = 0
-    newlines_before_carry = 0
+    line_breaks_before_carry = 0
     try:
         descriptor = os.open(item.path, flags)
         with os.fdopen(descriptor, "rb") as stream:
@@ -1657,20 +1675,22 @@ def _secret_findings(
             decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
 
             def inspect(decoded: str) -> None:
-                nonlocal carry, chars_before_carry, newlines_before_carry
+                nonlocal carry, chars_before_carry, line_breaks_before_carry
                 combined = carry + decoded
-                base_offset = chars_before_carry
-                base_line = newlines_before_carry - carry.count("\n")
                 old_length = len(carry)
                 for index, pattern in enumerate(patterns, 1):
                     for match in pattern.finditer(combined):
                         if match.end() <= old_length:
                             continue
-                        identity = (index, base_offset + match.start() - old_length)
+                        identity = (index, chars_before_carry + match.start())
                         if identity in seen:
                             continue
                         seen.add(identity)
-                        line = base_line + combined[:match.start()].count("\n") + 1
+                        line = (
+                            line_breaks_before_carry
+                            + len(_LINE_BREAK_RE.findall(combined[:match.start()]))
+                            + 1
+                        )
                         findings.append({
                             "canonical_path": item.canonical_path,
                             "line": int(line),
@@ -1678,9 +1698,13 @@ def _secret_findings(
                         })
                         if len(findings) >= MAX_SECRET_PER_FILE or len(findings) >= run_remaining:
                             return
-                chars_before_carry += len(decoded)
-                newlines_before_carry += decoded.count("\n")
-                carry = combined[-SECRET_OVERLAP_CHARS:]
+                cut = max(0, len(combined) - SECRET_OVERLAP_CHARS)
+                # Never split a CRLF pair between the accumulated prefix and carry.
+                if cut and combined[cut - 1:cut + 1] == "\r\n":
+                    cut -= 1
+                line_breaks_before_carry += len(_LINE_BREAK_RE.findall(combined[:cut]))
+                chars_before_carry += cut
+                carry = combined[cut:]
 
             while True:
                 deadline.check()
@@ -1725,7 +1749,9 @@ def _estimate_parts(
             math.ceil(byte_size / max_bytes),
             math.ceil(tokens / max_tokens),
         )
-        parts = minimum
+        # Reaching any configured split threshold makes the file a split
+        # target even when its aggregate loads would fit in one part.
+        parts = max(2, minimum)
         infeasible = False
     else:
         requested = max(2, int(target_parts))
@@ -1737,8 +1763,6 @@ def _estimate_parts(
         )
         parts = requested
         infeasible = requested < minimum
-    if parts <= 1:
-        return False, 0, 0, infeasible
     output_bytes = byte_size + parts * 1024
     return True, int(parts), int(output_bytes), bool(infeasible)
 

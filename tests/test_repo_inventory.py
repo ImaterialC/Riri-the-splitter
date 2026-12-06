@@ -218,7 +218,7 @@ class RepositoryInventoryTests(unittest.TestCase):
 
     def test_ls_files_uses_literal_top_anchored_pathspec(self):
         root, _scope = self.make_scope()
-        nested = root / ":sub"
+        nested = root / "special[dir]"
         nested.mkdir()
         scope = SimpleNamespace(
             repository_root=root.resolve(),
@@ -231,16 +231,16 @@ class RepositoryInventoryTests(unittest.TestCase):
             git_dir=root / ".git", env={}, trusted_excludes="",
         )
         completed = subprocess.CompletedProcess(
-            args=["git"], returncode=0, stdout=b":sub/file.py\x00", stderr=b""
+            args=["git"], returncode=0, stdout=b"special[dir]/file.py\x00", stderr=b""
         )
         with mock.patch.object(repo_inventory, "_git_call", return_value=completed) as call:
             paths, invalid = repo_inventory._git_tracked_paths(
                 context, scope, repo_inventory._Deadline()
             )
-        self.assertEqual(paths, {":sub/file.py"})
+        self.assertEqual(paths, {"special[dir]/file.py"})
         self.assertEqual(invalid, 0)
         argv = call.call_args.args[1]
-        self.assertIn(":(literal,top):sub", argv)
+        self.assertIn(":(literal,top)special[dir]", argv)
 
     def test_missing_tracked_path_is_reported_not_crashed(self):
         root, scope = self.make_scope()
@@ -418,30 +418,39 @@ class RepositoryInventoryTests(unittest.TestCase):
         nested = root / "nested"
         nested.mkdir()
         (nested / ".gitignore").write_text("!keep.log\n", encoding="utf-8")
-        for name in ("drop.log", "#hash.py", "!bang.py", "trailing ", "keep.py"):
+        for name in ("drop.log", "#hash.py", "!bang.py", "keep.py"):
             (root / name).write_text("x\n", encoding="utf-8")
+        if os.name != "nt":
+            (root / "trailing ").write_text("x\n", encoding="utf-8")
+        else:
+            # Windows normalizes trailing spaces in file names.
+            (root / "trailing").write_text("x\n", encoding="utf-8")
         (nested / "keep.log").write_text("keep\n", encoding="utf-8")
         (nested / "drop.log").write_text("drop\n", encoding="utf-8")
         plan = self.build_fallback(scope, self.args(all_extensions=True))
         paths = {item["canonical_path"] for item in plan["selected_files"]}
-        self.assertIn("#hash.py", paths)
-        self.assertIn("!bang.py", paths)
-        self.assertIn("trailing ", paths)
+        # Escaped leading sigils are literal ignore patterns, not negations/comments.
+        self.assertNotIn("#hash.py", paths)
+        self.assertNotIn("!bang.py", paths)
+        if os.name != "nt":
+            self.assertNotIn("trailing ", paths)
+        else:
+            self.assertIn("trailing", paths)
         self.assertIn("nested/keep.log", paths)
         self.assertNotIn("drop.log", paths)
         self.assertNotIn("nested/drop.log", paths)
 
     def test_double_star_and_bracket_globs(self):
         root, scope = self.make_scope()
-        (root / ".gitignore").write_text("build/**/[ab]?.py\n", encoding="utf-8")
-        build = root / "build" / "nested"
-        build.mkdir(parents=True)
-        (build / "a1.py").write_text("x\n", encoding="utf-8")
-        (build / "b2.py").write_text("x\n", encoding="utf-8")
-        (build / "c3.py").write_text("x\n", encoding="utf-8")
+        (root / ".gitignore").write_text("workspace/**/[ab]?.py\n", encoding="utf-8")
+        nested = root / "workspace" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "a1.py").write_text("x\n", encoding="utf-8")
+        (nested / "b2.py").write_text("x\n", encoding="utf-8")
+        (nested / "c3.py").write_text("x\n", encoding="utf-8")
         plan = self.build_fallback(scope, self.args())
         paths = {item["canonical_path"] for item in plan["selected_files"]}
-        self.assertEqual(paths, {"build/nested/c3.py"})
+        self.assertEqual(paths, {"workspace/nested/c3.py"})
 
     def test_case_insensitive_match_is_available_on_any_filesystem(self):
         rules = repo_inventory._parse_ignore_lines("FOO.PY\n")
@@ -620,7 +629,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         (root / ".riri-purge-stage-run123").mkdir()
         (root / ".backup-previous").mkdir()
         (root / "source_part.tmp-abcd1234").mkdir()
-        with mock.patch.object(engine, "_owned_part_dir", side_effect=lambda path: path == legacy):
+        with mock.patch.object(engine, "_owned_part_dir", return_value=True):
             plan = self.build_fallback(scope)
         reasons = {item.get("path"): item["reason"] for item in plan["exclusion_rollups"]}
         self.assertEqual(reasons["large_source_part"], "legacy_riri_part_directory")
@@ -659,7 +668,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         serialized = json.dumps(plan)
         self.assertTrue(plan["secret_warnings"])
         self.assertEqual(plan["secret_warnings"][0]["canonical_path"], "source.py")
-        self.assertGreaterEqual(plan["secret_warnings"][0]["line"], 1)
+        self.assertEqual(plan["secret_warnings"][0]["line"], 1)
         self.assertIn("pattern_name", plan["secret_warnings"][0])
         self.assertNotIn("synthetic_secret_value_98765", serialized)
 
@@ -1014,6 +1023,43 @@ class RepositoryInventoryTests(unittest.TestCase):
             for warning in plan["secret_warnings"]
         ))
         self.assertNotIn("a_synthetic_secret_value_12345", json.dumps(plan))
+
+
+    def test_threshold_hit_is_split_target_even_when_single_part_would_fit(self):
+        split, parts, output_bytes, infeasible = repo_inventory._estimate_parts(
+            line_count=300,
+            byte_size=1024,
+            tokens=100,
+            args=self.args(
+                threshold_lines=300,
+                threshold_bytes=10**9,
+                max_lines=600,
+                max_bytes=64 * 1024,
+                max_tokens=9000,
+            ),
+        )
+        self.assertTrue(split)
+        self.assertEqual(parts, 2)
+        self.assertGreater(output_bytes, 1024)
+        self.assertFalse(infeasible)
+
+    def test_file_symlink_is_collapsed_as_reparse_point_when_supported(self):
+        root, scope = self.make_scope()
+        external = self.base / "external.py"
+        external.write_text("outside = True\n", encoding="utf-8")
+        link = root / "linked.py"
+        try:
+            link.symlink_to(external)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"File symlinks unavailable: {exc}")
+        plan = self.build_fallback(scope)
+        self.assertNotIn("linked.py", {
+            item["canonical_path"] for item in plan["selected_files"]
+        })
+        self.assertTrue(any(
+            item.get("path") == "linked.py" and item.get("reason") == "reparse_point"
+            for item in plan["exclusion_rollups"]
+        ))
 
 
 if __name__ == "__main__":
