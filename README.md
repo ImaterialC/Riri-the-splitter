@@ -27,6 +27,14 @@ The **Default** action applies the built-in baseline to the current session with
 
 Compact output is the default. Each source folder contains a small navigation index, a separate symbol catalog, and machine-only 1_MANIFEST.json. Extended context adds 2_README_AI.md and exact per-part context links; do not load the manifest into an AI prompt.
 
+## Repository Mode (v1.0)
+
+Repository Mode creates a repository-relative AI handoff at `riri-ai-handoff/` (or a validated custom relative folder). It is available for folder sources only. A detected Git repository is a **suggestion**, never an automatic mode switch: enable the Repository Mode checkbox explicitly after reviewing the displayed repository root, scan scope, and handoff root. A nested folder remains the scan scope unless you choose **Use repository root**.
+
+Repository Mode locks the ordinary output destination and incompatible output overrides without changing their saved profile values. Estimate and Split use the same read-only inventory planner. The preflight may require explicit acknowledgement for unknown Git tracking/global excludes, a broad run, or interrupted handoff recovery. A modified or extra handoff is never automatically purged or overwritten. Verify checks the handoff; Join selects one part pack under `packs/`; Clean removes the entire verified handoff only when its contents remain intact.
+
+After publication, inspect the generated files and `git status` yourself. Stage and commit only the handoff files you intentionally reviewed. Riri never runs Git commit or staging commands. The **6 · Default** preset turns Repository Mode off for the working session and restores the `riri-ai-handoff` default without changing saved Project 1–5 profiles.
+
 ## Documentation
 
 - **[Getting started](docs/user/GETTING_STARTED.md):** human-oriented setup and task walkthrough.

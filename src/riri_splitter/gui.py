@@ -11,10 +11,11 @@ import threading
 import math
 import time
 import json
+import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Any
+from typing import Any, Mapping, Optional
 
 from .extensions import SUPPORTED_EXTENSIONS
 from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
@@ -26,6 +27,348 @@ from .log import SessionLog
 APP_DIR = Path(__file__).resolve().parent
 MAX_LOG_LINES = 10000
 DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
+
+
+MANUAL_NON_GIT_NOTICE = (
+    "Manual project root selected. Git tracking and ignore visibility "
+    "cannot be inferred because no validated Git working-tree marker was detected."
+)
+_REPO_RETRY_FLAGS = (
+    "--include-untracked", "--confirm-broad-run", "--recover-orphans",
+)
+_REPO_BLOCKING_STATUSES = {
+    "invalid_marker", "bare_repository", "inside_git_metadata",
+    "reparse_point", "walk_limit", "invalid_path",
+}
+_REPO_PROTOCOL_RE = re.compile(
+    r"^\[[^\]\r\n]+\] \[REPO\] "
+    r"(RepoDecision|RepositoryPlan|RepoHandoffPublished): (.+)$"
+)
+
+
+def build_repo_engine_args(
+    source_path: str | os.PathLike[str],
+    settings: Mapping[str, Any],
+    *,
+    use_repo_root: bool = False,
+    manual_repo_root: bool = False,
+    dry_run: bool = False,
+    retry_flags: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    """Build the restricted Repository Mode split command without legacy outputs."""
+    raw_source = normalize_path_text(os.fspath(source_path)) if source_path is not None else ""
+    if not raw_source or not raw_source.strip():
+        raise ValueError("Repository Mode requires a source directory.")
+    source = Path(raw_source).expanduser()
+    if "source_kind" in settings:
+        if settings["source_kind"] != "folder":
+            raise ValueError("Repository Mode requires a folder source.")
+    elif not source.is_dir():
+        raise ValueError(f"Repository Mode requires an existing directory source: {raw_source}")
+
+    handoff_dir = str(settings.get("repo_handoff_dir", "riri-ai-handoff") or "").strip()
+    if not handoff_dir:
+        raise ValueError("Repository handoff directory must not be empty.")
+
+    args = [
+        "split", raw_source, "--repo-mode",
+        "--repo-handoff-dir", handoff_dir,
+    ]
+    numeric_options = (
+        ("max_lines", "--max-lines", 600),
+        ("max_bytes", "--max-bytes", 65536),
+        ("max_tokens", "--max-tokens", 9000),
+        ("threshold_lines", "--threshold-lines", 300),
+        ("threshold_bytes", "--threshold-bytes", 32768),
+        ("max_file_mb", "--max-file-mb", 128),
+    )
+    for key, flag, default in numeric_options:
+        value = settings.get(key, default)
+        if value is not None and str(value).strip():
+            args.extend([flag, str(value)])
+    encoding = str(settings.get("encoding", "auto") or "auto").strip()
+    args.extend(["--encoding", encoding or "auto"])
+
+    if settings.get("strategy") == "exact_parts":
+        args.extend(["--parts", str(settings.get("target_parts", 4))])
+    if settings.get("include_subfolders") is False:
+        args.append("--no-recursive")
+    if settings.get("filter_extensions") is False:
+        args.append("--all-extensions")
+    extensions = str(settings.get("extensions", "") or "").strip()
+    if extensions:
+        args.extend(["--extensions", extensions])
+    ignore_text = str(settings.get("ignore_patterns", "") or "")
+    for pattern in (item.strip() for item in ignore_text.split(",") if item.strip()):
+        args.extend(["--ignore", pattern])
+    if settings.get("include_sensitive") is True:
+        args.append("--include-sensitive")
+    if use_repo_root:
+        args.append("--use-repo-root")
+    if manual_repo_root:
+        args.append("--manual-repo-root")
+    if dry_run:
+        args.append("--dry-run")
+
+    seen: set[str] = set()
+    for flag in retry_flags:
+        if not isinstance(flag, str) or flag not in _REPO_RETRY_FLAGS:
+            raise ValueError(f"Unsupported Repository Mode retry flag: {flag}")
+        if flag not in seen:
+            args.append(flag)
+            seen.add(flag)
+    return args
+
+
+def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
+    """Parse only exact timestamped REPO protocol records with supported schemas."""
+    if not isinstance(line, str):
+        return None
+    match = _REPO_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    kind, encoded = match.groups()
+    try:
+        payload = json.loads(encoded)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if kind in {"RepoDecision", "RepoHandoffPublished"}:
+        schema_version = payload.get("schema_version")
+        if type(schema_version) is not int or schema_version != 1:
+            return None
+        if kind == "RepoDecision":
+            reason = payload.get("reason")
+            retry_by_reason = {
+                "requires_untracked_opt_in": "--include-untracked",
+                "requires_confirmation": "--confirm-broad-run",
+                "orphans_pending_recovery": "--recover-orphans",
+                "modified_or_extra": None,
+            }
+            if (
+                not isinstance(reason, str)
+                or reason not in retry_by_reason
+                or payload.get("retry_flag") != retry_by_reason[reason]
+            ):
+                return None
+            if reason == "requires_untracked_opt_in":
+                if not isinstance(payload.get("ignore_evaluation_mode"), str):
+                    return None
+            elif reason == "requires_confirmation":
+                count_fields = (
+                    "selected_file_count", "split_file_count",
+                    "projected_parts", "projected_output_bytes",
+                )
+                if (
+                    not isinstance(payload.get("confirmation_reasons"), list)
+                    or any(type(payload.get(field)) is not int for field in count_fields)
+                ):
+                    return None
+            elif reason == "orphans_pending_recovery":
+                if type(payload.get("orphan_count")) is not int or payload["orphan_count"] < 0:
+                    return None
+            elif reason == "modified_or_extra":
+                if (
+                    not isinstance(payload.get("handoff_rel"), str)
+                    or not payload["handoff_rel"]
+                    or not isinstance(payload.get("operation"), str)
+                    or payload["operation"] not in {"split", "clean"}
+                ):
+                    return None
+        else:
+            if not all(
+                isinstance(payload.get(field), str) and payload[field]
+                for field in ("handoff_rel", "handoff_root")
+            ):
+                return None
+    elif payload.get("mode") != "repository_inventory_plan":
+        return None
+    return kind, payload
+
+
+def classify_repo_detection(
+    detection_status: str,
+    *,
+    is_directory: bool,
+    repo_mode: bool,
+    repository_root: str = "",
+    scan_scope: str = "",
+    handoff_root: str = "",
+    diagnostic: str = "",
+) -> dict[str, Any]:
+    """Return the Repository Mode banner/action state without depending on Tk."""
+    result: dict[str, Any] = {
+        "banner_kind": "neutral",
+        "banner_text": "",
+        "can_run_repo": False,
+        "show_suggest_enable": False,
+        "show_use_repo_root": False,
+        "manual_repo_root": False,
+        "repository_root": repository_root,
+        "scan_scope": scan_scope,
+        "handoff_root": handoff_root,
+        "diagnostic": diagnostic,
+    }
+    if not is_directory:
+        result.update(
+            banner_kind="warning",
+            banner_text="Repository Mode requires a folder source; single files cannot be used.",
+        )
+        return result
+
+    status = str(detection_status or "invalid_path")
+    if status == "detected":
+        if not repo_mode:
+            result.update(
+                banner_kind="suggestion",
+                banner_text="Git repository detected. Repository Mode is optional and must be enabled explicitly.",
+                show_suggest_enable=True,
+            )
+            return result
+        result.update(
+            banner_kind="ready",
+            banner_text="Validated Git repository scope. Review the repository, scan, and handoff paths before running.",
+            can_run_repo=True,
+            show_use_repo_root=bool(
+                repository_root and scan_scope
+                and os.path.normcase(os.path.normpath(scan_scope))
+                != os.path.normcase(os.path.normpath(repository_root))
+            ),
+        )
+        return result
+
+    if status == "not_found":
+        if repo_mode:
+            result.update(
+                banner_kind="manual",
+                banner_text=MANUAL_NON_GIT_NOTICE,
+                can_run_repo=True,
+                manual_repo_root=True,
+            )
+        else:
+            result.update(
+                banner_kind="neutral",
+                banner_text="No Git repository marker was found. Enable Repository Mode only for an explicitly chosen manual project root.",
+            )
+        return result
+
+    if status in _REPO_BLOCKING_STATUSES or status not in {"detected", "not_found"}:
+        detail = diagnostic or f"Repository detection returned the blocking status: {status}."
+        result.update(
+            banner_kind="blocked",
+            banner_text=f"Repository Mode is blocked ({status}): {detail}",
+            diagnostic=detail,
+        )
+        return result
+    return result
+
+
+def compute_widget_states(
+    *,
+    source_kind: str,
+    repo_mode: bool,
+    subfolder_enabled: bool,
+    strategy: str,
+    busy: bool,
+) -> dict[str, str]:
+    """Return the authoritative enabled/disabled state for path and override controls."""
+    folder_controls = source_kind == "folder"
+    states = {
+        "output_entry": "normal",
+        "output_browse": "normal",
+        "output_subfolder_check": "normal",
+        "output_subfolder_entry": "normal" if subfolder_enabled else "disabled",
+        "create_gitignore_check": "normal",
+        "extended_context_check": "normal",
+        "group_parts_check": "normal",
+        "force_check": "normal",
+        "repo_handoff_dir_entry": "normal" if repo_mode else "disabled",
+        "repo_mode_check": "normal",
+        "include_subfolders_check": "normal" if folder_controls else "disabled",
+        "filter_extensions_check": "normal" if folder_controls else "disabled",
+        "extensions_entry": "normal" if folder_controls else "disabled",
+        "parts_entry": "normal" if strategy == "exact_parts" else "disabled",
+        "parts_label": "normal" if strategy == "exact_parts" else "disabled",
+    }
+    if repo_mode:
+        for key in (
+            "output_entry", "output_browse", "output_subfolder_check",
+            "output_subfolder_entry", "create_gitignore_check",
+            "extended_context_check", "group_parts_check", "force_check",
+        ):
+            states[key] = "disabled"
+    if busy:
+        for key in states:
+            states[key] = "disabled"
+    return states
+
+
+def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt a RepositoryPlan to compact, display-ready Estimate data."""
+    selected = int(plan.get("selected_file_count", 0) or 0)
+    split = int(plan.get("split_file_count", 0) or 0)
+    parts = int(plan.get("projected_parts", 0) or 0)
+    output_bytes = int(plan.get("projected_output_bytes", 0) or 0)
+    return {
+        "selected_file_count": selected,
+        "split_file_count": split,
+        "projected_parts": parts,
+        "projected_output_bytes": output_bytes,
+        "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
+        "inventory_complete": bool(plan.get("inventory_complete", False)),
+        "truncation_reasons": list(plan.get("truncation_reasons", []) or []),
+        "requires_confirmation": bool(plan.get("requires_confirmation", False)),
+        "confirmation_reasons": list(plan.get("confirmation_reasons", []) or []),
+        "requires_untracked_opt_in": bool(plan.get("requires_untracked_opt_in", False)),
+        "untracked_files": list(plan.get("untracked_files", []) or []),
+        "secret_warnings": list(plan.get("secret_warnings", []) or []),
+        "monolith_over_limit_candidates": list(plan.get("monolith_over_limit_candidates", []) or []),
+        "handoff_rel": str(plan.get("handoff_rel", "")),
+        "files": selected,
+        "split_candidates": split,
+        "parts": parts,
+        "tokens": 0,
+        "output_mb": output_bytes / (1024 * 1024),
+        "summary": (
+            f"{selected:,} selected · {split:,} split candidates · {parts:,} projected parts · "
+            f"{output_bytes:,} projected bytes."
+        ),
+    }
+
+
+def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
+    """Select a safe, typed exit-3 handler; unknown payloads are read-only."""
+    if (
+        not isinstance(decision, Mapping)
+        or type(decision.get("schema_version")) is not int
+        or decision.get("schema_version") != 1
+    ):
+        return "fallback"
+    reason = decision.get("reason")
+    if isinstance(reason, str) and reason in {
+        "requires_untracked_opt_in", "requires_confirmation",
+        "orphans_pending_recovery", "modified_or_extra",
+    }:
+        return reason
+    return "fallback"
+
+
+def repo_process_completion_route(
+    label: str,
+    exit_code: int,
+    *,
+    repo_mode: bool,
+    decision: Optional[Mapping[str, Any]],
+) -> str:
+    """Keep Repository Mode exit-3 outcomes out of legacy Purge/Integrity UX."""
+    if label != "split" or exit_code != 3:
+        return "normal"
+    if not repo_mode:
+        return "legacy_existing_output"
+    return "repo_refusal" if repo_exit3_route(decision) != "fallback" else "repo_fallback"
+
+
 
 
 def _centered_window_origin(
@@ -173,6 +516,12 @@ class RiriDashboard:
         self.ignore_patterns = tk.StringVar()
         self.include_sensitive = tk.BooleanVar()
         self.force = tk.BooleanVar()
+        self.repo_mode = tk.BooleanVar(value=False)
+        self.repo_handoff_dir = tk.StringVar(value="riri-ai-handoff")
+        self._repo_detection: dict[str, Any] | None = None
+        self._repo_view: dict[str, Any] = {}
+        self._repo_use_root = False
+        self._last_published_handoff: Path | None = None
         self.metrics = {
             "files": tk.StringVar(value="—"), "split": tk.StringVar(value="—"),
             "parts": tk.StringVar(value="—"), "tokens": tk.StringVar(value="—"),
@@ -208,6 +557,7 @@ class RiriDashboard:
         self._build_settings(self.project_tab)
         self.source.trace_add("write", self._source_changed)
         self.output.trace_add("write", self._output_changed)
+        self.repo_handoff_dir.trace_add("write", self._repo_handoff_changed)
         self.store = load_store()
         self.profile_store_writable = self.store.get("_store_writable", True) is True
         self.profile_store_error = str(self.store.get("_store_error", ""))
@@ -395,9 +745,9 @@ class RiriDashboard:
         self.output_entry.grid(row=1, column=1, sticky="ew", pady=2)
         self.output_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.output))
         self._tip(self.output_entry, "Output parent chosen by you. Riri creates a separate extension-free *_part folder for each source here, optionally beneath the subfolder named to the right.")
-        browse_output = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
-        browse_output.grid(row=1, column=2, padx=(4, 0), pady=2)
-        self._tip(browse_output, "Choose the parent output directory. Riri never modifies the source files.")
+        self.output_browse = ttk.Button(box, text="📂", command=self._browse_output, style="Utility.TButton", width=3)
+        self.output_browse.grid(row=1, column=2, padx=(4, 0), pady=2)
+        self._tip(self.output_browse, "Choose the parent output directory. Riri never modifies the source files.")
         open_output = ttk.Button(box, text="↗", command=self._open_output_folder, style="Utility.TButton", width=3)
         open_output.grid(row=1, column=3, padx=(4, 0), pady=2)
         self._tip(open_output, "Open the selected output parent/effective container. Use the bottom-right Open Folder after Split Now to jump directly to the generated index folder.")
@@ -413,6 +763,51 @@ class RiriDashboard:
 
         self._update_output_subfolder_state()
 
+
+        repo_box = ttk.LabelFrame(box, text="Repository Mode", padding=3)
+        repo_box.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(4, 1))
+        repo_box.columnconfigure(1, weight=1)
+        self.repo_mode_check = ttk.Checkbutton(
+            repo_box, text="Enable Repository Mode", variable=self.repo_mode,
+            command=self._repo_mode_changed,
+        )
+        self.repo_mode_check.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=1)
+        self._tip(
+            self.repo_mode_check,
+            "Opt in to a validated repository-relative handoff. Detection only suggests this mode; it never enables it automatically.",
+        )
+        ttk.Label(repo_box, text="Handoff folder").grid(row=0, column=1, sticky="e", padx=(0, 5))
+        self.repo_handoff_dir_entry = ttk.Entry(
+            repo_box, textvariable=self.repo_handoff_dir, width=24,
+        )
+        self.repo_handoff_dir_entry.grid(row=0, column=2, sticky="ew", pady=1)
+        self._tip(
+            self.repo_handoff_dir_entry,
+            "Repository-relative destination for the generated handoff. Unsafe paths are rejected during background scope validation.",
+        )
+        self.repo_banner = tk.StringVar(value="Repository detection runs for folder sources.")
+        self.repo_banner_label = ttk.Label(
+            repo_box, textvariable=self.repo_banner, wraplength=690,
+            justify="left", foreground="#555555",
+        )
+        self.repo_banner_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 3))
+        self.repo_repository_root = tk.StringVar(value="—")
+        self.repo_scan_scope = tk.StringVar(value="—")
+        self.repo_handoff_root = tk.StringVar(value="—")
+        for row, (label, variable) in enumerate((
+            ("Repository root", self.repo_repository_root),
+            ("Scan scope", self.repo_scan_scope),
+            ("Handoff root", self.repo_handoff_root),
+        ), start=2):
+            ttk.Label(repo_box, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
+            path_label = ttk.Label(repo_box, textvariable=variable, foreground="#555555")
+            path_label.grid(row=row, column=1, columnspan=2, sticky="ew")
+            self._tip(path_label, "Read-only path derived from the current source selection. These runtime paths are never saved in project profiles.")
+        self.repo_use_root_button = ttk.Button(
+            repo_box, text="Use repository root", command=self._use_repository_root,
+        )
+        self.repo_use_root_button.grid(row=5, column=0, sticky="w", pady=(3, 0))
+        self.repo_use_root_button.configure(state="disabled")
 
 
     def _build_settings(self, parent: ttk.Frame) -> None:
@@ -546,6 +941,7 @@ class RiriDashboard:
             output_options, text="Create optional .gitignore",
             variable=self.create_gitignore,
         )
+        self.create_gitignore_check = self.gitignore_check
         self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
         self._tip(self.gitignore_check, "Optionally ignore generated part folders in Git. Off by default; existing .gitignore files are never overwritten.")
 
@@ -784,6 +1180,12 @@ class RiriDashboard:
         self.ignore_patterns.set(profile["ignore_patterns"])
         self.include_sensitive.set(profile["include_sensitive"])
         self.force.set(profile["force"])
+        self.repo_mode.set(profile.get("repo_mode") is True)
+        self.repo_handoff_dir.set(str(profile.get("repo_handoff_dir") or "riri-ai-handoff"))
+        self._repo_detection = None
+        self._repo_view = {}
+        self._repo_use_root = False
+        self._last_published_handoff = None
         if self.source.get() and not self.output.get():
             self._update_default_output()
         self.loading_profile = False
@@ -794,7 +1196,8 @@ class RiriDashboard:
         self._clear_metrics()
         self._update_source_indicator()
         self._update_source_controls()
-        self._update_output_subfolder_state()
+        self._apply_widget_states()
+        self._render_repo_detection()
 
     def _capture_profile(self) -> dict[str, Any]:
         return {
@@ -823,6 +1226,8 @@ class RiriDashboard:
             "ignore_patterns": self.ignore_patterns.get().strip(),
             "include_sensitive": bool(self.include_sensitive.get()),
             "force": bool(self.force.get()),
+            "repo_mode": bool(self.repo_mode.get()),
+            "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
         }
 
     def _update_profile_buttons(self) -> None:
@@ -910,6 +1315,13 @@ class RiriDashboard:
         # Do not touch the filesystem on Tk's event thread. In particular, a
         # saved UNC/network path must not delay the first window paint.
         raw = self.source.get().strip().strip('"')
+        self._repo_detection = None
+        self._repo_view = {}
+        self._repo_use_root = False
+        self._last_published_handoff = None
+        self.last_generated_folder = None
+        if self.open_generated_button is not None:
+            self.open_generated_button.configure(state="disabled")
         if self._pending_drop_raw is not None and raw != self._pending_drop_raw:
             self._pending_drop_raw = None
         self._schedule_source_probe()
@@ -930,6 +1342,7 @@ class RiriDashboard:
             self._source_kind = "missing"
             self._update_source_indicator()
             self._update_source_controls()
+            self._render_repo_detection()
             return
         self._source_kind = "checking"
         self._update_source_indicator()
@@ -938,13 +1351,57 @@ class RiriDashboard:
 
     def _start_source_probe(self, raw: str, token: int) -> None:
         self._source_probe_after = None
+        repo_mode = bool(self.repo_mode.get())
+        handoff_rel = self.repo_handoff_dir.get().strip() or "riri-ai-handoff"
+        use_repo_root = bool(self._repo_use_root)
 
         def worker() -> None:
             try:
                 kind = source_kind(raw)
             except OSError:
                 kind = "missing"
-            self.messages.put(("source_probe_done", (token, raw, kind)))
+            details: dict[str, Any] = {
+                "status": "invalid_path", "repository_root": "",
+                "scan_scope": raw, "handoff_root": "", "diagnostic": "",
+                "scope_error": "",
+            }
+            if kind == "folder":
+                try:
+                    from .repo_scope import (
+                        ScopePathError, detect_repository_root,
+                        manual_repository_scope,
+                    )
+                    detection = detect_repository_root(Path(raw).expanduser())
+                    details.update({
+                        "status": detection.status,
+                        "repository_root": str(detection.repository_root or ""),
+                        "scan_scope": str(detection.scan_scope),
+                        "diagnostic": detection.diagnostic,
+                    })
+                    scope = None
+                    if detection.status == "detected":
+                        details["handoff_root"] = (
+                            str(detection.repository_root / handoff_rel)
+                            if detection.repository_root is not None else ""
+                        )
+                        if repo_mode:
+                            scope = detection.to_scope(handoff_rel)
+                            if use_repo_root:
+                                scope = scope.promote_scan_scope_to_repository_root()
+                    elif detection.status == "not_found" and repo_mode:
+                        scope = manual_repository_scope(Path(raw).expanduser(), handoff_rel=handoff_rel)
+                    if scope is not None:
+                        details.update({
+                            "repository_root": str(scope.repository_root),
+                            "scan_scope": str(scope.scan_scope),
+                            "handoff_root": str(scope.handoff_root),
+                        })
+                except ScopePathError as exc:
+                    details["scope_error"] = str(exc)
+                except Exception as exc:
+                    details["diagnostic"] = f"Repository detection failed safely: {type(exc).__name__}: {exc}"
+                    details["status"] = "invalid_path"
+            self.messages.put(("source_probe_done", (token, raw, kind, details)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -959,13 +1416,114 @@ class RiriDashboard:
             variable.set(normalized)
 
     def _update_source_controls(self) -> None:
-        enabled = self._source_kind == "folder"
-        state = "normal" if enabled else "disabled"
-        self.include_subfolders_check.configure(state=state)
-        self.filter_extensions_check.configure(state=state)
-        self.extensions_entry.configure(
-            state="normal" if enabled and self.filter_extensions.get() else "disabled"
+        self._apply_widget_states()
+
+    def _apply_widget_states(self) -> None:
+        states = compute_widget_states(
+            source_kind=self._source_kind,
+            repo_mode=bool(self.repo_mode.get()),
+            subfolder_enabled=bool(self.output_subfolder_enabled.get()),
+            strategy=self.strategy.get(),
+            busy=bool(self.busy),
         )
+        if self._source_kind == "folder" and not self.filter_extensions.get():
+            states["extensions_entry"] = "disabled"
+        widgets = {
+            "output_entry": getattr(self, "output_entry", None),
+            "output_browse": getattr(self, "output_browse", None),
+            "output_subfolder_check": getattr(self, "output_subfolder_check", None),
+            "output_subfolder_entry": getattr(self, "output_subfolder_entry", None),
+            "create_gitignore_check": getattr(self, "create_gitignore_check", None),
+            "extended_context_check": getattr(self, "extended_context_check", None),
+            "group_parts_check": getattr(self, "group_parts_check", None),
+            "force_check": getattr(self, "force_check", None),
+            "repo_handoff_dir_entry": getattr(self, "repo_handoff_dir_entry", None),
+            "repo_mode_check": getattr(self, "repo_mode_check", None),
+            "include_subfolders_check": getattr(self, "include_subfolders_check", None),
+            "filter_extensions_check": getattr(self, "filter_extensions_check", None),
+            "extensions_entry": getattr(self, "extensions_entry", None),
+            "parts_entry": getattr(self, "parts_entry", None),
+            "parts_label": getattr(self, "parts_label", None),
+        }
+        for name, widget in widgets.items():
+            if widget is not None:
+                try:
+                    widget.configure(state=states[name])
+                except tk.TclError:
+                    pass
+        if self.open_generated_button is not None and not self.busy:
+            can_open = self.last_generated_folder is not None or (
+                bool(self.repo_mode.get()) and bool(self._repo_view.get("can_run_repo"))
+            )
+            self.open_generated_button.configure(state="normal" if can_open else "disabled")
+
+    def _repo_mode_changed(self) -> None:
+        self._apply_widget_states()
+        if self._source_kind == "folder":
+            self._schedule_source_probe()
+        else:
+            self._render_repo_detection()
+
+    def _repo_handoff_changed(self, *_args: Any) -> None:
+        if self.loading_profile:
+            return
+        if self._source_kind == "folder":
+            self._schedule_source_probe()
+        else:
+            self._render_repo_detection()
+
+    def _render_repo_detection(self) -> None:
+        details = self._repo_detection or {}
+        status = str(details.get("status", "invalid_path"))
+        view = classify_repo_detection(
+            status,
+            is_directory=self._source_kind == "folder",
+            repo_mode=bool(self.repo_mode.get()),
+            repository_root=str(details.get("repository_root", "")),
+            scan_scope=(
+                str(details.get("repository_root", ""))
+                if self._repo_use_root and details.get("repository_root")
+                else str(details.get("scan_scope", self.source.get()))
+            ),
+            handoff_root=str(details.get("handoff_root", "")),
+            diagnostic=str(details.get("diagnostic", "")),
+        )
+        scope_error = str(details.get("scope_error", ""))
+        if scope_error and self.repo_mode.get():
+            view.update(
+                banner_kind="blocked",
+                banner_text=f"Invalid Repository handoff folder: {scope_error}",
+                can_run_repo=False,
+                diagnostic=scope_error,
+            )
+        if self._source_kind == "checking":
+            view.update(
+                banner_kind="neutral",
+                banner_text="Checking repository scope in the background...",
+                can_run_repo=False,
+            )
+        self._repo_view = view
+        self.repo_banner.set(view["banner_text"] or "Repository detection runs for folder sources.")
+        if self.repo_mode.get():
+            self.repo_repository_root.set(view.get("repository_root") or "—")
+            self.repo_scan_scope.set(view.get("scan_scope") or "—")
+            self.repo_handoff_root.set(view.get("handoff_root") or "—")
+        else:
+            self.repo_repository_root.set("—")
+            self.repo_scan_scope.set("—")
+            self.repo_handoff_root.set("—")
+        self.repo_use_root_button.configure(
+            state="normal" if view.get("show_use_repo_root") and self.repo_mode.get() and not self._repo_use_root else "disabled"
+        )
+        self._apply_widget_states()
+
+    def _use_repository_root(self) -> None:
+        if not self._repo_view.get("show_use_repo_root"):
+            return
+        self._repo_use_root = True
+        self._render_repo_detection()
+        self.status.set("Repository root selected as the scan scope; the source path is unchanged.")
+        self._log("[REPO] Scan scope promoted to repository root for this session only.")
 
     def _source_options_changed(self) -> None:
         self._update_source_controls()
@@ -973,9 +1531,7 @@ class RiriDashboard:
         self._clear_metrics()
 
     def _update_output_subfolder_state(self) -> None:
-        self.output_subfolder_entry.configure(
-            state="normal" if self.output_subfolder_enabled.get() else "disabled"
-        )
+        self._apply_widget_states()
 
     def _update_source_indicator(self) -> None:
         raw = self.source.get().strip().strip('"')
@@ -1073,6 +1629,9 @@ class RiriDashboard:
         threading.Thread(target=worker, daemon=True).start()
 
     def _open_generated_folder(self) -> None:
+        if self.repo_mode.get():
+            self._prepare_repo_action("open")
+            return
         folder = self.last_generated_folder
         if folder is None:
             messagebox.showinfo("Open Folder", "Run Split Now or Clean Output first.")
@@ -1128,13 +1687,16 @@ class RiriDashboard:
         if self._source_kind not in {"file", "folder"}:
             raise ValueError(f"Source path is not an existing file or folder: {source_text}")
         source = Path(source_text).expanduser()
-        if not output_text:
+        repo_mode = bool(self.repo_mode.get())
+        if not output_text and not repo_mode:
             raise ValueError("Choose an output folder.")
-        output_base = Path(output_text).expanduser()
-        output = resolve_output_path(
-            output_base,
-            bool(self.output_subfolder_enabled.get()),
-            self.output_subfolder.get(),
+        output_base = Path(output_text).expanduser() if output_text else None
+        output = (
+            None if repo_mode else resolve_output_path(
+                output_base,
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
         )
         def integer(label: str, raw: str, minimum: int) -> int:
             try:
@@ -1162,6 +1724,8 @@ class RiriDashboard:
             "source_kind": self._source_kind,
             "output": output,
             "output_base": output_base,
+            "repo_mode": repo_mode,
+            "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
             "strategy": strategy,
             "target_parts": integer("Exact part count", self.target_parts.get(), 2),
             "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),
@@ -1224,8 +1788,7 @@ class RiriDashboard:
         self.busy = busy
         for button in self.action_buttons:
             button.configure(state="disabled" if busy else "normal")
-        if self.open_generated_button is not None and not busy and self.last_generated_folder is None:
-            self.open_generated_button.configure(state="disabled")
+        self._apply_widget_states()
 
     def _estimate(self) -> None:
         if self.busy:
@@ -1235,6 +1798,22 @@ class RiriDashboard:
             config = self._read_settings()
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
+            return
+        if self.repo_mode.get():
+            if not self._repo_view.get("can_run_repo"):
+                messagebox.showwarning("Repository Mode", self.repo_banner.get())
+                return
+            try:
+                repo_args = build_repo_engine_args(
+                    config["source"], config,
+                    use_repo_root=self._repo_use_root,
+                    manual_repo_root=bool(self._repo_view.get("manual_repo_root")),
+                    dry_run=True,
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Repository Estimate", str(exc))
+                return
+            self._run_engine(repo_args, "repo_estimate")
             return
         estimate_config = {
             **config,
@@ -1416,7 +1995,20 @@ class RiriDashboard:
                 )
                 assert process.stdout is not None
                 history_error = ""
+                repo_decision: dict[str, Any] | None = None
+                repo_plan: dict[str, Any] | None = None
+                repo_published: dict[str, Any] | None = None
                 for line in process.stdout:
+                    protocol = parse_repo_protocol_line(line)
+                    if protocol is not None:
+                        protocol_kind, protocol_payload = protocol
+                        if protocol_kind == "RepoDecision":
+                            repo_decision = protocol_payload
+                        elif protocol_kind == "RepositoryPlan":
+                            repo_plan = protocol_payload
+                        elif protocol_kind == "RepoHandoffPublished":
+                            repo_published = protocol_payload
+                        self.messages.put(("repo_protocol", (label, protocol_kind, protocol_payload)))
                     confirm_marker = "[CONFIRM] Existing Riri output: "
                     if confirm_marker in line:
                         payload_text = line.split(confirm_marker, 1)[1].strip()
@@ -1438,9 +2030,202 @@ class RiriDashboard:
                             history_error = str(exc)
                 if history_error:
                     self.messages.put(("history_error", history_error))
-                self.messages.put(("process_done", (label, process.wait())))
+                self.messages.put((
+                    "process_done",
+                    (label, process.wait(), repo_decision, repo_plan, repo_published),
+                ))
             except Exception as exc:
                 self.messages.put(("process_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+    def _show_repo_estimate(self, plan: Mapping[str, Any]) -> None:
+        view = plan_to_estimate_view(plan)
+        self.metrics["files"].set(f"{view['files']:,}")
+        self.metrics["split"].set(f"{view['split_candidates']:,}")
+        self.metrics["parts"].set(f"~{view['parts']:,}")
+        self.metrics["tokens"].set("—")
+        self.metrics["output"].set(f"~{view['output_mb']:.2f} MB")
+        self.metrics["time"].set("CLI plan")
+        status = "complete" if view["inventory_complete"] else "incomplete"
+        notes = [
+            view["summary"],
+            f"Inventory: {status}; ignore evaluation: {view['ignore_evaluation_mode']}.",
+            f"Untracked opt-in required: {'yes' if view['requires_untracked_opt_in'] else 'no'}.",
+        ]
+        if view["confirmation_reasons"]:
+            notes.append("Broad-run confirmation: " + ", ".join(view["confirmation_reasons"]) + ".")
+        if view["truncation_reasons"]:
+            notes.append("Truncation: " + ", ".join(view["truncation_reasons"]) + ".")
+        if view["secret_warnings"]:
+            notes.append(f"Secret-pattern warnings: {len(view['secret_warnings'])}.")
+        if view["monolith_over_limit_candidates"]:
+            notes.append(f"Over-limit monolith candidates: {len(view['monolith_over_limit_candidates'])}.")
+        self.estimate_note.set(" ".join(notes))
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+            selected = plan.get("selected_files", [])
+            if isinstance(selected, list):
+                for item in selected[:500]:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("canonical_path", item.get("path", "(unknown file)")))
+                    tracking = str(item.get("tracking_status", "unknown")).upper()
+                    status_text = "SELECTED"
+                    if tracking != "TRACKED":
+                        status_text += f" · {tracking}"
+                    self.estimate_tree.insert(
+                        "", "end", text=name,
+                        values=(status_text, "—", "—", "—", "Repository plan", "Full"),
+                        tags=("file",),
+                    )
+        self.status.set(
+            f"Repository Estimate complete: {view['files']:,} selected · "
+            f"{view['split_candidates']:,} split candidates · {view['parts']:,} projected parts."
+        )
+        self._log(f"[REPO ESTIMATE] {view['summary']}")
+
+    def _handle_repo_split_refusal(self, decision: Optional[Mapping[str, Any]]) -> None:
+        route = repo_exit3_route(decision)
+        if not self.pending_split_args:
+            route = "fallback"
+        retry_for = {
+            "requires_untracked_opt_in": "--include-untracked",
+            "requires_confirmation": "--confirm-broad-run",
+            "orphans_pending_recovery": "--recover-orphans",
+        }
+        if route in retry_for:
+            flag = retry_for[route]
+            if not isinstance(decision, Mapping) or decision.get("retry_flag") != flag:
+                route = "fallback"
+            else:
+                if route == "requires_untracked_opt_in":
+                    title = "Review Untracked Files"
+                    message = (
+                        "Git tracking state or global excludes are unknown. Repository Mode cannot safely infer "
+                        "which local files are tracked. Review the candidate list in the activity log before opting in.\n\n"
+                        "Retry the complete preflight with --include-untracked?"
+                    )
+                elif route == "requires_confirmation":
+                    reasons = decision.get("confirmation_reasons", [])
+                    reasons_text = ", ".join(str(item) for item in reasons) if isinstance(reasons, list) else "not supplied"
+                    message = (
+                        "This Repository Mode run exceeds a broad-run confirmation threshold.\n\n"
+                        f"Selected files: {decision.get('selected_file_count', 'unknown')}\n"
+                        f"Files to split: {decision.get('split_file_count', 'unknown')}\n"
+                        f"Projected parts: {decision.get('projected_parts', 'unknown')}\n"
+                        f"Projected output bytes: {decision.get('projected_output_bytes', 'unknown')}\n"
+                        f"Reasons: {reasons_text}\n\n"
+                        "Retry the complete preflight with --confirm-broad-run?"
+                    )
+                    title = "Confirm Broad Repository Run"
+                else:
+                    title = "Recover Interrupted Handoff"
+                    message = (
+                        "Interrupted Repository Mode stage or backup directories were detected. "
+                        f"Reported orphan count: {decision.get('orphan_count', 'unknown')}.\n\n"
+                        "Retry with --recover-orphans to run the explicit recovery step and repeat preflight?"
+                    )
+                approved = messagebox.askyesno(title, message)
+                if approved:
+                    retry_args = list(self.pending_split_args or [])
+                    if flag not in retry_args:
+                        retry_args.append(flag)
+                    self.pending_split_args = retry_args
+                    self._log(f"[REPO] User explicitly approved retry with {flag}.")
+                    self._run_engine(retry_args, "split")
+                else:
+                    self.pending_split_args = None
+                    self.status.set("Repository Mode split cancelled; no handoff was published.")
+                    self._log(f"[REPO] User cancelled the {route} preflight refusal.")
+                return
+
+        if route == "modified_or_extra":
+            handoff = str(decision.get("handoff_rel", "the configured handoff directory")) if isinstance(decision, Mapping) else "the configured handoff directory"
+            operation = str(decision.get("operation", "split")) if isinstance(decision, Mapping) else "split"
+            messagebox.showwarning(
+                "Repository Handoff Needs Manual Review",
+                f"Repository Mode refused to {operation} because {handoff} contains modified or extra files. "
+                "No automatic overwrite, purge, or cleanup is offered. Review the handoff manually and preserve any user edits.",
+            )
+            self.status.set("Repository Mode refused the operation; manual handoff review is required.")
+            self._log("[REPO] Modified or extra handoff content; automatic destructive actions are disabled.")
+        else:
+            messagebox.showwarning(
+                "Repository Mode Refused",
+                "The engine returned exit code 3 without a recognized, schema-valid Repository Mode decision. "
+                "No automatic retry, purge, or integrity action is available. Review the activity log and inspect the handoff manually.",
+            )
+            self.status.set("Repository Mode returned an unrecognized refusal; no destructive action was offered.")
+            self._log("[REPO] Unknown or missing RepoDecision; safe read-only fallback shown.")
+        self.pending_split_args = None
+
+    def _prepare_repo_action(self, action: str) -> None:
+        raw = self.source.get().strip().strip('"')
+        token = self._source_probe_token
+        if not raw or self._source_kind != "folder" or not self.repo_mode.get():
+            messagebox.showwarning("Repository Mode", "Select a folder and enable Repository Mode first.")
+            return
+        if not self._repo_view.get("can_run_repo"):
+            messagebox.showwarning("Repository Mode", self.repo_banner.get())
+            return
+        handoff_rel = self.repo_handoff_dir.get().strip() or "riri-ai-handoff"
+        use_repo_root = bool(self._repo_use_root)
+        manual_repo_root = bool(self._repo_view.get("manual_repo_root"))
+        published = self._last_published_handoff
+        self.status.set(f"Validating Repository Mode handoff before {action}...")
+        self._set_busy(True)
+
+        def worker() -> None:
+            try:
+                from .repo_scope import (
+                    ScopePathError, detect_repository_root,
+                    manual_repository_scope, resolve_handoff_root,
+                )
+                detection = detect_repository_root(Path(raw).expanduser())
+                if detection.status == "detected" and detection.repository_root is not None:
+                    root = detection.repository_root
+                    scan_scope = detection.scan_scope
+                    handoff_root = resolve_handoff_root(root, handoff_rel)
+                    if use_repo_root:
+                        scan_scope = root
+                elif detection.status == "not_found" and manual_repo_root:
+                    scope = manual_repository_scope(Path(raw).expanduser(), handoff_rel=handoff_rel)
+                    root, scan_scope, handoff_root = scope.repository_root, scope.scan_scope, scope.handoff_root
+                else:
+                    raise ScopePathError(
+                        detection.diagnostic or f"Repository detection is blocked: {detection.status}"
+                    )
+                if action == "open" and published is not None:
+                    handoff_root = published
+                self.messages.put((
+                    "repo_action_ready",
+                    (token, raw, action, str(handoff_root), str(root), str(scan_scope)),
+                ))
+            except Exception as exc:
+                self.messages.put(("repo_action_error", (token, raw, action, str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_repo_handoff_path(self, handoff_text: str) -> None:
+        folder = Path(handoff_text)
+
+        def worker() -> None:
+            try:
+                if not folder.is_dir():
+                    self.messages.put(("repo_action_missing", str(folder)))
+                    return
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except OSError as exc:
+                self.messages.put(("open_folder_error", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1509,6 +2294,29 @@ class RiriDashboard:
         except (ValueError, OSError) as exc:
             messagebox.showerror("Check Settings", str(exc))
             return
+        if self.repo_mode.get():
+            if not self._repo_view.get("can_run_repo"):
+                messagebox.showwarning("Repository Mode", self.repo_banner.get())
+                return
+            try:
+                repo_args = build_repo_engine_args(
+                    config["source"], config,
+                    use_repo_root=self._repo_use_root,
+                    manual_repo_root=bool(self._repo_view.get("manual_repo_root")),
+                    dry_run=dry_run,
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Repository Mode", str(exc))
+                return
+            if dry_run:
+                self.pending_split_args = None
+                self.pending_existing_outputs = None
+                self._run_engine(repo_args, "repo_estimate")
+                return
+            self.pending_split_args = list(repo_args)
+            self.pending_existing_outputs = None
+            self._run_engine(repo_args, "split")
+            return
         args = self._engine_args(config, dry_run=dry_run)
         if dry_run:
             self.pending_split_args = None
@@ -1533,6 +2341,9 @@ class RiriDashboard:
 
     def _verify(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("verify")
+            return
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to verify",
             initialdir=self._output_initial_dir(),
@@ -1542,6 +2353,9 @@ class RiriDashboard:
 
     def _join(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("join")
+            return
         folder = filedialog.askdirectory(
             title="Choose a generated _part folder to join",
             initialdir=self._output_initial_dir(),
@@ -1555,6 +2369,9 @@ class RiriDashboard:
 
     def _clean(self) -> None:
         self._select_main_tab("log")
+        if self.repo_mode.get():
+            self._prepare_repo_action("clean")
+            return
         try:
             folder = resolve_output_path(
                 self.output.get(),
@@ -1584,11 +2401,16 @@ class RiriDashboard:
             except queue.Empty:
                 break
             if kind == "source_probe_done":
-                token, raw, probed_kind = payload
+                token, raw, probed_kind, repo_details = (
+                    (*payload, {})[:4] if isinstance(payload, tuple)
+                    else (None, "", "missing", {})
+                )
                 if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
                     self._source_kind = probed_kind
+                    self._repo_detection = repo_details if isinstance(repo_details, dict) else {}
                     self._update_source_indicator()
                     self._update_source_controls()
+                    self._render_repo_detection()
                     if self._pending_drop_raw == raw:
                         self._pending_drop_raw = None
                         if probed_kind == "missing":
@@ -1619,10 +2441,130 @@ class RiriDashboard:
                     self.open_generated_button.configure(state="normal")
             elif kind == "existing_output_confirmation":
                 self.pending_existing_outputs = payload if isinstance(payload, dict) else {"paths": []}
-            elif kind == "process_done":
-                label, code = payload
+
+            elif kind == "repo_action_ready":
+                token, raw, action, handoff_text, _root_text, _scan_text = payload
                 self._set_busy(False)
-                if label == "split" and code == 3 and self.pending_split_args is not None:
+                if token != self._source_probe_token or raw != self.source.get().strip().strip('"') or not self.repo_mode.get():
+                    continue
+                if action == "verify":
+                    check_stale = messagebox.askyesno(
+                        "Verify Repository Handoff",
+                        f"Verify the complete Repository Mode handoff at:\n\n{handoff_text}\n\n"
+                        "Include the optional stale-source check?",
+                    )
+                    verify_args = ["verify", handoff_text]
+                    if check_stale:
+                        verify_args.append("--check-stale")
+                    self._run_engine(verify_args, "verify")
+                elif action == "join":
+                    packs_dir = Path(handoff_text) / "packs"
+                    selected = filedialog.askdirectory(
+                        title="Choose one *_part pack inside Repository handoff / packs",
+                        initialdir=str(packs_dir),
+                    )
+                    if not selected:
+                        self.status.set("Repository Join cancelled.")
+                        continue
+                    selected_path = Path(selected)
+                    if (
+                        not selected_path.name.casefold().endswith("_part")
+                        or selected_path.parent.name.casefold() != "packs"
+                    ):
+                        messagebox.showwarning(
+                            "Choose One Part Pack",
+                            "Join requires one individual *_part directory located directly inside the handoff packs folder. "
+                            "The handoff root itself cannot be joined.",
+                        )
+                        continue
+                    initial = selected_path.name[:-5]
+                    destination = filedialog.asksaveasfilename(
+                        title="Save reconstructed source as", initialfile=initial,
+                    )
+                    if destination:
+                        self._run_engine(["join", str(selected_path), "--output", destination], "join")
+                    else:
+                        self.status.set("Repository Join cancelled.")
+                elif action == "clean":
+                    approved = messagebox.askyesno(
+                        "Clean Repository Handoff",
+                        f"This deletes the entire verified Repository Mode handoff directory:\n\n{handoff_text}\n\n"
+                        "The engine verifies ownership and integrity immediately before deletion. "
+                        "Any modified or extra file causes Clean to refuse with exit code 3 rather than deleting user edits. "
+                        "Continue?",
+                    )
+                    if approved:
+                        self._run_engine(["clean", handoff_text, "--yes"], "repo_clean")
+                    else:
+                        self.status.set("Repository Clean cancelled; the handoff directory was left untouched.")
+                elif action == "open":
+                    self._open_repo_handoff_path(handoff_text)
+            elif kind == "repo_action_error":
+                token, raw, action, error = payload
+                self._set_busy(False)
+                if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
+                    self.status.set(f"Repository Mode {action} was blocked by scope validation.")
+                    messagebox.showerror(
+                        "Repository Scope Validation",
+                        f"Could not safely resolve the handoff directory for {action}:\n\n{error}",
+                    )
+            elif kind == "repo_action_missing":
+                self.status.set("The Repository Mode handoff has not been generated yet.")
+                messagebox.showinfo(
+                    "Repository Handoff Not Found",
+                    f"No published handoff directory exists yet:\n\n{payload}\n\nRun Estimate or Split Now after reviewing the detected scope.",
+                )
+            elif kind == "process_done":
+                label, code, repo_decision, repo_plan, repo_published = (
+                    (*payload, None, None, None)[:5]
+                    if isinstance(payload, tuple) else (str(payload), 2, None, None, None)
+                )
+                self._set_busy(False)
+                if label == "repo_estimate":
+                    if code == 0 and isinstance(repo_plan, dict):
+                        self._show_repo_estimate(repo_plan)
+                    else:
+                        self.status.set(f"Repository Estimate returned exit code {code}.")
+                        messagebox.showwarning(
+                            "Repository Estimate",
+                            "The engine did not return a valid RepositoryPlan. Review the activity log for details.",
+                        )
+                elif label == "split" and code == 0 and self.repo_mode.get():
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    if isinstance(repo_published, dict) and repo_published.get("schema_version") == 1:
+                        handoff = str(repo_published.get("handoff_root", ""))
+                        self._last_published_handoff = Path(handoff) if handoff else None
+                        self.last_generated_folder = self._last_published_handoff
+                        self._apply_widget_states()
+                    self.status.set(
+                        "Repository handoff published. Review git status and manually stage/commit only the files you intend."
+                    )
+                    self._log(
+                        "[REPO] Handoff published. Manual review and Git staging are required; Riri never commits automatically."
+                    )
+                elif repo_process_completion_route(
+                    label, code, repo_mode=bool(self.repo_mode.get()),
+                    decision=repo_decision,
+                ) in {"repo_refusal", "repo_fallback"}:
+                    self.pending_existing_outputs = None
+                    self._handle_repo_split_refusal(repo_decision)
+                elif label == "repo_clean" and code == 3:
+                    self._last_published_handoff = None
+                    self.last_generated_folder = None
+                    self._apply_widget_states()
+                    messagebox.showwarning(
+                        "Repository Clean Refused",
+                        "Clean refused because the handoff contains modified or extra files. "
+                        "No files were deleted. Review the handoff manually and preserve user changes.",
+                    )
+                    self.status.set("Repository Clean refused; modified or extra content was preserved.")
+                elif label == "repo_clean" and code == 0:
+                    self._last_published_handoff = None
+                    self.last_generated_folder = None
+                    self._apply_widget_states()
+                    self.status.set("Verified Repository Mode handoff removed.")
+                elif label == "split" and code == 3 and self.pending_split_args is not None:
                     action = self._ask_existing_output_action(self.pending_existing_outputs or {"paths": []})
                     split_args = self.pending_split_args
                     self.pending_split_args = None

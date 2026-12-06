@@ -44,6 +44,24 @@ Do not routinely load machine-only `1_MANIFEST.json` into an AI prompt. It exist
 
 The five project profiles keep independent source paths, output locations, budgets, and scan options. Use **Save Profile** to persist the active profile immediately. Profiles are stored in your user configuration directory, not inside the project being split.
 
+## 6. Use Repository Mode
+
+Repository Mode is an explicit, folder-only workflow that publishes an AI handoff inside the selected project, normally at `riri-ai-handoff/`. When a folder is inside a validated Git working tree, the GUI displays a suggestion but does not enable the mode for you. Review the three read-only paths before opting in:
+
+- **Repository root:** the detected Git working-tree root.
+- **Scan scope:** the selected folder, which can be narrower than the repository root.
+- **Handoff root:** the repository-relative destination for generated handoff files.
+
+Use **Use repository root** only when you intend to scan the whole repository. The source field itself is not rewritten. A folder without a valid Git marker can be used only as an explicitly selected manual project root; the GUI explains that Git tracking and ignore visibility cannot be inferred. Single-file selections and invalid/unsafe repository markers are blocked.
+
+While Repository Mode is enabled, the normal Output destination, Use subfolder, Create optional .gitignore, Extended AI context, Group multi-file results, and Force refresh controls are locked. Their profile values are retained; switching modes does not silently rewrite those settings. The handoff folder can be changed to another safe repository-relative path. Invalid or unsafe paths are reported instead of silently replaced.
+
+Run **Estimate** to execute the same read-only Repository Mode inventory planner used by Split. Review untracked-file/global-exclude uncertainty, secret-pattern warnings, truncation, and broad-run confirmation details. When Split Now requires untracked acknowledgement, broad-run confirmation, or orphan recovery, the GUI presents a separate explicit retry prompt and repeats the preflight. A handoff containing modified or extra files is a read-only refusal: Riri does not offer the legacy Purge or Check Integrity actions for it.
+
+**Verify Parts** verifies the whole published handoff and optionally checks whether source files have changed. **Join Parts** asks you to select one individual `*_part` directory inside the handoff's `packs/` folder. **Clean Output** asks for confirmation before deleting the entire verified handoff; it refuses with exit code 3 if it finds modified or extra files. **Open Folder** opens the last published handoff, or the resolved handoff location when it exists.
+
+After Split succeeds, manually review the handoff and inspect `git status`. Use Git yourself to stage and commit only the files you intend to share. Riri never stages or commits files automatically. Repository Mode and its handoff folder setting are saved with the active Project 1–5 profile. **6 · Default** resets Repository Mode to off and the handoff folder to `riri-ai-handoff` for the current working session; it does not overwrite saved Project 1–5 profiles unless you explicitly save.
+
 ## Command-line examples
 
 Run these from the repository root in a Windows command prompt:
