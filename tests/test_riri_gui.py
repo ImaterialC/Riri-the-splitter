@@ -150,6 +150,14 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                 "schema_version": 1, "reason": "requires_untracked_opt_in",
                 "retry_flag": "--recover-orphans", "ignore_evaluation_mode": "unknown",
             }),
+            prefix + "RepoDecision: " + json.dumps({
+                "schema_version": 1, "reason": ["requires_untracked_opt_in"],
+                "retry_flag": "--include-untracked", "ignore_evaluation_mode": "unknown",
+            }),
+            prefix + "RepoDecision: " + json.dumps({
+                "schema_version": 1, "reason": "modified_or_extra",
+                "retry_flag": None, "handoff_rel": "handoff", "operation": ["clean"],
+            }),
             prefix + "RepositoryPlan: " + json.dumps({"mode": "legacy"}),
             prefix + "RepoHandoffPublished: " + json.dumps({"schema_version": 0}),
             "[2026-12-07 12:00:00] [INFO] RepoDecision: " + json.dumps(valid["RepoDecision"]),
@@ -268,6 +276,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                 )
         self.assertEqual(repo_exit3_route(None), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 1, "reason": "unknown"}), "fallback")
+        self.assertEqual(repo_exit3_route({"schema_version": 1, "reason": ["modified_or_extra"]}), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 2, "reason": "modified_or_extra"}), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": True, "reason": "modified_or_extra"}), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 1.0, "reason": "modified_or_extra"}), "fallback")
