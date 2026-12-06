@@ -1163,8 +1163,9 @@ class RepositoryInventoryTests(unittest.TestCase):
             if item.get("path") == "cache" and item.get("reason") == "git_ignore_directory"
         ]
         self.assertEqual(len(rollups), 1)
-        # cache itself is counted, but its nested directory and file are never walked.
-        self.assertLessEqual(plan["discovered_entries"], 2)
+        # The root .git marker and cache/visible.py are counted; cache's
+        # nested directory and file are never walked.
+        self.assertLessEqual(plan["discovered_entries"], 3)
 
 
 if __name__ == "__main__":
