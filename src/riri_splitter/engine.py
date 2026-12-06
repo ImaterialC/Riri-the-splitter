@@ -3770,10 +3770,16 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     except repo_publish.PublishError as exc:
         _emit(str(exc), "ERROR")
         if exc.exit_code == 3:
-            _emit_repo_decision(
-                "modified_or_extra", None,
-                handoff_rel=str(plan["handoff_rel"]), operation="split",
-            )
+            if isinstance(exc, repo_publish.OrphansPendingRecovery):
+                _emit_repo_decision(
+                    "orphans_pending_recovery", "--recover-orphans",
+                    orphan_count=0, handoff_rel=str(plan["handoff_rel"]),
+                )
+            else:
+                _emit_repo_decision(
+                    "modified_or_extra", None,
+                    handoff_rel=str(plan["handoff_rel"]), operation="split",
+                )
         return exc.exit_code
     except Exception as exc:
         _emit(f"Repository handoff failed safely: {type(exc).__name__}: {exc}", "ERROR")

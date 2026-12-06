@@ -60,7 +60,10 @@ def build_repo_engine_args(
     if not raw_source or not raw_source.strip():
         raise ValueError("Repository Mode requires a source directory.")
     source = Path(raw_source).expanduser()
-    if not source.is_dir():
+    if "source_kind" in settings:
+        if settings["source_kind"] != "folder":
+            raise ValueError("Repository Mode requires a folder source.")
+    elif not source.is_dir():
         raise ValueError(f"Repository Mode requires an existing directory source: {raw_source}")
 
     handoff_dir = str(settings.get("repo_handoff_dir", "riri-ai-handoff") or "").strip()
@@ -1493,6 +1496,12 @@ class RiriDashboard:
                 can_run_repo=False,
                 diagnostic=scope_error,
             )
+        if self._source_kind == "checking":
+            view.update(
+                banner_kind="neutral",
+                banner_text="Checking repository scope in the background...",
+                can_run_repo=False,
+            )
         self._repo_view = view
         self.repo_banner.set(view["banner_text"] or "Repository detection runs for folder sources.")
         if self.repo_mode.get():
@@ -2096,19 +2105,19 @@ class RiriDashboard:
                     title = "Review Untracked Files"
                     message = (
                         "Git tracking state or global excludes are unknown. Repository Mode cannot safely infer "
-                        "which local files are tracked. Review the candidate list in the activity log before opting in.\\n\\n"
+                        "which local files are tracked. Review the candidate list in the activity log before opting in.\n\n"
                         "Retry the complete preflight with --include-untracked?"
                     )
                 elif route == "requires_confirmation":
                     reasons = decision.get("confirmation_reasons", [])
                     reasons_text = ", ".join(str(item) for item in reasons) if isinstance(reasons, list) else "not supplied"
                     message = (
-                        "This Repository Mode run exceeds a broad-run confirmation threshold.\\n\\n"
-                        f"Selected files: {decision.get('selected_file_count', 'unknown')}\\n"
-                        f"Files to split: {decision.get('split_file_count', 'unknown')}\\n"
-                        f"Projected parts: {decision.get('projected_parts', 'unknown')}\\n"
-                        f"Projected output bytes: {decision.get('projected_output_bytes', 'unknown')}\\n"
-                        f"Reasons: {reasons_text}\\n\\n"
+                        "This Repository Mode run exceeds a broad-run confirmation threshold.\n\n"
+                        f"Selected files: {decision.get('selected_file_count', 'unknown')}\n"
+                        f"Files to split: {decision.get('split_file_count', 'unknown')}\n"
+                        f"Projected parts: {decision.get('projected_parts', 'unknown')}\n"
+                        f"Projected output bytes: {decision.get('projected_output_bytes', 'unknown')}\n"
+                        f"Reasons: {reasons_text}\n\n"
                         "Retry the complete preflight with --confirm-broad-run?"
                     )
                     title = "Confirm Broad Repository Run"
@@ -2116,7 +2125,7 @@ class RiriDashboard:
                     title = "Recover Interrupted Handoff"
                     message = (
                         "Interrupted Repository Mode stage or backup directories were detected. "
-                        f"Reported orphan count: {decision.get('orphan_count', 'unknown')}.\\n\\n"
+                        f"Reported orphan count: {decision.get('orphan_count', 'unknown')}.\n\n"
                         "Retry with --recover-orphans to run the explicit recovery step and repeat preflight?"
                     )
                 approved = messagebox.askyesno(title, message)

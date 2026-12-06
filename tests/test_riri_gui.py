@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import tempfile
 import unittest
@@ -59,6 +60,78 @@ class DialogPlacementTests(unittest.TestCase):
 
 
 class RepositoryModePureHelperTests(unittest.TestCase):
+    def test_repo_args_use_validated_source_kind_without_filesystem_access(self) -> None:
+        from unittest import mock
+
+        settings = {
+            "source_kind": "folder",
+            "repo_handoff_dir": "riri-ai-handoff",
+        }
+        with mock.patch.object(Path, "is_dir", side_effect=AssertionError("unexpected filesystem access")):
+            args = build_repo_engine_args("slow-unc/repo", settings)
+            self.assertEqual(args[0], "split")
+            self.assertEqual(args[2:5], [
+                "--repo-mode", "--repo-handoff-dir", "riri-ai-handoff",
+            ])
+            with self.assertRaises(ValueError):
+                build_repo_engine_args(
+                    "slow-unc/repo",
+                    {"source_kind": "file", "repo_handoff_dir": "riri-ai-handoff"},
+                )
+
+    def test_repo_widget_controls_are_bound_and_dialogs_use_real_newlines(self) -> None:
+        gui_path = Path(__file__).resolve().parents[1] / "src" / "riri_splitter" / "gui.py"
+        gui_tree = ast.parse(gui_path.read_text(encoding="utf-8"))
+        functions = {
+            node.name: node
+            for node in ast.walk(gui_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        compute = functions["compute_widget_states"]
+        state_keys: set[str] = set()
+        for node in ast.walk(compute):
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "states" for target in node.targets)
+                and isinstance(node.value, ast.Dict)
+            ):
+                state_keys = {
+                    key.value for key in node.value.keys
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                }
+                break
+        self.assertTrue(state_keys, "compute_widget_states must expose its control-state keys")
+
+        assigned_attributes = {
+            node.attr
+            for method_name in ("_build_paths", "_build_settings")
+            for node in ast.walk(functions[method_name])
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            )
+        }
+        missing = state_keys - assigned_attributes
+        self.assertFalse(
+            missing,
+            f"compute_widget_states controls are not bound on self: {sorted(missing)}",
+        )
+
+        refusal_handler = functions["_handle_repo_split_refusal"]
+        dialog_literals = [
+            node.value for node in ast.walk(refusal_handler)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ]
+        self.assertTrue(dialog_literals, "refusal handler should contain dialog text")
+        literal_backslash_n = "\\" + "n"
+        self.assertFalse(
+            any(literal_backslash_n in value for value in dialog_literals),
+            "Repository Mode refusal dialogs must use actual newline escapes, not literal backslash-n text",
+        )
+
     def test_repo_args_omit_legacy_output_and_mutation_flags(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             settings = {
