@@ -304,6 +304,18 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             self.assertFalse(any(name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for name in root_entries))
             self.assertNotIn(".riri-handoff-locks", root_entries)
 
+    def test_zero_pii_scanner_rejects_foreign_posix_home_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repository"
+            stage = root / "stage"
+            stage.mkdir(parents=True)
+            (stage / "artifact.txt").write_text(
+                "external path: /home/another-user/private/data.txt\\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._assert_no_host_pii(stage, root)
+
     def test_exclusions_and_overview_are_bounded_and_redact_sensitive_names(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
