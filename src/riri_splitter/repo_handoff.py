@@ -76,7 +76,7 @@ in .gitattributes) before sharing.
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _DRIVE_PATH_RE = re.compile(r"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/][^\s\"'<>|,;)]*")
-_UNC_PATH_RE = re.compile(r"(?<!\S)(?:\\\\|//)[^\\/\s]+[\\/][^\s\"'<>|,;)]*")
+_UNC_PATH_RE = re.compile(r"(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/][^\s\"'<>|,;)]*")
 _POSIX_LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9])/(?:home|Users|tmp|private|var|Volumes|mnt|run|media)/[^\s\"'<>|,;)]*")
 
 
@@ -907,7 +907,7 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
                 if len(encoded) >= 3:
                     needles.append(encoded)
     drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
-    unc = re.compile(rb"(?<!\S)(?:\\\\|//)[^\\/\s]+[\\/]")
+    unc = re.compile(rb"(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
     posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
     for path, _relative in repo_publish._iter_regular_files(stage_dir):
         payload = path.read_bytes()
