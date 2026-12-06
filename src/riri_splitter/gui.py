@@ -11,10 +11,11 @@ import threading
 import math
 import time
 import json
+import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Any
+from typing import Any, Mapping, Optional
 
 from .extensions import SUPPORTED_EXTENSIONS
 from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
@@ -26,6 +27,281 @@ from .log import SessionLog
 APP_DIR = Path(__file__).resolve().parent
 MAX_LOG_LINES = 10000
 DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
+
+
+MANUAL_NON_GIT_NOTICE = (
+    "Manual project root selected. Git tracking and ignore visibility "
+    "cannot be inferred because no validated Git working-tree marker was detected."
+)
+_REPO_RETRY_FLAGS = (
+    "--include-untracked", "--confirm-broad-run", "--recover-orphans",
+)
+_REPO_BLOCKING_STATUSES = {
+    "invalid_marker", "bare_repository", "inside_git_metadata",
+    "reparse_point", "walk_limit", "invalid_path",
+}
+_REPO_PROTOCOL_RE = re.compile(
+    r"^\[[^\]\r\n]+\] \[REPO\] "
+    r"(RepoDecision|RepositoryPlan|RepoHandoffPublished): (.+)$"
+)
+
+
+def build_repo_engine_args(
+    source_path: str | os.PathLike[str],
+    settings: Mapping[str, Any],
+    *,
+    use_repo_root: bool = False,
+    manual_repo_root: bool = False,
+    dry_run: bool = False,
+    retry_flags: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    """Build the restricted Repository Mode split command without legacy outputs."""
+    raw_source = normalize_path_text(os.fspath(source_path)) if source_path is not None else ""
+    if not raw_source or not raw_source.strip():
+        raise ValueError("Repository Mode requires a source directory.")
+    source = Path(raw_source).expanduser()
+    if not source.is_dir():
+        raise ValueError(f"Repository Mode requires an existing directory source: {raw_source}")
+
+    handoff_dir = str(settings.get("repo_handoff_dir", "riri-ai-handoff") or "").strip()
+    if not handoff_dir:
+        raise ValueError("Repository handoff directory must not be empty.")
+
+    args = [
+        "split", raw_source, "--repo-mode",
+        "--repo-handoff-dir", handoff_dir,
+    ]
+    numeric_options = (
+        ("max_lines", "--max-lines", 600),
+        ("max_bytes", "--max-bytes", 65536),
+        ("max_tokens", "--max-tokens", 9000),
+        ("threshold_lines", "--threshold-lines", 300),
+        ("threshold_bytes", "--threshold-bytes", 32768),
+        ("max_file_mb", "--max-file-mb", 128),
+    )
+    for key, flag, default in numeric_options:
+        value = settings.get(key, default)
+        if value is not None and str(value).strip():
+            args.extend([flag, str(value)])
+    encoding = str(settings.get("encoding", "auto") or "auto").strip()
+    args.extend(["--encoding", encoding or "auto"])
+
+    if settings.get("strategy") == "exact_parts":
+        args.extend(["--parts", str(settings.get("target_parts", 4))])
+    if settings.get("include_subfolders") is False:
+        args.append("--no-recursive")
+    if settings.get("filter_extensions") is False:
+        args.append("--all-extensions")
+    extensions = str(settings.get("extensions", "") or "").strip()
+    if extensions:
+        args.extend(["--extensions", extensions])
+    ignore_text = str(settings.get("ignore_patterns", "") or "")
+    for pattern in (item.strip() for item in ignore_text.split(",") if item.strip()):
+        args.extend(["--ignore", pattern])
+    if settings.get("include_sensitive") is True:
+        args.append("--include-sensitive")
+    if use_repo_root:
+        args.append("--use-repo-root")
+    if manual_repo_root:
+        args.append("--manual-repo-root")
+    if dry_run:
+        args.append("--dry-run")
+
+    seen: set[str] = set()
+    for flag in retry_flags:
+        if flag not in _REPO_RETRY_FLAGS:
+            raise ValueError(f"Unsupported Repository Mode retry flag: {flag}")
+        if flag not in seen:
+            args.append(flag)
+            seen.add(flag)
+    return args
+
+
+def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
+    """Parse only exact timestamped REPO protocol records with supported schemas."""
+    if not isinstance(line, str):
+        return None
+    match = _REPO_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    kind, encoded = match.groups()
+    try:
+        payload = json.loads(encoded)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if kind in {"RepoDecision", "RepoHandoffPublished"}:
+        if payload.get("schema_version") != 1:
+            return None
+    elif payload.get("mode") != "repository_inventory_plan":
+        return None
+    return kind, payload
+
+
+def classify_repo_detection(
+    detection_status: str,
+    *,
+    is_directory: bool,
+    repo_mode: bool,
+    repository_root: str = "",
+    scan_scope: str = "",
+    handoff_root: str = "",
+    diagnostic: str = "",
+) -> dict[str, Any]:
+    """Return the Repository Mode banner/action state without depending on Tk."""
+    result: dict[str, Any] = {
+        "banner_kind": "neutral",
+        "banner_text": "",
+        "can_run_repo": False,
+        "show_suggest_enable": False,
+        "show_use_repo_root": False,
+        "manual_repo_root": False,
+        "repository_root": repository_root,
+        "scan_scope": scan_scope,
+        "handoff_root": handoff_root,
+        "diagnostic": diagnostic,
+    }
+    if not is_directory:
+        result.update(
+            banner_kind="warning",
+            banner_text="Repository Mode requires a folder source; single files cannot be used.",
+        )
+        return result
+
+    status = str(detection_status or "invalid_path")
+    if status == "detected":
+        if not repo_mode:
+            result.update(
+                banner_kind="suggestion",
+                banner_text="Git repository detected. Repository Mode is optional and must be enabled explicitly.",
+                show_suggest_enable=True,
+            )
+            return result
+        result.update(
+            banner_kind="ready",
+            banner_text="Validated Git repository scope. Review the repository, scan, and handoff paths before running.",
+            can_run_repo=True,
+            show_use_repo_root=bool(
+                repository_root and scan_scope
+                and os.path.normcase(os.path.normpath(scan_scope))
+                != os.path.normcase(os.path.normpath(repository_root))
+            ),
+        )
+        return result
+
+    if status == "not_found":
+        if repo_mode:
+            result.update(
+                banner_kind="manual",
+                banner_text=MANUAL_NON_GIT_NOTICE,
+                can_run_repo=True,
+                manual_repo_root=True,
+            )
+        else:
+            result.update(
+                banner_kind="neutral",
+                banner_text="No Git repository marker was found. Enable Repository Mode only for an explicitly chosen manual project root.",
+            )
+        return result
+
+    if status in _REPO_BLOCKING_STATUSES or status not in {"detected", "not_found"}:
+        detail = diagnostic or f"Repository detection returned the blocking status: {status}."
+        result.update(
+            banner_kind="blocked",
+            banner_text=f"Repository Mode is blocked ({status}): {detail}",
+            diagnostic=detail,
+        )
+        return result
+    return result
+
+
+def compute_widget_states(
+    *,
+    source_kind: str,
+    repo_mode: bool,
+    subfolder_enabled: bool,
+    strategy: str,
+    busy: bool,
+) -> dict[str, str]:
+    """Return the authoritative enabled/disabled state for path and override controls."""
+    folder_controls = source_kind == "folder"
+    states = {
+        "output_entry": "normal",
+        "output_browse": "normal",
+        "output_subfolder_check": "normal",
+        "output_subfolder_entry": "normal" if subfolder_enabled else "disabled",
+        "create_gitignore_check": "normal",
+        "extended_context_check": "normal",
+        "group_parts_check": "normal",
+        "force_check": "normal",
+        "repo_handoff_dir_entry": "normal" if repo_mode else "disabled",
+        "repo_mode_check": "normal",
+        "include_subfolders_check": "normal" if folder_controls else "disabled",
+        "filter_extensions_check": "normal" if folder_controls else "disabled",
+        "extensions_entry": "normal" if folder_controls else "disabled",
+        "parts_entry": "normal" if strategy == "exact_parts" else "disabled",
+        "parts_label": "normal" if strategy == "exact_parts" else "disabled",
+    }
+    if repo_mode:
+        for key in (
+            "output_entry", "output_browse", "output_subfolder_check",
+            "output_subfolder_entry", "create_gitignore_check",
+            "extended_context_check", "group_parts_check", "force_check",
+        ):
+            states[key] = "disabled"
+    if busy:
+        for key in states:
+            states[key] = "disabled"
+    return states
+
+
+def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt a RepositoryPlan to compact, display-ready Estimate data."""
+    selected = int(plan.get("selected_file_count", 0) or 0)
+    split = int(plan.get("split_file_count", 0) or 0)
+    parts = int(plan.get("projected_parts", 0) or 0)
+    output_bytes = int(plan.get("projected_output_bytes", 0) or 0)
+    return {
+        "selected_file_count": selected,
+        "split_file_count": split,
+        "projected_parts": parts,
+        "projected_output_bytes": output_bytes,
+        "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
+        "inventory_complete": bool(plan.get("inventory_complete", False)),
+        "truncation_reasons": list(plan.get("truncation_reasons", []) or []),
+        "requires_confirmation": bool(plan.get("requires_confirmation", False)),
+        "confirmation_reasons": list(plan.get("confirmation_reasons", []) or []),
+        "requires_untracked_opt_in": bool(plan.get("requires_untracked_opt_in", False)),
+        "untracked_files": list(plan.get("untracked_files", []) or []),
+        "secret_warnings": list(plan.get("secret_warnings", []) or []),
+        "monolith_over_limit_candidates": list(plan.get("monolith_over_limit_candidates", []) or []),
+        "handoff_rel": str(plan.get("handoff_rel", "")),
+        "files": selected,
+        "split_candidates": split,
+        "parts": parts,
+        "tokens": 0,
+        "output_mb": output_bytes / (1024 * 1024),
+        "summary": (
+            f"{selected:,} selected · {split:,} split candidates · {parts:,} projected parts · "
+            f"{output_bytes:,} projected bytes."
+        ),
+    }
+
+
+def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
+    """Select a safe, typed exit-3 handler; unknown payloads are read-only."""
+    if not isinstance(decision, Mapping) or decision.get("schema_version") != 1:
+        return "fallback"
+    reason = decision.get("reason")
+    if reason in {
+        "requires_untracked_opt_in", "requires_confirmation",
+        "orphans_pending_recovery", "modified_or_extra",
+    }:
+        return str(reason)
+    return "fallback"
+
+
 
 
 def _centered_window_origin(
