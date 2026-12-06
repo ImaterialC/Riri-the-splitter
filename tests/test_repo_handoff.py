@@ -195,6 +195,8 @@ class RepositoryHandoffHashTests(RepositoryHandoffTestSupport):
 
 class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
     def test_real_cli_creates_flat_native_compact_packs_and_join_reconstructs(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git executable is unavailable.")
         with tempfile.TemporaryDirectory() as folder:
             parent = Path(folder)
             root = self._make_repo(parent / "repo")
@@ -211,37 +213,42 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             expected_head = self._commit_git_files(
                 root, ("src/small.py", "src/large.py")
             )
+            untracked_bytes = b"uncommitted = True\n"
+            (root / "src" / "untracked.py").write_bytes(untracked_bytes)
 
-            code, output, handoff = self._generate(
-                root,
-                extra_args=(
-                    "--threshold-lines", "2",
-                    "--threshold-bytes", "64",
-                    "--max-lines", "12",
-                    "--max-bytes", "65536",
-                    "--max-tokens", "10000",
-                ),
+            split_args = (
+                "--threshold-lines", "2",
+                "--threshold-bytes", "64",
+                "--max-lines", "12",
+                "--max-bytes", "65536",
+                "--max-tokens", "10000",
             )
+            code, output = self._run("split", root, "--repo-mode", *split_args)
+            handoff = root / "riri-ai-handoff"
             self.assertEqual(code, 0, output)
             manifest = self._load_manifest(handoff)
             self.assertEqual(manifest["mode"], "repository_handoff")
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["git_head_sha"], expected_head)
             self.assertEqual(manifest["git_head_status"], "resolved")
-            self.assertEqual(
-                manifest["ignore_evaluation_mode"],
-                "fallback_subset_global_unknown",
-                "The existing Gate 3 check-ignore probe falls back safely on stock Git.",
-            )
+            self.assertEqual(manifest["ignore_evaluation_mode"], "git_cli")
             self.assertTrue(manifest["inventory_complete"])
             records = {item["canonical_path"]: item for item in manifest["files"]}
             small = records["src/small.py"]
             large = records["src/large.py"]
+            self.assertNotIn("src/untracked.py", records)
+            exclusions = json.loads((handoff / "exclusions.json").read_text(encoding="utf-8"))
+            exclusion_reasons = {
+                item.get("path"): item["reason"]
+                for item in exclusions["exclusions"]
+                if item.get("path")
+            }
+            self.assertEqual(exclusion_reasons["src/untracked.py"], "untracked_not_opted_in")
             self.assertFalse(small["split"])
-            self.assertEqual(small["tracking_status"], "tracked_unknown")
+            self.assertEqual(small["tracking_status"], "tracked")
             self.assertIsNotNone(small["source_sha256_raw"])
             self.assertTrue(large["split"])
-            self.assertEqual(large["tracking_status"], "tracked_unknown")
+            self.assertEqual(large["tracking_status"], "tracked")
             self.assertEqual(
                 large["source_sha256_raw"],
                 repo_publish.hash_source_raw(root / "src" / "large.py")[0],
@@ -316,6 +323,22 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             root_entries = [item.name for item in root.iterdir()]
             self.assertFalse(any(name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for name in root_entries))
             self.assertNotIn(".riri-handoff-locks", root_entries)
+
+            code, clean_output = self._run("clean", handoff, "--yes")
+            self.assertEqual(code, 0, clean_output)
+            code, include_output = self._run(
+                "split", root, "--repo-mode", "--include-untracked", *split_args,
+            )
+            self.assertEqual(code, 0, include_output)
+            included_manifest = self._load_manifest(handoff)
+            included_records = {
+                item["canonical_path"]: item
+                for item in included_manifest["files"]
+            }
+            self.assertEqual(
+                included_records["src/untracked.py"]["tracking_status"],
+                "untracked",
+            )
 
     def test_host_identity_scrubbing_preserves_prose_and_only_redacts_path_segments(self) -> None:
         with mock.patch.dict(os.environ, {"USER": "in", "USERNAME": "in"}, clear=False):

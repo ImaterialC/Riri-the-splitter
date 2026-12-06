@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -62,6 +63,36 @@ class RepositoryInventoryTests(unittest.TestCase):
             return repo_inventory.build_repository_plan(
                 scope, args or self.args(), engine_module=engine
             )
+
+    def init_real_git_repo(self, root: Path, *, force_paths: tuple[str, ...] = ()) -> None:
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git executable is unavailable.")
+        subprocess.run(
+            [git, "init", "-q"], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            [git, "config", "--local", "user.name", "Riri Inventory Tests"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            [git, "config", "--local", "user.email", "riri-inventory-tests@example.invalid"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            [git, "add", "--", "."], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if force_paths:
+            subprocess.run(
+                [git, "add", "-f", "--", *force_paths], cwd=root, check=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        subprocess.run(
+            [git, "-c", "commit.gpgsign=false", "commit", "-qm", "Real Git integration fixture"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
 
     @staticmethod
     def snapshot(root: Path) -> tuple[tuple[str, int], ...]:
@@ -174,11 +205,99 @@ class RepositoryInventoryTests(unittest.TestCase):
         with mock.patch.object(repo_inventory, "_git_call", return_value=completed) as call:
             rules = repo_inventory._git_handoff_visibility(context, scope, repo_inventory._Deadline())
         self.assertTrue(rules)
-        argv = call.call_args.args[1]
-        self.assertIn("--no-index", argv)
-        self.assertIn("-z", argv)
-        self.assertIn("riri-ai-handoff", argv)
-        self.assertIn("riri-ai-handoff/handoff-manifest.json", argv)
+        self.assertEqual(
+            call.call_args.args[1],
+            ["check-ignore", "--no-index", "--stdin", "-v", "-z"],
+        )
+        self.assertEqual(
+            call.call_args.kwargs["input_bytes"],
+            (
+                b"riri-ai-handoff\x00"
+                b"riri-ai-handoff/\x00"
+                b"riri-ai-handoff/handoff-manifest.json\x00"
+            ),
+        )
+
+
+    def test_real_stock_git_cli_tracks_committed_files_and_excludes_untracked_by_default(self):
+        root = self.base / "real-stock-git"
+        root.mkdir()
+        (root / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        (root / "untracked.py").write_text("value = 2\n", encoding="utf-8")
+        _root, scope = self.make_scope(root=root)
+
+        plan = repo_inventory.build_repository_plan(
+            scope, self.args(), engine_module=engine
+        )
+
+        self.assertEqual(plan["ignore_evaluation_mode"], "git_cli")
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in plan["selected_files"]
+        }
+        self.assertEqual(selected, {"tracked.py": "tracked"})
+        self.assertIn("untracked.py", plan["untracked_files"])
+        exclusions = {
+            item.get("path"): item["reason"]
+            for item in plan["exclusions"]
+            if item.get("path")
+        }
+        self.assertEqual(exclusions["untracked.py"], "untracked_not_opted_in")
+
+    def test_real_stock_git_cli_fails_closed_for_ignored_handoff_with_tracked_child(self):
+        cases = (
+            ("ignored-directory", "riri-ai-handoff/\n", "riri-ai-handoff/existing.py"),
+            (
+                "ignored-manifest",
+                "riri-ai-handoff/handoff-manifest.json\n",
+                "riri-ai-handoff/handoff-manifest.json",
+            ),
+        )
+        for name, rule, forced_path in cases:
+            with self.subTest(name=name):
+                root = self.base / name
+                root.mkdir()
+                (root / ".gitignore").write_text(rule, encoding="utf-8")
+                source_dir = root / "src"
+                source_dir.mkdir()
+                (source_dir / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+                ignored_child = root / forced_path
+                ignored_child.parent.mkdir(parents=True, exist_ok=True)
+                ignored_child.write_text("{}\n", encoding="utf-8")
+                self.init_real_git_repo(root, force_paths=(forced_path,))
+                _root, scope = self.make_scope(root=root)
+
+                with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                    repo_inventory.build_repository_plan(
+                        scope, self.args(), engine_module=engine
+                    )
+
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertIn("ignored by Git", str(caught.exception))
+
+    def test_real_stock_git_cli_recognizes_negated_handoff_directory_rule_as_visible(self):
+        root = self.base / "real-stock-git-negation"
+        root.mkdir()
+        (root / ".gitignore").write_text(
+            "riri-ai-handoff/\n!riri-ai-handoff/\n",
+            encoding="utf-8",
+        )
+        source_dir = root / "src"
+        source_dir.mkdir()
+        (source_dir / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        _root, scope = self.make_scope(root=root)
+
+        plan = repo_inventory.build_repository_plan(
+            scope, self.args(), engine_module=engine
+        )
+
+        self.assertEqual(plan["ignore_evaluation_mode"], "git_cli")
+        self.assertEqual(
+            [item["tracking_status"] for item in plan["selected_files"]],
+            ["tracked"],
+        )
 
     def test_git_handoff_negation_record_is_not_an_ignore_conflict(self):
         root, scope = self.make_scope()
