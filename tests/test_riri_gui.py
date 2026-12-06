@@ -339,6 +339,145 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertEqual(normalized[key], captured[key], key)
         self.assertFalse({"repository_root", "scan_scope", "handoff_root", "repo_use_root"} & set(captured))
 
+    def test_toggle_save_profile_switch_and_default_preserve_saved_non_repo_values(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        class Entry:
+            def xview_moveto(self, _value):
+                return None
+
+        first = normalize_profile({
+            "name": "Repository",
+            "source": "project-link/src",
+            "output": "project-output",
+            "output_is_auto": False,
+            "create_gitignore": True,
+            "extended_context": True,
+            "force": True,
+            "repo_mode": True,
+            "repo_handoff_dir": "custom/ai-handoff",
+        }, 1)
+        second = normalize_profile({
+            "name": "Legacy",
+            "source": "legacy-project",
+            "output": "legacy-output",
+            "output_is_auto": False,
+            "create_gitignore": False,
+            "extended_context": False,
+            "force": False,
+            "repo_mode": False,
+            "repo_handoff_dir": "riri-ai-handoff",
+        }, 2)
+        profiles = [first, second] + [
+            normalize_profile({"name": f"Project {index}"}, index)
+            for index in (3, 4, 5)
+        ]
+        variables = {
+            "profile_name": "Repository", "source": "project-link/src",
+            "output": "project-output", "output_subfolder": "part",
+            "output_subfolder_enabled": True, "include_subfolders": True,
+            "filter_extensions": True, "extended_context": True,
+            "group_multi_file_parts": True, "create_gitignore": True,
+            "strategy": "max_budget", "target_parts": "4",
+            "max_lines": "600", "max_bytes_kb": "64", "max_tokens": "9000",
+            "threshold_lines": "300", "threshold_bytes_kb": "32",
+            "context_lines": "0", "max_file_mb": "128", "encoding": "auto",
+            "extensions": ".py", "ignore_patterns": "", "include_sensitive": False,
+            "force": True, "repo_mode": True, "repo_handoff_dir": "custom/ai-handoff",
+        }
+        dashboard = SimpleNamespace(**{
+            name: Value(value) for name, value in variables.items()
+        })
+        dashboard.profiles = profiles
+        dashboard.active_profile = 0
+        dashboard.output_is_auto = False
+        dashboard.extensions_entry = Entry()
+        dashboard.loading_profile = False
+        dashboard.profile_store_writable = False
+        dashboard.profile_store_error = ""
+        dashboard.store = {"active_profile": 0, "profiles": profiles}
+        dashboard.default_preset_active = False
+        dashboard._repo_detection = {"repository_root": "/private/repo"}
+        dashboard._repo_view = {}
+        dashboard._repo_use_root = True
+        dashboard._last_published_handoff = Path("/private/repo/custom/ai-handoff")
+        dashboard._source_kind = "file"
+        dashboard.status = Value("")
+        dashboard._capture_profile = lambda: RiriDashboard._capture_profile(dashboard)
+        dashboard._load_profile = lambda index: RiriDashboard._load_profile(dashboard, index)
+        dashboard._update_default_output = lambda: None
+        dashboard._update_strategy = lambda: None
+        dashboard._update_profile_buttons = lambda: None
+        dashboard._clear_metrics = lambda: None
+        dashboard._update_source_indicator = lambda: None
+        dashboard._update_source_controls = lambda: None
+        dashboard._apply_widget_states = lambda: None
+        dashboard._render_repo_detection = lambda: None
+        dashboard._log = lambda _message: None
+
+        RiriDashboard._load_profile(dashboard, 0)
+        baseline_legacy = {
+            "output": dashboard.output.get(),
+            "output_is_auto": dashboard.output_is_auto,
+            "create_gitignore": dashboard.create_gitignore.get(),
+            "extended_context": dashboard.extended_context.get(),
+            "force": dashboard.force.get(),
+        }
+        dashboard.repo_mode.set(False)
+        RiriDashboard._repo_mode_changed(dashboard)
+        dashboard.repo_mode.set(True)
+        RiriDashboard._repo_mode_changed(dashboard)
+        self.assertEqual({
+            "output": dashboard.output.get(),
+            "output_is_auto": dashboard.output_is_auto,
+            "create_gitignore": dashboard.create_gitignore.get(),
+            "extended_context": dashboard.extended_context.get(),
+            "force": dashboard.force.get(),
+        }, baseline_legacy)
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "custom/ai-handoff")
+
+        dashboard.profile_store_writable = True
+        from unittest import mock
+        with mock.patch("riri_splitter.gui.save_store", return_value=Path("profiles.json")):
+            RiriDashboard._save_profile(dashboard)
+        self.assertTrue(dashboard.profiles[0]["repo_mode"])
+        self.assertEqual(dashboard.profiles[0]["repo_handoff_dir"], "custom/ai-handoff")
+        for key, value in (
+            ("output", "project-output"),
+            ("output_is_auto", False),
+            ("create_gitignore", True),
+            ("extended_context", True),
+            ("force", True),
+        ):
+            self.assertEqual(dashboard.profiles[0][key], value, key)
+
+        dashboard.profile_store_writable = False
+        RiriDashboard._switch_profile(dashboard, 1)
+        self.assertFalse(dashboard.repo_mode.get())
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        RiriDashboard._switch_profile(dashboard, 0)
+        self.assertTrue(dashboard.repo_mode.get())
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "custom/ai-handoff")
+        self.assertEqual(dashboard.output.get(), "project-output")
+        self.assertTrue(dashboard.create_gitignore.get())
+        self.assertTrue(dashboard.extended_context.get())
+        self.assertTrue(dashboard.force.get())
+
+        saved_slot = dict(dashboard.profiles[0])
+        RiriDashboard._apply_default_preset(dashboard)
+        self.assertFalse(dashboard.repo_mode.get())
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        self.assertEqual(dashboard.profiles[0], saved_slot)
+        self.assertFalse(dashboard._repo_use_root)
+        self.assertIsNone(dashboard._last_published_handoff)
+        self.assertIsNone(dashboard._repo_detection)
+
     def test_default_preset_isolated_from_saved_project_profiles(self) -> None:
         saved_profiles = [
             normalize_profile(
