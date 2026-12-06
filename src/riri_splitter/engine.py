@@ -50,6 +50,7 @@ from .repo_scope import (
     manual_repository_scope,
     promote_scan_scope_to_repository_root,
 )
+from . import repo_inventory
 
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
@@ -3582,15 +3583,43 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         )
         return 2
 
+    try:
+        plan = repo_inventory.build_repository_plan(
+            scope,
+            args,
+            engine_module=sys.modules[__name__],
+        )
+    except repo_inventory.RepositoryInventoryError as exc:
+        _emit(str(exc), "ERROR")
+        return exc.exit_code
+
     _emit(f"repository_root={scope.repository_root}", "REPO")
     _emit(f"scan_scope={scope.scan_scope}", "REPO")
     _emit(f"handoff_root={scope.handoff_root}", "REPO")
     _emit(f"is_git_repo={str(scope.is_git_repo).lower()}", "REPO")
     _emit(f"include_untracked={str(getattr(args, 'include_untracked', False) is True).lower()}", "REPO")
     _emit("create_gitignore=False", "REPO")
+    _emit(f"ignore_evaluation_mode={plan['ignore_evaluation_mode']}", "REPO")
+    _emit(f"inventory_complete={str(plan['inventory_complete']).lower()}", "REPO")
+    _emit(f"requires_untracked_opt_in={str(plan['requires_untracked_opt_in']).lower()}", "REPO")
+    _emit(f"requires_confirmation={str(plan['requires_confirmation']).lower()} reasons={','.join(plan['confirmation_reasons'])}", "REPO")
+    _emit(
+        f"selected_files={plan['selected_file_count']} split_files={plan['split_file_count']} "
+        f"projected_parts={plan['projected_parts']} projected_output_bytes={plan['projected_output_bytes']}",
+        "REPO",
+    )
     if scope.notice == MANUAL_NON_GIT_NOTICE:
         _emit(MANUAL_NON_GIT_NOTICE, "REPO")
-    _emit("Repository Mode preflight complete; no files were written.", "RESULT")
+    for warning in plan["secret_warnings"]:
+        _emit(
+            f"Secret-pattern warning: {warning['canonical_path']}:{warning['line']} {warning['pattern_name']}",
+            "REPO WARN",
+        )
+    _emit(
+        "RepositoryPlan: " + json.dumps(plan, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+        "REPO",
+    )
+    _emit("Repository Mode inventory preflight complete; no files were written.", "RESULT")
     return 0
 
 def cmd_split(args: argparse.Namespace) -> int:
