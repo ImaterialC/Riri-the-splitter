@@ -3708,7 +3708,11 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                 )
                 _emit_repo_decision(
                     "orphans_pending_recovery", "--recover-orphans",
-                    orphan_count=len(getattr(orphan_state, "entries", ()) or ()),
+                    orphan_count=(
+                        len(orphan_entries)
+                        if (orphan_entries := getattr(orphan_state, "entries", None)) is not None
+                        else int(getattr(orphan_state, "orphan_count", 0) or 0)
+                    ),
                     handoff_rel=str(plan["handoff_rel"]),
                 )
                 return 3
@@ -3733,6 +3737,12 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             args,
             engine_module=sys.modules[__name__],
         )
+        if result.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=str(plan["handoff_rel"]), operation="split",
+            )
+            return 3
         if result.exit_code == 0:
             _emit(
                 "RepoHandoffPublished: " + json.dumps(
@@ -3744,11 +3754,6 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                     ensure_ascii=True, sort_keys=True, separators=(",", ":"),
                 ),
                 "REPO",
-            )
-        elif result.exit_code == 3:
-            _emit_repo_decision(
-                "modified_or_extra", None,
-                handoff_rel=str(plan["handoff_rel"]), operation="split",
             )
         _emit(f"Repository handoff published: {result.handoff_root}", "RESULT")
         for warning in result.warnings:
