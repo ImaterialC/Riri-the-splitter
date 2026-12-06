@@ -132,8 +132,48 @@ def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
     if not isinstance(payload, dict):
         return None
     if kind in {"RepoDecision", "RepoHandoffPublished"}:
-        if payload.get("schema_version") != 1:
+        schema_version = payload.get("schema_version")
+        if type(schema_version) is not int or schema_version != 1:
             return None
+        if kind == "RepoDecision":
+            reason = payload.get("reason")
+            retry_by_reason = {
+                "requires_untracked_opt_in": "--include-untracked",
+                "requires_confirmation": "--confirm-broad-run",
+                "orphans_pending_recovery": "--recover-orphans",
+                "modified_or_extra": None,
+            }
+            if reason not in retry_by_reason or payload.get("retry_flag") != retry_by_reason[reason]:
+                return None
+            if reason == "requires_untracked_opt_in":
+                if not isinstance(payload.get("ignore_evaluation_mode"), str):
+                    return None
+            elif reason == "requires_confirmation":
+                count_fields = (
+                    "selected_file_count", "split_file_count",
+                    "projected_parts", "projected_output_bytes",
+                )
+                if (
+                    not isinstance(payload.get("confirmation_reasons"), list)
+                    or any(type(payload.get(field)) is not int for field in count_fields)
+                ):
+                    return None
+            elif reason == "orphans_pending_recovery":
+                if type(payload.get("orphan_count")) is not int or payload["orphan_count"] < 0:
+                    return None
+            elif reason == "modified_or_extra":
+                if (
+                    not isinstance(payload.get("handoff_rel"), str)
+                    or not payload["handoff_rel"]
+                    or payload.get("operation") not in {"split", "clean"}
+                ):
+                    return None
+        else:
+            if not all(
+                isinstance(payload.get(field), str) and payload[field]
+                for field in ("handoff_rel", "handoff_root")
+            ):
+                return None
     elif payload.get("mode") != "repository_inventory_plan":
         return None
     return kind, payload
@@ -291,7 +331,11 @@ def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
 
 def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
     """Select a safe, typed exit-3 handler; unknown payloads are read-only."""
-    if not isinstance(decision, Mapping) or decision.get("schema_version") != 1:
+    if (
+        not isinstance(decision, Mapping)
+        or type(decision.get("schema_version")) is not int
+        or decision.get("schema_version") != 1
+    ):
         return "fallback"
     reason = decision.get("reason")
     if reason in {
