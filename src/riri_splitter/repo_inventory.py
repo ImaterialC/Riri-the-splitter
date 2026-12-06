@@ -1185,6 +1185,8 @@ def _walk_inventory(
     fallback: bool,
     initial_rules: Optional[list[IgnoreRule]] = None,
     fallback_case_sensitive: bool = True,
+    git_context: Optional[_GitContext] = None,
+    tracked_paths: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     root = Path(scope.repository_root)
     scan_scope = Path(scope.scan_scope)
@@ -1200,6 +1202,8 @@ def _walk_inventory(
     directories: list[Path] = [scan_scope]
     files: list[_FileEntry] = []
     file_exclusions: list[dict[str, Any]] = []
+    git_ignored_directories: dict[str, str] = {}
+    git_invalid_paths = 0
     rollups: list[dict[str, Any]] = []
     scan_errors: list[dict[str, str]] = []
     inventory_complete = True
@@ -1240,6 +1244,37 @@ def _walk_inventory(
         dirnames.sort(key=lambda name: (name.casefold(), name))
         filenames.sort(key=lambda name: (name.casefold(), name))
         kept: list[str] = []
+        ignored_dirs_for_parent: dict[str, str] = {}
+        if git_context is not None and dirnames:
+            # Ask Git about this directory's immediate children before os.walk
+            # descends. This keeps ignored trees out of the discovery budget
+            # while still allowing ignored parents that contain tracked files.
+            candidates: list[Path] = []
+            for dirname in dirnames:
+                if dirname.casefold() in ignored_names:
+                    continue
+                candidate = current_path / dirname
+                try:
+                    candidate_info = os.lstat(candidate)
+                except OSError:
+                    continue
+                if _is_reparse(candidate, candidate_info) or not stat.S_ISDIR(candidate_info.st_mode):
+                    continue
+                try:
+                    _repo_rel(candidate, root)
+                except RepositoryInventoryError:
+                    continue
+                candidates.append(candidate)
+            if candidates:
+                _unused_files, ignored_dirs_for_parent, invalid_count = _git_ignore_candidates(
+                    git_context,
+                    [],
+                    candidates,
+                    tracked_paths or set(),
+                    scope,
+                    deadline,
+                )
+                git_invalid_paths += invalid_count
 
         for dirname in dirnames:
             deadline.check()
@@ -1306,6 +1341,19 @@ def _walk_inventory(
             if getattr(args, "no_recursive", False) and current_path == scan_scope:
                 add_rollup(child, "recursive_scan_disabled")
                 continue
+
+            if git_context is not None:
+                provenance = ignored_dirs_for_parent.get(child_rel)
+                if provenance:
+                    tracked_prefix = child_rel.rstrip("/") + "/"
+                    has_tracked_descendant = any(
+                        value.casefold().startswith(tracked_prefix.casefold())
+                        for value in (tracked_paths or set())
+                    )
+                    if not has_tracked_descendant:
+                        add_rollup(child, "git_ignore_directory")
+                        continue
+                    git_ignored_directories[child_rel] = provenance
 
             child_rules = list(current_rules or [])
             if fallback:
@@ -1417,6 +1465,8 @@ def _walk_inventory(
         "directories": directories,
         "files": files,
         "file_exclusions": file_exclusions,
+        "git_ignored_directories": git_ignored_directories,
+        "git_invalid_paths": git_invalid_paths,
         "rollups": rollups,
         "scan_errors": scan_errors,
         "inventory_complete": inventory_complete,
@@ -1885,17 +1935,25 @@ def build_repository_plan(
     if git_context is not None:
         try:
             walk = _walk_inventory(
-                scope, args, engine_module, deadline, fallback=False
+                scope,
+                args,
+                engine_module,
+                deadline,
+                fallback=False,
+                git_context=git_context,
+                tracked_paths=tracked_paths,
             )
-            ignored_files, ignored_directories, bad_count = _git_ignore_candidates(
+            ignored_files, ignored_files_directories, bad_count = _git_ignore_candidates(
                 git_context,
                 walk["files"],
-                walk["directories"],
+                [],
                 tracked_paths,
                 scope,
                 deadline,
             )
-            invalid_git_paths += bad_count
+            ignored_directories = dict(walk["git_ignored_directories"])
+            ignored_directories.update(ignored_files_directories)
+            invalid_git_paths += bad_count + int(walk["git_invalid_paths"])
         except _DubiousOwnershipError as exc:
             raise RepositoryInventoryError(str(exc), 2) from exc
         except RepositoryInventoryError:
@@ -1930,8 +1988,9 @@ def build_repository_plan(
                 missing_from_worktree.append(tracked)
 
         for directory_rel, provenance in sorted(ignored_directories.items()):
+            tracked_prefix = directory_rel.rstrip("/") + "/"
             has_tracked_descendant = any(
-                path.startswith(directory_rel.rstrip("/") + "/")
+                path.casefold().startswith(tracked_prefix.casefold())
                 for path in tracked_paths
             )
             walk["rollups"].append({

@@ -1128,5 +1128,44 @@ class RepositoryInventoryTests(unittest.TestCase):
                 )
 
 
+    def test_git_cli_prunes_ignored_directory_before_descendant_walk(self):
+        root, scope = self.make_scope()
+        cache = root / "cache"
+        nested = cache / "nested"
+        nested.mkdir(parents=True)
+        (nested / "hidden.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "visible.py").write_text("y = 2\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+
+        def ignore_batch(_context, files, directories, tracked, _scope, _deadline):
+            if directories:
+                return {}, {"cache": ".gitignore:1:cache/"}, 0
+            return {}, {}, 0
+
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(repo_inventory, "_git_tracked_paths", return_value=(set(), 0)),
+            mock.patch.object(repo_inventory, "_git_ignore_candidates", side_effect=ignore_batch),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, set())
+        self.assertNotIn("cache/nested/hidden.py", paths)
+        rollups = [
+            item for item in plan["exclusion_rollups"]
+            if item.get("path") == "cache" and item.get("reason") == "git_ignore_directory"
+        ]
+        self.assertEqual(len(rollups), 1)
+        # cache itself is counted, but its nested directory and file are never walked.
+        self.assertLessEqual(plan["discovered_entries"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
