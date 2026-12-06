@@ -1496,10 +1496,16 @@ class RiriDashboard:
             self.open_generated_button.configure(state="normal" if can_open else "disabled")
 
     def _repo_mode_changed(self) -> None:
-        if self.repo_mode.get():
-            self.settings_notebook.select(self.repo_settings_tab)
-        elif self.settings_notebook.select() == str(self.repo_settings_tab):
-            self.settings_notebook.select(self.split_panel)
+        settings_notebook = getattr(self, "settings_notebook", None)
+        repo_settings_tab = getattr(self, "repo_settings_tab", None)
+        if settings_notebook is not None and repo_settings_tab is not None:
+            if self.repo_mode.get():
+                settings_notebook.select(repo_settings_tab)
+            elif (
+                settings_notebook.select() == str(repo_settings_tab)
+                and getattr(self, "split_panel", None) is not None
+            ):
+                settings_notebook.select(self.split_panel)
         self._apply_widget_states()
         if self._source_kind == "folder":
             self._schedule_source_probe()
