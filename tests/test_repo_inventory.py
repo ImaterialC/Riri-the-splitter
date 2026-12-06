@@ -372,10 +372,15 @@ class RepositoryInventoryTests(unittest.TestCase):
             [item["canonical_path"] for item in plan["selected_files"]],
             ["cache/tracked.py"],
         )
-        self.assertTrue(any(
-            item.get("reason") == "ignored_directory_with_tracked_descendants"
-            for item in plan["exclusion_rollups"]
-        ))
+        rollups = [
+            item for item in plan["exclusion_rollups"]
+            if item.get("path") == "cache"
+        ]
+        self.assertEqual(len(rollups), 1)
+        self.assertEqual(
+            rollups[0]["reason"],
+            "ignored_directory_with_tracked_descendants",
+        )
 
     def test_cache_directory_rule_prunes_descendant_even_with_negation(self):
         root, scope = self.make_scope()
@@ -904,6 +909,58 @@ class RepositoryInventoryTests(unittest.TestCase):
             for item in plan["exclusions"]
         ))
 
+    def test_total_input_budget_keeps_non_split_files_before_truncated_split_target(self):
+        root, scope = self.make_scope()
+        (root / "a.py").write_text("a\\n", encoding="utf-8")
+        (root / "b.py").write_text("b\\n", encoding="utf-8")
+        non_split_measurement = {
+            "byte_size": 1,
+            "line_count": 1,
+            "detected_eol": "lf",
+            "rough_token_estimate": 1,
+            "encoding": "utf-8",
+            "bom": b"",
+        }
+        oversized_split_measurement = {
+            "byte_size": repo_inventory.MAX_TOTAL_INPUT_BYTES + 1,
+            "line_count": 2,
+            "detected_eol": "lf",
+            "rough_token_estimate": 2,
+            "encoding": "utf-8",
+            "bom": b"",
+        }
+
+        def measure(item, _args, _engine_module, _deadline):
+            if item.path.name == "a.py":
+                return non_split_measurement, None
+            return oversized_split_measurement, None
+
+        args = self.args(
+            threshold_lines=300,
+            threshold_bytes=1024,
+            max_lines=1_000_000,
+            max_bytes=2 * repo_inventory.MAX_TOTAL_INPUT_BYTES,
+            max_tokens=1_000_000,
+        )
+        with mock.patch.object(repo_inventory, "_measure_file", side_effect=measure):
+            plan = self.build_fallback(scope, args)
+
+        self.assertEqual(
+            [item["canonical_path"] for item in plan["selected_files"]],
+            ["a.py"],
+        )
+        self.assertFalse(plan["selected_files"][0]["split"])
+        self.assertEqual(plan["split_file_count"], 0)
+        self.assertEqual(plan["split_input_bytes"], 0)
+        self.assertFalse(plan["inventory_complete"])
+        self.assertIn("max_total_input_bytes", plan["truncation_reasons"])
+        truncated = [
+            item for item in plan["exclusions"]
+            if item.get("budget") == "max_total_input_bytes"
+        ]
+        self.assertEqual(len(truncated), 1)
+        self.assertEqual(truncated[0]["path"], "b.py")
+
     def test_total_output_budget_is_a_blocking_error(self):
         root, scope = self.make_scope()
         (root / "large.py").write_text("x\n", encoding="utf-8")
@@ -1141,9 +1198,10 @@ class RepositoryInventoryTests(unittest.TestCase):
         )
 
         def ignore_batch(_context, files, directories, tracked, _scope, _deadline):
-            if directories:
-                return {}, {"cache": ".gitignore:1:cache/"}, 0
-            return {}, {}, 0
+            # Deliberately report cache in both ignore passes. The inventory
+            # walk already emitted its prune rollup, so the final pass must
+            # not add a second git_ignore_directory entry.
+            return {}, {"cache": ".gitignore:1:cache/"}, 0
 
         with (
             mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
@@ -1160,9 +1218,10 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertNotIn("cache/nested/hidden.py", paths)
         rollups = [
             item for item in plan["exclusion_rollups"]
-            if item.get("path") == "cache" and item.get("reason") == "git_ignore_directory"
+            if item.get("path") == "cache"
         ]
         self.assertEqual(len(rollups), 1)
+        self.assertEqual(rollups[0]["reason"], "git_ignore_directory")
         # The root .git marker and cache/visible.py are counted; cache's
         # nested directory and file are never walked.
         self.assertLessEqual(plan["discovered_entries"], 3)

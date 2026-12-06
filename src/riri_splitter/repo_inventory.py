@@ -1993,13 +1993,13 @@ def build_repository_plan(
                 path.casefold().startswith(tracked_prefix.casefold())
                 for path in tracked_paths
             )
+            if not has_tracked_descendant:
+                # _walk_inventory() already emitted the single git_ignore_directory
+                # rollup when it pruned this untracked ignored directory.
+                continue
             walk["rollups"].append({
                 "path": directory_rel,
-                "reason": (
-                    "ignored_directory_with_tracked_descendants"
-                    if has_tracked_descendant
-                    else "git_ignore_directory"
-                ),
+                "reason": "ignored_directory_with_tracked_descendants",
                 "rule": provenance,
                 "count": 1,
             })
@@ -2149,7 +2149,14 @@ def build_repository_plan(
             measured["rough_token_estimate"],
             args,
         )
-        if split and split_input_bytes + measured["byte_size"] > MAX_TOTAL_INPUT_BYTES:
+        # The aggregate input budget applies only to split targets. A
+        # non-split file must remain selected even if a later split target is
+        # truncated by this limit.
+        exceeds_split_input_budget = (
+            split
+            and split_input_bytes + measured["byte_size"] > MAX_TOTAL_INPUT_BYTES
+        )
+        if exceeds_split_input_budget:
             walk["inventory_complete"] = False
             if "max_total_input_bytes" not in walk["truncation_reasons"]:
                 walk["truncation_reasons"].append("max_total_input_bytes")
