@@ -148,7 +148,7 @@ class OrphanInspection:
 
     @property
     def exit_code(self) -> int:
-        return 0 if self.status == "clean" else (3 if self.status == "orphans_pending_recovery" else 2)
+        return 0 if self.status == "clean" else (3 if self.status in {"orphans_pending_recovery", "modified_or_extra"} else 2)
 
 
 @dataclass(frozen=True)
@@ -454,10 +454,14 @@ def _identity_for_run(run_id: str) -> dict[str, Any]:
     return {"output_kind": "repository_handoff", "run_id": run_id, "schema_version": 1, "tool_id": "riri_splitter"}
 
 
+def _walk_error(error: OSError) -> None:
+    raise PublishSafetyError(f"Owned tree contains an unreadable directory: {error.filename or error}")
+
+
 def _iter_regular_files(root: Path, *, excluded: Optional[set[str]] = None) -> Iterator[tuple[Path, str]]:
     excluded_names = excluded or set()
     _assert_no_reparse_points(root, require_exists=True)
-    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for current, dirnames, filenames in os.walk(root, topdown=True, onerror=_walk_error, followlinks=False):
         current_path = Path(current)
         checked_dirs: list[str] = []
         for name in sorted(dirnames):
@@ -665,7 +669,7 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
             for index in range(1, len(parts) + 1):
                 expected_dirs.add("/".join(parts[:index]))
         actual_dirs: set[str] = set()
-        for current, dirnames, _ in os.walk(folder, topdown=True, followlinks=False):
+        for current, dirnames, _ in os.walk(folder, topdown=True, onerror=_walk_error, followlinks=False):
             base = Path(current)
             for name in dirnames:
                 child = base / name
@@ -1134,10 +1138,11 @@ def publish_handoff(
 
             # Step 7b: explicitly assert absence; POSIX rename may replace an empty dir.
             if os.path.lexists(destination):
+                preserve_stage = os.path.lexists(prev_dir)
                 raise PublishSwapError(
                     "Destination appeared before stage promotion; refusing to overwrite it.",
-                    rolled_back=os.path.lexists(prev_dir),
-                    prev_dir=prev_dir if os.path.lexists(prev_dir) else None,
+                    rolled_back=not preserve_stage,
+                    prev_dir=prev_dir if preserve_stage else None,
                     stage_dir=stage_dir,
                 )
             try:
@@ -1155,7 +1160,7 @@ def publish_handoff(
                         raise PublishSwapError(f"Stage promotion failed; previous handoff was restored: {exc}", rolled_back=True, stage_dir=stage_dir) from exc
                     except PublishSwapError:
                         raise
-                    except OSError as rollback_exc:
+                    except (OSError, PublishSafetyError) as rollback_exc:
                         preserve_stage = True
                         raise PublishSwapError(
                             f"Stage promotion failed ({exc}); rollback also failed ({rollback_exc}).",
