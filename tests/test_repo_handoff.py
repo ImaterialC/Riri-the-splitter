@@ -105,6 +105,18 @@ class RepositoryHandoffHashTests(RepositoryHandoffTestSupport):
             self.assertEqual(lf, hashlib.sha256(expected_lf).hexdigest())
             self.assertEqual(raw, repo_publish.hash_source_raw(path)[0])
 
+    def test_dual_hash_preserves_unsafe_path_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "source.py"
+            path.write_text("value = 1\\n", encoding="utf-8")
+            with mock.patch.object(
+                repo_publish,
+                "_assert_no_reparse_points",
+                side_effect=repo_publish.PublishSafetyError("simulated reparse path"),
+            ):
+                with self.assertRaises(repo_publish.PublishSafetyError):
+                    repo_handoff.hash_source_dual(path)
+
     def test_utf16_and_utf32_are_not_lf_normalized(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
