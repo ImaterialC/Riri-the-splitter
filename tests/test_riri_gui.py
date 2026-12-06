@@ -122,7 +122,11 @@ class RepositoryModePureHelperTests(unittest.TestCase):
     def test_protocol_parser_accepts_only_exact_repo_events_and_schema(self) -> None:
         prefix = "[2026-12-07 12:00:00] [REPO] "
         valid = {
-            "RepoDecision": {"schema_version": 1, "reason": "requires_untracked_opt_in", "retry_flag": "--include-untracked"},
+            "RepoDecision": {
+                "schema_version": 1, "reason": "requires_untracked_opt_in",
+                "retry_flag": "--include-untracked",
+                "ignore_evaluation_mode": "git_check_ignore",
+            },
             "RepositoryPlan": {"mode": "repository_inventory_plan", "selected_file_count": 2},
             "RepoHandoffPublished": {"schema_version": 1, "handoff_rel": "riri-ai-handoff", "handoff_root": "/repo/riri-ai-handoff"},
         }
@@ -134,6 +138,18 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "[INFO] filename ] [REPO] RepoDecision: " + json.dumps(valid["RepoDecision"]),
             prefix + "RepoDecision: {bad json",
             prefix + "RepoDecision: " + json.dumps({"schema_version": 2, "reason": "requires_confirmation"}),
+            prefix + "RepoDecision: " + json.dumps({
+                "schema_version": True, "reason": "requires_untracked_opt_in",
+                "retry_flag": "--include-untracked", "ignore_evaluation_mode": "unknown",
+            }),
+            prefix + "RepoDecision: " + json.dumps({
+                "schema_version": 1.0, "reason": "requires_untracked_opt_in",
+                "retry_flag": "--include-untracked", "ignore_evaluation_mode": "unknown",
+            }),
+            prefix + "RepoDecision: " + json.dumps({
+                "schema_version": 1, "reason": "requires_untracked_opt_in",
+                "retry_flag": "--recover-orphans", "ignore_evaluation_mode": "unknown",
+            }),
             prefix + "RepositoryPlan: " + json.dumps({"mode": "legacy"}),
             prefix + "RepoHandoffPublished: " + json.dumps({"schema_version": 0}),
             "[2026-12-07 12:00:00] [INFO] RepoDecision: " + json.dumps(valid["RepoDecision"]),
@@ -253,6 +269,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         self.assertEqual(repo_exit3_route(None), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 1, "reason": "unknown"}), "fallback")
         self.assertEqual(repo_exit3_route({"schema_version": 2, "reason": "modified_or_extra"}), "fallback")
+        self.assertEqual(repo_exit3_route({"schema_version": True, "reason": "modified_or_extra"}), "fallback")
+        self.assertEqual(repo_exit3_route({"schema_version": 1.0, "reason": "modified_or_extra"}), "fallback")
 
     def test_exit_three_process_routing_never_uses_legacy_modal_in_repository_mode(self) -> None:
         reasons = (
