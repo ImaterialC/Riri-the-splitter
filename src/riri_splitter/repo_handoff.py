@@ -516,37 +516,32 @@ def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -
         return _json_bytes(payload)
 
     encoded = encode()
-    trimmed = False
-    targets = ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree")
-    while len(encoded) > EXCLUSIONS_MAX_BYTES:
-        removed = False
-        for key in targets:
-            if payload[key]:
-                payload[key].pop()
-                removed = True
-                break
-        if not removed:
-            raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
-        trimmed = True
-        payload["truncated"] = True
-        encoded = encode()
+    trimmed = len(encoded) > EXCLUSIONS_MAX_BYTES
     if trimmed:
+        payload["truncated"] = True
         payload["truncation_note"] = EXCLUSIONS_TRUNCATION_NOTE
-        encoded = encode()
-        while len(encoded) > EXCLUSIONS_MAX_BYTES:
-            removed = False
-            for key in targets:
-                if payload[key]:
-                    payload[key].pop()
-                    removed = True
-                    break
-            if not removed:
-                payload.pop("truncation_note", None)
-                encoded = encode()
-                if len(encoded) > EXCLUSIONS_MAX_BYTES:
-                    raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
-                break
+        targets = ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree")
+        for key in targets:
+            original = payload[key]
+            if not original:
+                continue
+            # Retain the largest deterministic prefix that fits. Binary search
+            # avoids quadratic re-serialization when large exclusion lists are
+            # reduced to the 1 MiB artifact ceiling.
+            low, high = 0, len(original)
+            while low < high:
+                middle = (low + high + 1) // 2
+                payload[key] = original[:middle]
+                if len(encode()) <= EXCLUSIONS_MAX_BYTES:
+                    low = middle
+                else:
+                    high = middle - 1
+            payload[key] = original[:low]
             encoded = encode()
+            if len(encoded) <= EXCLUSIONS_MAX_BYTES:
+                break
+        if len(encoded) > EXCLUSIONS_MAX_BYTES:
+            raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
     return payload, trimmed
 
 
