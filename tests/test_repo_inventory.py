@@ -1062,5 +1062,28 @@ class RepositoryInventoryTests(unittest.TestCase):
         ))
 
 
+    def test_git_metadata_symlink_after_scope_selection_fails_closed(self):
+        root, scope = self.make_scope()
+        git_dir = root / ".git"
+        git_dir.rmdir()
+        outside = self.base / "external-git"
+        outside.mkdir()
+        try:
+            git_dir.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks unavailable: {exc}")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope)
+        self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_nul_parsers_reject_unterminated_git_output(self):
+        with self.assertRaises(repo_inventory._GitOperationalError):
+            repo_inventory._parse_ls_files(b"file.py")
+        with self.assertRaises(repo_inventory._GitOperationalError):
+            repo_inventory._parse_check_ignore_records(
+                b".gitignore\x001\x00*.py\x00file.py"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

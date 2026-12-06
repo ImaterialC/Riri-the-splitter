@@ -428,7 +428,11 @@ def _global_excludes_path(
     return str(candidate)
 
 
-def _prepare_git_context(scope: Any, deadline: _Deadline) -> Optional[_GitContext]:
+def _prepare_git_context(
+    scope: Any,
+    deadline: _Deadline,
+    validated_git_dir: Path,
+) -> Optional[_GitContext]:
     deadline.check()
     root = Path(scope.repository_root)
     executable = _resolve_git_executable(root)
@@ -436,9 +440,8 @@ def _prepare_git_context(scope: Any, deadline: _Deadline) -> Optional[_GitContex
     if executable is None:
         return None
     env = _git_environment()
-    git_dir = _validated_git_dir(scope)
     trusted_excludes = _global_excludes_path(executable, env, root, deadline)
-    return _GitContext(executable, root, git_dir, env, trusted_excludes)
+    return _GitContext(executable, root, validated_git_dir, env, trusted_excludes)
 
 
 def _git_base(context: _GitContext) -> list[str]:
@@ -472,6 +475,8 @@ def _git_call(
 def _parse_check_ignore_records(
     payload: bytes,
 ) -> tuple[list[tuple[Optional[str], Optional[str], Optional[str], Optional[str]]], int]:
+    if payload and not payload.endswith(b"\x00"):
+        raise _GitOperationalError("Git check-ignore output is not NUL terminated.")
     fields = payload.split(b"\x00")
     if fields and fields[-1] == b"":
         fields.pop()
@@ -494,6 +499,8 @@ def _parse_check_ignore_records(
 
 
 def _parse_ls_files(payload: bytes) -> tuple[set[str], int]:
+    if payload and not payload.endswith(b"\x00"):
+        raise _GitOperationalError("Git ls-files output is not NUL terminated.")
     fields = payload.split(b"\x00")
     if fields and fields[-1] == b"":
         fields.pop()
@@ -1827,6 +1834,7 @@ def build_repository_plan(
 
     ignore_mode = "manual_non_git" if not getattr(scope, "is_git_repo", False) else "fallback_subset_global_unknown"
     git_context: Optional[_GitContext] = None
+    validated_git_dir: Optional[Path] = None
     tracked_paths: set[str] = set()
     missing_from_worktree: list[str] = []
     ignored_files: dict[str, str] = {}
@@ -1834,8 +1842,18 @@ def build_repository_plan(
     invalid_git_paths = 0
 
     if getattr(scope, "is_git_repo", False):
+        # Scope detection established that this is a Git repository. Revalidate
+        # the marker/metadata path before deciding whether Git itself is usable;
+        # a changed .git symlink or malformed pointer is unsafe, not a fallback.
         try:
-            git_context = _prepare_git_context(scope, deadline)
+            validated_git_dir = _validated_git_dir(scope)
+        except _GitOperationalError as exc:
+            raise RepositoryInventoryError(
+                f"Unsafe validated Git metadata path: {exc}",
+                2,
+            ) from exc
+        try:
+            git_context = _prepare_git_context(scope, deadline, validated_git_dir)
             if git_context is not None:
                 _handoff_visibility_git(git_context, scope, deadline)
                 tracked_paths, invalid_git_paths = _git_tracked_paths(
@@ -1884,17 +1902,9 @@ def build_repository_plan(
         walk = None
 
     if git_context is None:
-        if getattr(scope, "is_git_repo", False):
-            git_dir = None
-            try:
-                git_dir = _validated_git_dir(scope)
-            except _GitOperationalError:
-                git_dir = None
-        else:
-            git_dir = None
         try:
             walk, _unused = _build_fallback_plan(
-                scope, args, engine_module, deadline, git_dir, ignore_mode
+                scope, args, engine_module, deadline, validated_git_dir, ignore_mode
             )
         except _IgnoreParseError as exc:
             raise RepositoryInventoryError(f"Root ignore configuration fail-closed: {exc}", 2) from exc
