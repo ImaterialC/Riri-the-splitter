@@ -201,9 +201,17 @@ def _repo_rel(path: Path, root: Path) -> str:
 
 
 def _display_rel(path: Path, root: Path) -> str:
+    """Display the lexical in-repository entry path without following symlinks."""
     try:
-        return _repo_rel(path, root)
-    except RepositoryInventoryError:
+        candidate = Path(os.path.abspath(os.fspath(path)))
+        root_path = Path(os.path.abspath(os.fspath(root)))
+        relative = candidate.relative_to(root_path)
+        value = relative.as_posix()
+        value.encode("utf-8", errors="strict")
+        if any(part in {"", ".", ".."} for part in value.split("/")):
+            raise ValueError("unsafe display path")
+        return value
+    except (OSError, RuntimeError, ValueError, UnicodeError):
         return "<invalid-path>"
 
 

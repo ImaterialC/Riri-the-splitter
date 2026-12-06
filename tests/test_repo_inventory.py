@@ -655,7 +655,7 @@ class RepositoryInventoryTests(unittest.TestCase):
     def test_secret_pattern_across_stream_boundary_never_leaks_value(self):
         root, scope = self.make_scope()
         secret = 'api_key = "synthetic_secret_value_98765"'
-        content = "x" * 65520 + secret + "\n" + ("y" * 70000)
+        content = "x" * 65519 + " " + secret + "\n" + ("y" * 70000)
         (root / "source.py").write_text(content, encoding="utf-8")
         args = self.args(
             threshold_lines=0,

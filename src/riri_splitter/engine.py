@@ -3602,6 +3602,12 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     _emit(f"ignore_evaluation_mode={plan['ignore_evaluation_mode']}", "REPO")
     _emit(f"inventory_complete={str(plan['inventory_complete']).lower()}", "REPO")
     _emit(f"requires_untracked_opt_in={str(plan['requires_untracked_opt_in']).lower()}", "REPO")
+    _emit(f"truncation_reasons={','.join(plan['truncation_reasons']) or 'none'}", "REPO")
+    if plan["requires_untracked_opt_in"]:
+        _emit(
+            "Git tracking state is unavailable; candidates are tracked_unknown and generation requires explicit --include-untracked.",
+            "WARN",
+        )
     _emit(f"requires_confirmation={str(plan['requires_confirmation']).lower()} reasons={','.join(plan['confirmation_reasons'])}", "REPO")
     _emit(
         f"selected_files={plan['selected_file_count']} split_files={plan['split_file_count']} "
