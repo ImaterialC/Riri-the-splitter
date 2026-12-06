@@ -861,13 +861,6 @@ class RiriDashboard:
             ),
             add="+",
         )
-        self.repo_banner_label.bind(
-            "<Configure>",
-            lambda event: self.repo_banner_label.configure(
-                wraplength=max(300, event.width - 12)
-            ),
-            add="+",
-        )
 
         split.columnconfigure(1, weight=1)
         split.columnconfigure(3, weight=1)
