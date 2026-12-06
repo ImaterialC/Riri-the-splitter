@@ -400,8 +400,8 @@ def _read_raw_bounded(path: Path, limit: int) -> bytes:
 def hash_source_raw(path: Path | str) -> tuple[str, int]:
     """Hash a regular file from one identity-checked, no-follow open descriptor."""
     candidate = Path(path)
-    _assert_no_reparse_points(candidate, require_exists=True)
     try:
+        _assert_no_reparse_points(candidate, require_exists=True)
         before = os.lstat(candidate)
         if _is_reparse(candidate, before) or not stat.S_ISREG(before.st_mode):
             raise SourceDriftError(f"Source is not a regular non-reparse file: {candidate}")
