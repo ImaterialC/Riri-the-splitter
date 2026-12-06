@@ -694,10 +694,10 @@ def _pack_file_record(
     parts = []
     for part in pack_manifest.get("parts", []):
         filename = engine_module._safe_manifest_filename(part.get("filename"))
-        start_byte = int(part.get("byte_start", -1))
-        end_byte = int(part.get("byte_end", -1))
-        start_line = int(part.get("line_start", -1))
-        end_line = int(part.get("line_end", -1))
+        start_byte = int(part.get("start_byte", -1))
+        end_byte = int(part.get("end_byte", -1))
+        start_line = int(part.get("start_line", -1))
+        end_line = int(part.get("end_line", -1))
         if start_byte < 0 or end_byte <= start_byte or start_line < 1 or end_line < start_line:
             raise repo_publish.PublishSafetyError("A generated part has invalid byte or line ranges.")
         parts.append({
