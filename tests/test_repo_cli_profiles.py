@@ -234,7 +234,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             published = json.loads(published_lines[0].split("] [REPO] RepoHandoffPublished: ", 1)[1])
             self.assertEqual(published["schema_version"], 1)
             self.assertEqual(published["handoff_rel"], "riri-ai-handoff")
-            self.assertEqual(Path(published["handoff_root"]), root / "riri-ai-handoff")
+            self.assertEqual(Path(published["handoff_root"]).resolve(), (root / "riri-ai-handoff").resolve())
             handoff = root / "riri-ai-handoff"
             self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
             self.assertTrue((handoff / "handoff-manifest.json").is_file())
