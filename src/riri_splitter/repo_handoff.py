@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.parse import quote
 
 from . import repo_inventory, repo_publish, repo_scope
 from .version import VERSION
@@ -97,31 +98,70 @@ def _safe_rel(value: Any) -> str:
     return value
 
 
+def _replace_path_prefix(text: str, value: str, replacement: str) -> str:
+    """Replace an absolute path prefix only when followed by a path boundary."""
+    if not value or value in {".", "~"}:
+        return text
+    pattern = re.compile(
+        r"(?i)(?<![A-Za-z0-9])" + re.escape(value) + r"(?=[\\/]|$)"
+    )
+    return pattern.sub(replacement, text)
+
+
+def _replace_path_segment(text: str, value: str, replacement: str) -> str:
+    """Replace a username/hostname only when it is a complete path component."""
+    if not value or value in {".", ".."}:
+        return text
+    pattern = re.compile(
+        r"(?i)(?<![^\\/])" + re.escape(value) + r"(?=[\\/]|$)"
+    )
+    return pattern.sub(replacement, text)
+
+
 def _scrub_host_text(value: Any, repository_root: Optional[Path] = None) -> str:
-    """Remove host-local path, username, and hostname material from metadata."""
+    """Scrub host paths and path-component identities from untrusted diagnostics.
+
+    This function is for error/diagnostic strings only. Validated repository-
+    relative paths must be passed directly to _markdown_cell(), never here.
+    """
     text = str(value)
     if repository_root is not None:
         try:
             root = repository_root.resolve(strict=False)
-            variants = {str(root), root.as_posix(), str(repository_root), repository_root.as_posix()}
-            for candidate in sorted(variants, key=len, reverse=True):
-                if candidate:
-                    text = text.replace(candidate, "<repository>")
+            root_candidates = {
+                os.fspath(repository_root),
+                str(root),
+                root.as_posix(),
+                os.path.normpath(os.fspath(repository_root)),
+            }
+            for candidate in sorted(root_candidates, key=len, reverse=True):
+                text = _replace_path_prefix(text, candidate, "<repository>")
         except (OSError, RuntimeError, ValueError):
             pass
-    home = os.path.expanduser("~")
-    if home and home not in {"~", "."}:
-        text = text.replace(home, "<home>")
-    for key in ("USERNAME", "USER", "LOGNAME"):
-        username = os.environ.get(key, "")
-        if username and len(username) >= 2:
-            text = re.sub(re.escape(username), "<user>", text, flags=re.IGNORECASE)
+
+    home_candidates = {
+        os.path.expanduser("~"),
+    }
     try:
-        hostname = socket.gethostname()
+        home_candidates.add(str(Path.home()))
+    except (OSError, RuntimeError):
+        pass
+    for candidate in sorted(home_candidates, key=len, reverse=True):
+        if candidate and candidate not in {"~", "."}:
+            text = _replace_path_prefix(text, candidate, "<home>")
+
+    identities = {
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+    }
+    try:
+        identities.add(socket.gethostname())
     except OSError:
-        hostname = ""
-    if hostname and len(hostname) >= 3:
-        text = re.sub(re.escape(hostname), "<host>", text, flags=re.IGNORECASE)
+        pass
+    for identity in sorted((item for item in identities if item), key=len, reverse=True):
+        text = _replace_path_segment(text, identity, "<host-identity>")
+
     text = _DRIVE_PATH_RE.sub("<local-path>", text)
     text = _UNC_PATH_RE.sub("<network-path>", text)
     text = _POSIX_LOCAL_PATH_RE.sub("<local-path>", text)
@@ -138,17 +178,25 @@ def _scrub_host_text(value: Any, repository_root: Optional[Path] = None) -> str:
 
 
 def _markdown_cell(value: Any, engine_module: Any, root: Path) -> str:
-    text = _scrub_host_text(value, root)
+    """Escape visible table text without rewriting validated repository paths."""
+    text = str(value)
     sanitizer = getattr(engine_module, "_markdown_cell", None)
     if callable(sanitizer):
         return sanitizer(text)
     for char, replacement in (
         ("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "&#124;"),
-        (chr(96), "&#96;"), ("[", "&#91;"), ("]", "&#93;"), ("*", "&#42;"),
+        ("`", "&#96;"), ("[", "&#91;"), ("]", "&#93;"), ("*", "&#42;"),
         ("_", "&#95;"), ("~", "&#126;"), ("\\", "&#92;"),
     ):
         text = text.replace(char, replacement)
     return text
+
+
+def _overview_relpath(value: Any) -> str:
+    """Validate one already repository-relative path for overview metadata."""
+    if value in {"", "."}:
+        return "."
+    return _safe_rel(value)
 
 
 def _read_regular_bounded(path: Path, maximum: int) -> bytes:
@@ -557,21 +605,29 @@ def _overview(
     split_rows: list[str] = []
     mapped_rows: list[str] = []
     for record in records:
-        path = _markdown_cell(record["canonical_path"], engine_module, root)
+        canonical_path = _overview_relpath(record["canonical_path"])
+        path = _markdown_cell(canonical_path, engine_module, root)
         size = int(record["byte_size"])
         line_count = int(record["line_count"])
         eol = _markdown_cell(record["detected_eol"], engine_module, root)
         digest = record.get("source_sha256_raw") or "omitted"
         if record["split"]:
-            pack = _markdown_cell(record["pack_rel_path"], engine_module, root)
+            # Hrefs are URL destinations, not visible Markdown text. Validate
+            # each manifest-relative path, then percent-encode it without
+            # injecting Markdown entities such as &#95; into the URL.
+            index_rel_path = _overview_relpath(record["index_rel_path"])
+            catalog_rel_path = _overview_relpath(record["catalog_rel_path"])
+            index_href = quote(index_rel_path, safe="/-._~")
+            catalog_href = quote(catalog_rel_path, safe="/-._~")
             split_rows.append(
                 f"| {path} | {size} | {line_count} | {eol} | "
-                f"[Index]({pack}/{Path(record['index_rel_path']).name}) | "
-                f"[Catalog]({pack}/{Path(record['catalog_rel_path']).name}) |"
+                f"[Index]({index_href}) | [Catalog]({catalog_href}) |"
             )
         else:
             mapped_rows.append(f"| {path} | {size} | {line_count} | {eol} | {digest} |")
 
+    scan_scope_rel = _overview_relpath(plan.get("scan_scope_rel", "."))
+    handoff_rel = _overview_relpath(handoff_rel)
     header = [
         "# Repository Overview",
         "",
@@ -579,7 +635,7 @@ def _overview(
         "",
         "## Scope and policy",
         "",
-        f"- Scan scope: {_markdown_cell(plan.get('scan_scope_rel', '.'), engine_module, root)}",
+        f"- Scan scope: {_markdown_cell(scan_scope_rel, engine_module, root)}",
         f"- Handoff: {_markdown_cell(handoff_rel, engine_module, root)}",
         f"- Ignore evaluation: {_markdown_cell(plan.get('ignore_evaluation_mode', 'unknown'), engine_module, root)}",
         f"- Git HEAD: {_markdown_cell(git_head_sha or 'unavailable', engine_module, root)}",
@@ -602,7 +658,8 @@ def _overview(
     if nested:
         header.extend(["## Nested repository boundaries", ""])
         for row in sorted(nested, key=lambda item: (str(item.get("path", "")).casefold(), str(item.get("path", "")))):
-            header.append(f"- {_markdown_cell(row.get('path', '<nested>'), engine_module, root)} ({int(row.get('count', 1))})")
+            nested_path = _overview_relpath(row.get("path", "<nested>"))
+            header.append(f"- {_markdown_cell(nested_path, engine_module, root)} ({int(row.get('count', 1))})")
         header.append("")
 
     header.extend([
@@ -660,6 +717,7 @@ def _overview(
         omitted = all_count - len(kept_split) - len(kept_mapped)
         encoded = render()
     return encoded, truncated
+
 
 
 def _worst_case_part_filename(source: Path, engine_module: Any) -> str:
@@ -886,35 +944,98 @@ def _build_stage(
 
 
 def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
-    """Fail closed if any committed handoff artifact contains host-local identity."""
-    needles: list[bytes] = []
-    candidates = [str(repository_root), repository_root.as_posix(), os.path.dirname(str(repository_root))]
-    for key in ("USERNAME", "USER", "LOGNAME"):
-        candidates.append(os.environ.get(key, ""))
+    """Reject host-local identity only in Riri-generated path metadata.
+
+    Exact source fragments (P...), symbol catalog content, and other source-
+    derived material are deliberately excluded: repository code may validly
+    contain examples such as C:\\ paths, /tmp paths, or UNC strings.
+    """
+    root = Path(repository_root)
     try:
-        candidates.append(socket.gethostname())
+        root_resolved = root.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        root_resolved = root.absolute()
+
+    metadata_root_files = {
+        "README_FOR_AI_AUDIT.md",
+        "repository-overview.md",
+        "exclusions.json",
+        repo_inventory.HANDOFF_MANIFEST_FILENAME,
+    }
+
+    username_values = {
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+    }
+    try:
+        username_values.add(socket.gethostname())
     except OSError:
         pass
-    for candidate in candidates:
-        if candidate and len(candidate) >= 3:
-            for form in {candidate, candidate.replace("\\", "/"), candidate.replace("/", "\\")}:
-                encoded = form.encode("utf-8", errors="ignore")
-                if len(encoded) >= 3:
-                    needles.append(encoded)
+    username_values.discard("")
+
+    absolute_path_values = {
+        os.fspath(root),
+        str(root_resolved),
+        root_resolved.as_posix(),
+        os.path.expanduser("~"),
+    }
+    try:
+        absolute_path_values.add(str(Path.home()))
+    except (OSError, RuntimeError):
+        pass
+    absolute_path_values.discard("")
+    absolute_path_needles = [
+        item.encode("utf-8", errors="ignore").lower()
+        for item in absolute_path_values
+        if len(item) >= 3
+    ]
+
     drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
-    unc = re.compile(rb"(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
+    unc = re.compile(rb"(?i)(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
     posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
-    for path, _relative in repo_publish._iter_regular_files(stage_dir):
-        payload = path.read_bytes()
-        for needle in needles:
-            if needle.lower() in payload.lower():
-                raise repo_publish.PublishSafetyError(
-                    "A generated handoff artifact contains host-local path or identity material."
+    identity_segment_patterns = [
+        re.compile(
+            rb"(?i)(?<![^\\/])" + re.escape(value.encode("utf-8", errors="ignore")) + rb"(?=[\\/]|$)"
+        )
+        for value in username_values
+        if value
+    ]
+
+    for path, relative in repo_publish._iter_regular_files(stage_dir):
+        parts = relative.split("/")
+        is_root_metadata = len(parts) == 1 and parts[0] in metadata_root_files
+        is_pack_metadata = (
+            len(parts) == 3
+            and parts[0] == "packs"
+            and parts[1].casefold().endswith("_part")
+            and (
+                parts[2] == "1_MANIFEST.json"
+                or (
+                    parts[2].startswith("0_INDEX_")
+                    and parts[2].casefold().endswith(".md")
                 )
+            )
+        )
+        if not (is_root_metadata or is_pack_metadata):
+            continue
+
+        payload = path.read_bytes()
+        lowered = payload.lower()
+        if any(needle in lowered for needle in absolute_path_needles):
+            raise repo_publish.PublishSafetyError(
+                "A generated handoff metadata artifact contains a host-local absolute path."
+            )
         if drive.search(payload) or unc.search(payload) or posix_local.search(payload):
             raise repo_publish.PublishSafetyError(
-                "A generated handoff artifact contains a host-local absolute path."
+                "A generated handoff metadata artifact contains a drive, UNC, or local POSIX path."
             )
+        if any(pattern.search(payload) for pattern in identity_segment_patterns):
+            raise repo_publish.PublishSafetyError(
+                "A generated handoff metadata artifact contains a host username or hostname path segment."
+            )
+
+
 
 def generate_repository_handoff(
     scope: Any,

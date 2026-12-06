@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -281,6 +283,17 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
 
             code, verify_output = self._run("verify", handoff)
             self.assertEqual(code, 0, verify_output)
+
+            overview_text = (handoff / "repository-overview.md").read_text(encoding="utf-8")
+            hrefs = re.findall(r"\[(?:Index|Catalog)\]\(([^)]+)\)", overview_text)
+            self.assertEqual(len(hrefs), 2)
+            for href in hrefs:
+                with self.subTest(href=href):
+                    self.assertNotIn("&#95;", href)
+                    resolved = (handoff / urllib.parse.unquote(href)).resolve()
+                    resolved.relative_to(handoff.resolve())
+                    self.assertTrue(resolved.is_file(), href)
+
             output_path = parent / "joined-large.py"
             code, join_output = self._run("join", pack_dir, "--output", output_path)
             self.assertEqual(code, 0, join_output)
@@ -304,12 +317,87 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             self.assertFalse(any(name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for name in root_entries))
             self.assertNotIn(".riri-handoff-locks", root_entries)
 
+    def test_host_identity_scrubbing_preserves_prose_and_only_redacts_path_segments(self) -> None:
+        with mock.patch.dict(os.environ, {"USER": "in", "USERNAME": "in"}, clear=False):
+            self.assertEqual(
+                repo_handoff._scrub_host_text("src/main.py user guide developer login"),
+                "src/main.py user guide developer login",
+            )
+            scrubbed = repo_handoff._scrub_host_text("Cannot open /workspace/in/private/file.txt")
+            self.assertIn("<host-identity>", scrubbed)
+            self.assertNotIn("/in/", scrubbed)
+
+    def test_split_source_with_path_examples_and_common_username_generates_successfully(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source_dir = root / "src"
+            source_dir.mkdir()
+            source = source_dir / "user_guide.py"
+            source_text = (
+                r'PATHS = (r"C:\example\path", "/tmp/demo", "//server/share")' + "\n"
+                + "".join(
+                    f"def function_{index:03d}():\n"
+                    f"    value = {index}\n"
+                    "    return value\n\n"
+                    for index in range(80)
+                )
+            )
+            source.write_text(source_text, encoding="utf-8")
+
+            with mock.patch.dict(
+                os.environ,
+                {"USER": "user", "USERNAME": "user"},
+                clear=False,
+            ):
+                code, output, handoff = self._generate(
+                    root,
+                    extra_args=(
+                        "--threshold-lines", "2",
+                        "--threshold-bytes", "64",
+                        "--max-lines", "12",
+                        "--max-bytes", "65536",
+                        "--max-tokens", "10000",
+                    ),
+                )
+
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            record = next(
+                item for item in manifest["files"]
+                if item["canonical_path"] == "src/user_guide.py"
+            )
+            self.assertTrue(record["split"])
+            overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
+            self.assertIn("src/user&#95;guide.py", overview)
+            self.assertNotIn("src/ma<user>.py", overview)
+
+    def test_zero_pii_scanner_rejects_host_local_leaks_in_generated_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            root = parent / "repository"
+            stage = root / "stage"
+            cases = (
+                ("exclusions.json", str(root)),
+                ("repository-overview.md", "/home/another-user/private/data.txt"),
+                ("handoff-manifest.json", r"\\server\share\private.txt"),
+            )
+            for relative, leaked_value in cases:
+                with self.subTest(relative=relative):
+                    if stage.exists():
+                        shutil.rmtree(stage)
+                    stage.mkdir(parents=True)
+                    metadata = stage / relative
+                    metadata.parent.mkdir(parents=True, exist_ok=True)
+                    metadata.write_text(leaked_value, encoding="utf-8")
+                    with self.assertRaises(repo_publish.PublishSafetyError):
+                        repo_handoff._assert_no_host_pii(stage, root)
+
     def test_zero_pii_scanner_rejects_foreign_posix_home_paths(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "repository"
             stage = root / "stage"
             stage.mkdir(parents=True)
-            (stage / "artifact.txt").write_text(
+            (stage / "exclusions.json").write_text(
                 "external path: /home/another-user/private/data.txt\\n",
                 encoding="utf-8",
             )
@@ -321,7 +409,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             root = Path(folder) / "repository"
             stage = root / "stage"
             stage.mkdir(parents=True)
-            (stage / "artifact.txt").write_text(
+            (stage / "exclusions.json").write_text(
                 "read failure filename=\\\\server\\share\\private.txt",
                 encoding="utf-8",
             )
