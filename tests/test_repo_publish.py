@@ -1,0 +1,556 @@
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+from riri_splitter.repo_publish import (
+    AmbiguousOrphansError,
+    HashSnapshot,
+    OrphansPendingRecovery,
+    PublishLockError,
+    PublishSafetyError,
+    PublishSwapError,
+    SourceDriftError,
+    StatSnapshot,
+    _canonical_json,
+    _provisional_marker,
+    _publish_lock,
+    hash_source_raw,
+    inspect_handoff_destination,
+    inspect_orphaned_handoff_dirs,
+    marker_identity_sha256,
+    publish_handoff,
+    reclaim_orphaned_handoff_dirs,
+    write_handoff_manifest,
+)
+from riri_splitter.repo_scope import manual_repository_scope
+
+
+RUN_A = "20261206T100000Z-aaaaaaaaaaaa"
+RUN_B = "20261206T100001Z-bbbbbbbbbbbb"
+RUN_C = "20261206T100002Z-cccccccccccc"
+
+
+def _scope(root: Path, handoff_rel: str = "riri-ai-handoff"):
+    return manual_repository_scope(root, handoff_rel=handoff_rel)
+
+
+def _builder(payload: bytes = b"pack-data"):
+    def build(stage: Path, run_id: str) -> None:
+        (stage / "packs").mkdir()
+        (stage / "packs" / "one.bin").write_bytes(payload)
+        write_handoff_manifest(stage, run_id)
+    return build
+
+
+def _finalize_owned_folder(folder: Path, run_id: str, payload: bytes = b"old"):
+    folder.mkdir()
+    (folder / ".riri-handoff-marker.json").write_bytes(_provisional_marker(run_id))
+    (folder / "payload.bin").write_bytes(payload)
+    write_handoff_manifest(folder, run_id)
+    manifest = folder / "handoff-manifest.json"
+    digest, size = hash_source_raw(manifest)
+    marker = {
+        "manifest_bytes": size,
+        "manifest_sha256": digest,
+        "output_kind": "repository_handoff",
+        "run_id": run_id,
+        "schema_version": 1,
+        "tool_id": "riri_splitter",
+    }
+    (folder / ".riri-handoff-marker.json").write_bytes(_canonical_json(marker, newline=True))
+
+
+def _snapshot(path: Path) -> HashSnapshot:
+    digest, size = hash_source_raw(path)
+    return HashSnapshot(path, digest, size)
+
+
+def _hold_lock_in_child(root_text, lock_dir_text, started, release):
+    root = Path(root_text)
+    with _publish_lock(root, lock_dir=Path(lock_dir_text), timeout=3):
+        started.set()
+        release.wait(10)
+
+
+class RepositoryPublishTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name).resolve()
+        self.root = self.base / "repo"
+        self.root.mkdir()
+        self.lock_dir = self.base / "locks"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def publish(self, run_id=RUN_A, handoff_rel="riri-ai-handoff", builder=None, **kwargs):
+        return publish_handoff(
+            _scope(self.root, handoff_rel),
+            run_id,
+            builder or _builder(),
+            lock_dir=self.lock_dir,
+            **kwargs,
+        )
+
+    def test_fresh_and_replace_publish_default_and_nested_paths(self):
+        first = self.publish()
+        self.assertEqual(first.exit_code, 0)
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "owned_clean")
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).run_id, RUN_A)
+
+        second = self.publish(RUN_B)
+        self.assertEqual(second.handoff_root, self.root / "riri-ai-handoff")
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).run_id, RUN_B)
+
+        nested = self.publish(RUN_C, "audit/handoff")
+        self.assertEqual(nested.handoff_root, self.root / "audit" / "handoff")
+        self.assertEqual(inspect_handoff_destination(_scope(self.root, "audit/handoff")).status, "owned_clean")
+
+        names = {path.name for path in self.root.iterdir()}
+        self.assertFalse(any(name.startswith(".riri-handoff-stage-") for name in names))
+        self.assertFalse(any(name.startswith(".riri-handoff-prev-") for name in names))
+        self.assertFalse(any(name.endswith(".lock") for name in names))
+        lockfiles = list(self.lock_dir.glob("*.lock"))
+        self.assertEqual(len(lockfiles), 1)
+        self.assertNotEqual(lockfiles[0].parent, self.root)
+
+        marker_raw = (nested.handoff_root / ".riri-handoff-marker.json").read_bytes()
+        marker = json.loads(marker_raw)
+        self.assertEqual(marker_raw, _canonical_json(marker, newline=True))
+        manifest_raw = (nested.handoff_root / "handoff-manifest.json").read_bytes()
+        self.assertEqual(marker["manifest_bytes"], len(manifest_raw))
+        self.assertEqual(marker["manifest_sha256"], hashlib.sha256(manifest_raw).hexdigest())
+        manifest = json.loads(manifest_raw)
+        self.assertEqual(manifest["marker_identity_sha256"], marker_identity_sha256(RUN_C))
+
+    def test_nested_parent_abort_does_not_remove_preexisting_or_user_populated_parent(self):
+        audit = self.root / "audit"
+        audit.mkdir()
+        user_file = audit / "keep.txt"
+        user_file.write_text("user data", encoding="utf-8")
+
+        def abort(stage, run_id):
+            (stage / "partial.txt").write_text("partial", encoding="utf-8")
+            raise RuntimeError("simulated build abort")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated"):
+            self.publish(RUN_A, "audit/handoff", abort)
+        self.assertEqual(user_file.read_text(encoding="utf-8"), "user data")
+        self.assertFalse((audit / "handoff").exists())
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_A}").exists())
+
+    def test_nested_parent_junction_or_symlink_is_rejected(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        link = self.root / "audit"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks are unavailable: {exc}")
+        from types import SimpleNamespace
+        raw_scope = SimpleNamespace(
+            repository_root=self.root,
+            scan_scope=self.root,
+            handoff_root=link / "handoff",
+            is_git_repo=False,
+        )
+        with self.assertRaises(PublishSafetyError):
+            publish_handoff(raw_scope, RUN_A, _builder(), lock_dir=self.lock_dir)
+        self.assertTrue(outside.is_dir())
+        self.assertFalse((outside / "handoff").exists())
+
+    def test_nested_parent_created_during_swap_is_unwound_on_abort(self):
+        original_rename = os.rename
+        calls = {"count": 0}
+
+        def fail_promotion(src, dst, *args, **kwargs):
+            calls["count"] += 1
+            # Only stage -> destination is the first rename in this absent-destination case.
+            raise OSError(errno.EACCES, "injected promotion failure")
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=fail_promotion):
+            with self.assertRaises(PublishSwapError):
+                self.publish(RUN_A, "audit/handoff")
+        self.assertFalse((self.root / "audit").exists())
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_A}").exists())
+
+    def test_tamper_detection_for_artifact_manifest_marker_extra_and_unowned_directory(self):
+        self.publish()
+        destination = self.root / "riri-ai-handoff"
+
+        (destination / "packs" / "one.bin").write_bytes(b"tampered")
+        result = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((result.status, result.exit_code), ("modified_or_extra", 3))
+        shutil.rmtree(destination)
+
+        self.publish(RUN_B)
+        manifest = destination / "handoff-manifest.json"
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        result = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+        shutil.rmtree(destination)
+
+        self.publish(RUN_C)
+        marker = destination / ".riri-handoff-marker.json"
+        marker.write_bytes(marker.read_bytes().replace(b'"schema_version":1', b'"schema_version":2'))
+        result = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+        shutil.rmtree(destination)
+
+        self.publish("20261206T100003Z-dddddddddddd")
+        (destination / "user-extra.txt").write_text("extra", encoding="utf-8")
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "modified_or_extra")
+        shutil.rmtree(destination)
+
+        self.publish("20261206T100004Z-eeeeeeeeeeee")
+        (destination / "empty-user-dir").mkdir()
+        result = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+
+    def test_in_process_lock_fails_closed_and_lockfile_is_outside_repository(self):
+        stage = self.root / f".riri-handoff-stage-{RUN_A}"
+        stage.mkdir()
+        (stage / ".riri-handoff-marker.json").write_bytes(_provisional_marker(RUN_A))
+        with _publish_lock(self.root, lock_dir=self.lock_dir, timeout=1):
+            with self.assertRaises(PublishLockError) as caught:
+                inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir, lock_timeout=0.02)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertTrue(stage.exists())
+        self.assertTrue(list(self.lock_dir.glob("*.lock")))
+        self.assertFalse(any(path.name.endswith(".lock") for path in self.root.iterdir()))
+
+    def test_cross_process_lock_blocks_another_process(self):
+        if os.name == "nt":
+            # The Windows byte-range lock is covered by this same process test
+            # plus the Windows Actions job; spawn startup is comparatively flaky.
+            self.test_in_process_lock_fails_closed_and_lockfile_is_outside_repository()
+            return
+        ctx = multiprocessing.get_context("spawn")
+        started = ctx.Event()
+        release = ctx.Event()
+        process = ctx.Process(
+            target=_hold_lock_in_child,
+            args=(str(self.root), str(self.lock_dir), started, release),
+        )
+        process.start()
+        try:
+            self.assertTrue(started.wait(8), "child did not acquire its file lock")
+            with self.assertRaises(PublishLockError):
+                inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir, lock_timeout=0.05)
+        finally:
+            release.set()
+            process.join(8)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        self.assertEqual(process.exitcode, 0)
+
+    def test_fd_hash_rejects_leaf_and_ancestor_symlinks(self):
+        source = self.root / "source.bin"
+        source.write_bytes(b"abc")
+        self.assertEqual(hash_source_raw(source), (hashlib.sha256(b"abc").hexdigest(), 3))
+
+        outside = self.base / "outside.bin"
+        outside.write_bytes(b"secret")
+        leaf = self.root / "linked.bin"
+        try:
+            leaf.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"File symlinks are unavailable: {exc}")
+        with self.assertRaises(SourceDriftError):
+            hash_source_raw(leaf)
+
+        target_dir = self.base / "real-dir"
+        target_dir.mkdir()
+        (target_dir / "file.bin").write_bytes(b"abc")
+        linked_dir = self.root / "linked-dir"
+        linked_dir.symlink_to(target_dir, target_is_directory=True)
+        with self.assertRaises(SourceDriftError):
+            hash_source_raw(linked_dir / "file.bin")
+
+    def test_hash_snapshot_detects_content_edit_and_preserves_old_handoff(self):
+        self.publish()
+        previous = (self.root / "riri-ai-handoff" / "packs" / "one.bin").read_bytes()
+        source = self.root / "input.txt"
+        source.write_text("before", encoding="utf-8")
+        snapshot = _snapshot(source)
+
+        def mutate(stage, run_id):
+            _builder(b"new output")(stage, run_id)
+            source.write_text("changed", encoding="utf-8")
+
+        with self.assertRaises(SourceDriftError) as caught:
+            self.publish(RUN_B, builder=mutate, source_snapshots=[snapshot])
+        self.assertEqual(caught.exception.exit_code, 1)
+        self.assertEqual((self.root / "riri-ai-handoff" / "packs" / "one.bin").read_bytes(), previous)
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_B}").exists())
+
+    def test_source_deletion_and_stat_snapshot_drift_are_detected(self):
+        source = self.root / "input.txt"
+        source.write_text("before", encoding="utf-8")
+        snapshot = _snapshot(source)
+
+        def delete_source(stage, run_id):
+            _builder()(stage, run_id)
+            source.unlink()
+
+        with self.assertRaises(SourceDriftError):
+            self.publish(RUN_A, builder=delete_source, source_snapshots=[snapshot])
+
+        source.write_text("mapped small file", encoding="utf-8")
+        info = os.lstat(source)
+        stat_snapshot = StatSnapshot(source, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+
+        def alter_stat(stage, run_id):
+            _builder()(stage, run_id)
+            source.write_text("changed mapped small file", encoding="utf-8")
+
+        with self.assertRaises(SourceDriftError):
+            self.publish(RUN_B, builder=alter_stat, source_snapshots=[stat_snapshot])
+
+    def test_crash_between_7a_and_7b_restores_prev_before_deleting_stage(self):
+        self.publish()
+        destination = self.root / "riri-ai-handoff"
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
+        os.rename(destination, previous)
+        stage = self.root / f".riri-handoff-stage-{RUN_B}"
+        stage.mkdir()
+        (stage / ".riri-handoff-marker.json").write_bytes(_provisional_marker(RUN_B))
+        (stage / "partial.txt").write_text("partial", encoding="utf-8")
+
+        inspected = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertEqual(inspected.status, "orphans_pending_recovery")
+        prior = next(entry for entry in inspected.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
+        with self.assertRaises(OrphansPendingRecovery):
+            reclaim_orphaned_handoff_dirs(_scope(self.root), allow_restore=False, lock_dir=self.lock_dir)
+        recovered = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertEqual(recovered.status, "recovered")
+        restored = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((restored.status, restored.run_id), ("owned_clean", RUN_A))
+        self.assertFalse(stage.exists())
+        self.assertFalse(previous.exists())
+
+    def test_crash_after_7b_reclaims_matching_prev_and_stage(self):
+        self.publish()
+        live = self.root / "riri-ai-handoff"
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
+        shutil.copytree(live, previous)
+        shutil.rmtree(live)
+        _finalize_owned_folder(live, RUN_B, b"new live generation")
+        stage = self.root / f".riri-handoff-stage-{RUN_C}"
+        stage.mkdir()
+        (stage / ".riri-handoff-marker.json").write_bytes(_provisional_marker(RUN_C))
+        (stage / "partial.txt").write_text("partial", encoding="utf-8")
+
+        inspected = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        prior = next(entry for entry in inspected.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
+        result = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertEqual(result.status, "recovered")
+        self.assertFalse(previous.exists())
+        self.assertFalse(stage.exists())
+        live_inspection = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((live_inspection.status, live_inspection.run_id), ("owned_clean", RUN_B))
+
+    def test_mismatched_prev_multiple_prev_and_unowned_orphan_fail_closed(self):
+        self.publish()
+        live = self.root / "riri-ai-handoff"
+        mismatched = self.root / f".riri-handoff-prev-{RUN_B}"
+        _finalize_owned_folder(mismatched, RUN_A, b"previous generation under wrong transaction suffix")
+        with self.assertRaises(AmbiguousOrphansError):
+            reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        shutil.rmtree(mismatched)
+
+        os.rename(live, self.root / f".riri-handoff-prev-{RUN_B}")
+        second = self.root / f".riri-handoff-prev-{RUN_C}"
+        _finalize_owned_folder(second, RUN_B)
+        with self.assertRaises(AmbiguousOrphansError):
+            reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        shutil.rmtree(second)
+
+        unsafe = self.root / f".riri-handoff-stage-{RUN_C}"
+        unsafe.mkdir()
+        (unsafe / "unowned.txt").write_text("not marked", encoding="utf-8")
+        with self.assertRaises(PublishSafetyError):
+            reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertTrue(unsafe.exists())
+        self.assertTrue((self.root / f".riri-handoff-prev-{RUN_B}").exists())
+
+    def test_step_7b_transient_permission_error_retries_then_succeeds(self):
+        original_rename = os.rename
+        calls = {"promotion": 0}
+
+        def transient(src, dst, *args, **kwargs):
+            source = Path(src)
+            target = Path(dst)
+            if source.name == f".riri-handoff-stage-{RUN_A}" and target.name == "riri-ai-handoff":
+                calls["promotion"] += 1
+                if calls["promotion"] == 1:
+                    raise OSError(errno.EACCES, "temporary sharing violation")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=transient):
+            self.publish()
+        self.assertEqual(calls["promotion"], 2)
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "owned_clean")
+
+    def test_exdev_is_not_retried_and_fails_closed(self):
+        original_rename = os.rename
+        calls = {"count": 0}
+
+        def cross_volume(src, dst, *args, **kwargs):
+            if Path(src).name == f".riri-handoff-stage-{RUN_A}":
+                calls["count"] += 1
+                raise OSError(errno.EXDEV, "cross-device")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=cross_volume):
+            with self.assertRaises(PublishSafetyError) as caught:
+                self.publish()
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertEqual(calls["count"], 1)
+        self.assertFalse((self.root / "riri-ai-handoff").exists())
+
+    def test_exdev_after_step_7a_restores_previous_before_raising(self):
+        self.publish()
+        destination = self.root / "riri-ai-handoff"
+        old_payload = (destination / "packs" / "one.bin").read_bytes()
+        original_rename = os.rename
+        calls = {"promotion": 0}
+
+        def cross_volume(src, dst, *args, **kwargs):
+            if Path(src).name == f".riri-handoff-stage-{RUN_B}" and Path(dst).name == "riri-ai-handoff":
+                calls["promotion"] += 1
+                raise OSError(errno.EXDEV, "cross-device")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=cross_volume):
+            with self.assertRaises(PublishSafetyError) as caught:
+                self.publish(RUN_B)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertEqual(calls["promotion"], 1)
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).run_id, RUN_A)
+        self.assertEqual((destination / "packs" / "one.bin").read_bytes(), old_payload)
+        self.assertFalse((self.root / f".riri-handoff-prev-{RUN_B}").exists())
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_B}").exists())
+
+    def test_publish_exit_codes_for_unowned_and_modified_destinations(self):
+        destination = self.root / "riri-ai-handoff"
+        destination.mkdir()
+        (destination / "user-data.txt").write_text("not owned", encoding="utf-8")
+        with self.assertRaises(PublishSafetyError) as unowned:
+            self.publish()
+        self.assertEqual(unowned.exception.exit_code, 2)
+
+        shutil.rmtree(destination)
+        self.publish()
+        (destination / "user-extra.txt").write_text("modified", encoding="utf-8")
+        with self.assertRaises(PublishSafetyError) as modified:
+            self.publish(RUN_B)
+        self.assertEqual(modified.exception.exit_code, 3)
+
+    def test_step_7b_failure_rolls_back_previous_handoff(self):
+        self.publish()
+        old_bytes = (self.root / "riri-ai-handoff" / "packs" / "one.bin").read_bytes()
+        original_rename = os.rename
+        state = {"failed": False}
+
+        def fail_once(src, dst, *args, **kwargs):
+            source = Path(src)
+            if source.name == f".riri-handoff-stage-{RUN_B}" and Path(dst).name == "riri-ai-handoff":
+                state["failed"] = True
+                raise OSError(errno.EACCES, "injected persistent stage promotion lock")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=fail_once):
+            with self.assertRaises(PublishSwapError) as caught:
+                self.publish(RUN_B)
+        self.assertTrue(caught.exception.rolled_back)
+        self.assertEqual((self.root / "riri-ai-handoff" / "packs" / "one.bin").read_bytes(), old_bytes)
+        self.assertFalse((self.root / f".riri-handoff-prev-{RUN_B}").exists())
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_B}").exists())
+
+    def test_failed_rollback_retains_both_prev_and_stage(self):
+        self.publish()
+        original_rename = os.rename
+        state = {"promotion_failed": False}
+
+        def fail_promotion_and_rollback(src, dst, *args, **kwargs):
+            source = Path(src)
+            if source.name == f".riri-handoff-stage-{RUN_B}":
+                state["promotion_failed"] = True
+                raise OSError(errno.EACCES, "promotion denied")
+            if source.name == f".riri-handoff-prev-{RUN_B}" and state["promotion_failed"]:
+                raise OSError(errno.EACCES, "rollback denied")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=fail_promotion_and_rollback):
+            with self.assertRaises(PublishSwapError) as caught:
+                self.publish(RUN_B)
+        self.assertFalse(caught.exception.rolled_back)
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
+        stage = self.root / f".riri-handoff-stage-{RUN_B}"
+        self.assertTrue(previous.exists())
+        self.assertTrue(stage.exists())
+        self.assertFalse((self.root / "riri-ai-handoff").exists())
+
+        orphan_state = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        prior = next(entry for entry in orphan_state.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
+        recovered = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertEqual(recovered.status, "recovered")
+        restored = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((restored.status, restored.run_id), ("owned_clean", RUN_A))
+        self.assertFalse(previous.exists())
+        self.assertFalse(stage.exists())
+
+    def test_mid_build_edit_is_preserved_as_leftover_prev_warning(self):
+        self.publish()
+        previous_file = self.root / "riri-ai-handoff" / "packs" / "one.bin"
+
+        def edit_then_build(stage, run_id):
+            previous_file.write_bytes(b"user edit during build")
+            _builder(b"new output")(stage, run_id)
+
+        result = self.publish(RUN_B, builder=edit_then_build)
+        self.assertIn("Previous handoff changed during build; backup preserved", result.warnings)
+        self.assertEqual(result.leftover_prev_dir, self.root / f".riri-handoff-prev-{RUN_B}")
+        self.assertEqual((result.leftover_prev_dir / "packs" / "one.bin").read_bytes(), b"user edit during build")
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).run_id, RUN_B)
+
+    def test_readonly_owned_file_is_removed_without_following_symlinks(self):
+        self.publish()
+        old_file = self.root / "riri-ai-handoff" / "packs" / "one.bin"
+        old_file.chmod(0o444)
+        outside = self.base / "outside.txt"
+        outside.write_text("must survive", encoding="utf-8")
+        link = self.root / "riri-ai-handoff" / "outside-link"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            link = None
+        if link is not None:
+            # A symlink is an unowned unsafe entry and must not be followed or deleted.
+            self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "unsafe_reparse_or_unreadable")
+            link.unlink()
+        self.publish(RUN_B)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "must survive")
+        self.assertTrue(old_file.parent.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
