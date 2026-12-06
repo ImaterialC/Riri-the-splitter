@@ -1275,6 +1275,7 @@ class RiriDashboard:
             self._source_kind = "missing"
             self._update_source_indicator()
             self._update_source_controls()
+            self._render_repo_detection()
             return
         self._source_kind = "checking"
         self._update_source_indicator()
@@ -1358,6 +1359,8 @@ class RiriDashboard:
             strategy=self.strategy.get(),
             busy=bool(self.busy),
         )
+        if self._source_kind == "folder" and not self.filter_extensions.get():
+            states["extensions_entry"] = "disabled"
         widgets = {
             "output_entry": getattr(self, "output_entry", None),
             "output_browse": getattr(self, "output_browse", None),
