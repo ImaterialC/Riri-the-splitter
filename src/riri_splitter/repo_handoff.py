@@ -11,6 +11,7 @@ only by engine.split_one(); this module never rewrites or patches pack artifacts
 from __future__ import annotations
 
 import codecs
+import errno
 import hashlib
 import json
 import os
@@ -196,7 +197,7 @@ def hash_source_dual(
         repo_publish._assert_no_reparse_points(candidate, require_exists=True)
         before = os.lstat(candidate)
         if repo_publish._is_reparse(candidate, before) or not stat.S_ISREG(before.st_mode):
-            raise repo_publish.SourceDriftError("Source is not a regular non-reparse file.")
+            raise repo_publish.PublishSafetyError("Source is not a regular non-reparse file.")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(os.fspath(candidate), flags)
         try:
@@ -265,9 +266,19 @@ def hash_source_dual(
             return raw_digest.hexdigest(), lf_digest.hexdigest(), size, lf_applicable
         finally:
             os.close(descriptor)
+    except repo_publish.PublishSafetyError:
+        raise
     except repo_publish.SourceDriftError:
         raise
-    except (OSError, ValueError, TypeError, repo_publish.PublishError) as exc:
+    except repo_publish.PublishError as exc:
+        raise repo_publish.SourceDriftError("Could not safely hash the selected source.") from exc
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EACCES, errno.EPERM}:
+            raise repo_publish.PublishSafetyError(
+                "The selected source became unsafe or unreadable while hashing."
+            ) from exc
+        raise repo_publish.SourceDriftError("Could not safely hash the selected source.") from exc
+    except (ValueError, TypeError) as exc:
         raise repo_publish.SourceDriftError("Could not safely hash the selected source.") from exc
 
 
@@ -1013,10 +1024,12 @@ def verify_repository_handoff(
                 source = root.joinpath(*canonical.split("/"))
                 try:
                     repo_publish._assert_no_reparse_points(source)
-                except repo_publish.PublishError:
-                    print(f"[STALE] missing_from_worktree: {canonical}")
-                    failed = True
-                    continue
+                except repo_publish.PublishSafetyError as exc:
+                    print(f"[ERROR] Unsafe source path during stale verification: {_scrub_host_text(exc)}")
+                    return 2
+                except repo_publish.PublishError as exc:
+                    print(f"[ERROR] Cannot safely inspect source during stale verification: {_scrub_host_text(exc)}")
+                    return 2
                 if not source.exists():
                     print(f"[STALE] missing_from_worktree: {canonical}")
                     failed = True
