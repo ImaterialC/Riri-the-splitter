@@ -39,6 +39,8 @@ class RepositoryCliPreflightTests(unittest.TestCase):
         self.assertIs(args.include_untracked, False)
         self.assertIs(args.use_repo_root, False)
         self.assertIs(args.manual_repo_root, False)
+        self.assertIs(args.confirm_broad_run, False)
+        self.assertIs(args.recover_orphans, False)
 
     def test_conflicting_and_repo_only_flags_fail_closed_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -52,6 +54,12 @@ class RepositoryCliPreflightTests(unittest.TestCase):
                 ("include-untracked without repo-mode", ("--include-untracked",)),
                 ("use-repo-root without repo-mode", ("--use-repo-root",)),
                 ("manual-repo-root without repo-mode", ("--manual-repo-root",)),
+                ("confirm-broad-run without repo-mode", ("--confirm-broad-run",)),
+                ("recover-orphans without repo-mode", ("--recover-orphans",)),
+                ("repo-mode + force", ("--repo-mode", "--force")),
+                ("repo-mode + purge-existing", ("--repo-mode", "--purge-existing")),
+                ("repo-mode + confirm-existing", ("--repo-mode", "--confirm-existing")),
+                ("repo-mode + check-integrity", ("--repo-mode", "--check-integrity")),
                 ("single-file target", ("--repo-mode", "--dry-run")),
             )
             for label, flags in cases:
@@ -210,14 +218,27 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertIn(f"[REPO] repository_root={canonical_root}", output)
             self.assertEqual(self._snapshot(root), before)
 
-    def test_repo_mode_without_dry_run_fails_closed(self) -> None:
+    def test_repo_mode_without_dry_run_generates_a_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = self._make_git_repo(Path(folder) / "repo")
-            before = self._snapshot(root)
-            code, output = self._run("split", root, "--repo-mode")
-            self.assertEqual(code, 2, output)
-            self.assertIn("staged behind Gates 3–5", output)
-            self.assertEqual(self._snapshot(root), before)
+            (root / "sample.py").write_text("value = 1\n", encoding="utf-8")
+            code, output = self._run(
+                "split", root, "--repo-mode", "--include-untracked",
+            )
+            self.assertEqual(code, 0, output)
+            handoff = root / "riri-ai-handoff"
+            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
+            self.assertTrue((handoff / "handoff-manifest.json").is_file())
+            self.assertTrue((handoff / "README_FOR_AI_AUDIT.md").is_file())
+            self.assertTrue((handoff / "repository-overview.md").is_file())
+            self.assertTrue((handoff / "exclusions.json").is_file())
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["mode"], "repository_handoff")
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["files"][0]["canonical_path"], "sample.py")
+            self.assertFalse((handoff / ".ai-code-splitter-root.json").exists())
+            self.assertFalse((root / ".ai-code-splitter-root.json").exists())
+            self.assertFalse(any(path.name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for path in root.iterdir()))
 
     def test_non_repository_mode_stdout_matches_golden_legacy_snapshot(self) -> None:
         fixed_time = "2026-01-01 00:00:00"

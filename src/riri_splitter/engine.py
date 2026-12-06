@@ -50,7 +50,7 @@ from .repo_scope import (
     manual_repository_scope,
     promote_scan_scope_to_repository_root,
 )
-from . import repo_inventory
+from . import repo_inventory, repo_publish
 
 TOOL_ID = "riri_splitter"
 TOOL_VERSION = VERSION
@@ -2168,7 +2168,8 @@ def _split_diagnostics(
 
 
 def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
-              progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
+              progress: Optional[Callable[[str], None]] = None, *,
+              part_dir_override: Optional[Path] = None) -> dict[str, Any]:
     started = time.perf_counter()
 
     def report(message: str) -> None:
@@ -2249,12 +2250,20 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     total_tokens = rough_tokens(text)
     diagnostics = _split_diagnostics(total_lines, total_bytes, total_tokens, args)
     try:
-        part_dir = _source_part_dir(
-            output_root, source, input_root,
-            group_parts=bool(getattr(args, "group_parts", False)),
-            duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
-            force=bool(getattr(args, "force", False)),
-        )
+        if part_dir_override is None:
+            part_dir = _source_part_dir(
+                output_root, source, input_root,
+                group_parts=bool(getattr(args, "group_parts", False)),
+                duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+                force=bool(getattr(args, "force", False)),
+            )
+        else:
+            output_absolute = Path(output_root).expanduser().absolute()
+            part_dir = Path(part_dir_override).expanduser().absolute()
+            if part_dir.parent != output_absolute or not part_dir.name.casefold().endswith("_part"):
+                raise RuntimeError("part_dir_override must be one flat *_part child of output_root.")
+            if bool(getattr(args, "force", False)):
+                raise RuntimeError("part_dir_override cannot be combined with force.")
         _assert_no_output_reparse_points(output_root, part_dir.parent)
     except (OSError, RuntimeError) as exc:
         return finish({
@@ -2314,6 +2323,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                 **diagnostics,
             })
     if part_dir.exists() and not args.force:
+        if part_dir_override is not None:
+            return finish({
+                "status": "error", "source": str(source),
+                "reason": "the requested flat Repository Mode pack directory already exists",
+            })
         # Changed source/settings must not overwrite an existing result or
         # manual additions silently. Publish to the next clean sibling instead.
         part_dir = _source_part_dir(
@@ -2347,7 +2361,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                        "reason": reason + (f"; {stale_note}" if stale_note else ""),
                        **diagnostics})
 
-    source_rel = str(source.resolve().relative_to(input_root.resolve())) if source.resolve().is_relative_to(input_root.resolve()) else source.name
+    if source.resolve().is_relative_to(input_root.resolve()):
+        source_relative_path = source.resolve().relative_to(input_root.resolve())
+        source_rel = source_relative_path.as_posix() if part_dir_override is not None else str(source_relative_path)
+    else:
+        source_rel = source.name
     source_lines = lines
     secret_count = _secret_warning_count(text)
     try:
@@ -3504,17 +3522,15 @@ def _write_root_index(root: Path, results: list[dict[str, Any]], project_name: s
 
 
 def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
-    """Validate Repository Mode without entering the legacy split pipeline.
-
-    Gate 2 intentionally supports read-only preflight only. Every rejection
-    happens before the legacy scanner or any output-directory creation runs.
-    """
+    """Run the read-only inventory preflight and, unless dry-run, publish Gate 5."""
     repo_mode = getattr(args, "repo_mode", False) is True
     repo_only_flags = (
         ("--repo-handoff-dir", getattr(args, "repo_handoff_dir", None) is not None),
         ("--include-untracked", getattr(args, "include_untracked", False) is True),
         ("--use-repo-root", getattr(args, "use_repo_root", False) is True),
         ("--manual-repo-root", getattr(args, "manual_repo_root", False) is True),
+        ("--confirm-broad-run", getattr(args, "confirm_broad_run", False) is True),
+        ("--recover-orphans", getattr(args, "recover_orphans", False) is True),
     )
 
     if not repo_mode:
@@ -3527,11 +3543,20 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             return 2
         return None
 
-    if getattr(args, "create_gitignore", False):
-        _emit("--repo-mode cannot be combined with --create-gitignore.", "ERROR")
-        return 2
-    if getattr(args, "output", None) is not None:
-        _emit("--repo-mode cannot be combined with --output; the handoff path is repository-relative.", "ERROR")
+    incompatible = (
+        ("--create-gitignore", getattr(args, "create_gitignore", False)),
+        ("--output", getattr(args, "output", None) is not None),
+        ("--force", getattr(args, "force", False)),
+        ("--purge-existing", getattr(args, "purge_existing", False)),
+        ("--confirm-existing", getattr(args, "confirm_existing", False)),
+        ("--check-integrity", getattr(args, "check_integrity", False)),
+    )
+    rejected = [name for name, enabled in incompatible if enabled]
+    if rejected:
+        _emit(
+            "--repo-mode cannot be combined with: " + ", ".join(rejected) + ".",
+            "ERROR",
+        )
         return 2
 
     try:
@@ -3573,16 +3598,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         _emit(f"Repository Mode rejected unsafe scope: {exc}", "ERROR")
         return 2
 
-    # This setting is forbidden in Repository Mode even after validation.
     args.create_gitignore = False
-    if not getattr(args, "dry_run", False):
-        _emit(
-            "Repository Mode handoff generation is staged behind Gates 3–5; "
-            "use --dry-run for the Gate 2 read-only preflight.",
-            "ERROR",
-        )
-        return 2
-
     try:
         plan = repo_inventory.build_repository_plan(
             scope,
@@ -3605,10 +3621,15 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     _emit(f"truncation_reasons={','.join(plan['truncation_reasons']) or 'none'}", "REPO")
     if plan["requires_untracked_opt_in"]:
         _emit(
-            "Git tracking state is unavailable; candidates are tracked_unknown and generation requires explicit --include-untracked.",
+            "Git tracking state is unavailable; candidates are tracked_unknown. "
+            "Generation requires explicit --include-untracked acknowledgement.",
             "WARN",
         )
-    _emit(f"requires_confirmation={str(plan['requires_confirmation']).lower()} reasons={','.join(plan['confirmation_reasons'])}", "REPO")
+    _emit(
+        f"requires_confirmation={str(plan['requires_confirmation']).lower()} "
+        f"reasons={','.join(plan['confirmation_reasons'])}",
+        "REPO",
+    )
     _emit(
         f"selected_files={plan['selected_file_count']} split_files={plan['split_file_count']} "
         f"projected_parts={plan['projected_parts']} projected_output_bytes={plan['projected_output_bytes']}",
@@ -3621,12 +3642,78 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             f"Secret-pattern warning: {warning['canonical_path']}:{warning['line']} {warning['pattern_name']}",
             "REPO WARN",
         )
-    _emit(
-        "RepositoryPlan: " + json.dumps(plan, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
-        "REPO",
-    )
-    _emit("Repository Mode inventory preflight complete; no files were written.", "RESULT")
-    return 0
+
+    if getattr(args, "dry_run", False):
+        _emit(
+            "RepositoryPlan: " + json.dumps(plan, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+            "REPO",
+        )
+        _emit("Repository Mode inventory preflight complete; no files were written.", "RESULT")
+        return 0
+
+    if plan["requires_untracked_opt_in"] and not getattr(args, "include_untracked", False):
+        _emit(
+            "Generation refused: Git tracking status and global excludes are unknown. "
+            "Review the selected inputs and pass --include-untracked to acknowledge this fallback.",
+            "ERROR",
+        )
+        return 3
+    if plan["requires_confirmation"] and not getattr(args, "confirm_broad_run", False):
+        _emit(
+            "Generation requires explicit confirmation for: "
+            + ", ".join(plan["confirmation_reasons"])
+            + ". Re-run with --confirm-broad-run after reviewing the scope.",
+            "ERROR",
+        )
+        return 3
+
+    try:
+        from . import repo_handoff
+
+        orphan_state = repo_publish.inspect_orphaned_handoff_dirs(scope)
+        if orphan_state.status == "modified_or_extra":
+            _emit("Existing handoff has modified or extra files; review it before replacing.", "ERROR")
+            return 3
+        if orphan_state.status == "orphans_pending_recovery":
+            if not getattr(args, "recover_orphans", False):
+                _emit(
+                    "Interrupted handoff stage/backup directories require explicit recovery; "
+                    "re-run with --recover-orphans.",
+                    "ERROR",
+                )
+                return 3
+            recovered = repo_publish.reclaim_orphaned_handoff_dirs(scope)
+            _emit(f"Orphan recovery: {recovered.status}: {recovered.message}", "REPO")
+        elif orphan_state.status != "clean":
+            _emit(
+                f"Repository handoff is not safe to publish: {orphan_state.status}: {orphan_state.message}",
+                "ERROR",
+            )
+            return 2
+        result = repo_handoff.generate_repository_handoff(
+            scope,
+            plan,
+            args,
+            engine_module=sys.modules[__name__],
+        )
+        _emit(f"Repository handoff published: {result.handoff_root}", "RESULT")
+        for warning in result.warnings:
+            _emit(warning, "WARN")
+        if result.leftover_prev_dir is not None:
+            _emit(
+                f"Previous handoff backup was preserved for manual review: {result.leftover_prev_dir}",
+                "WARN",
+            )
+        return result.exit_code
+    except repo_publish.SourceDriftError as exc:
+        _emit(f"Repository handoff aborted because a source changed: {exc}", "ERROR")
+        return 1
+    except repo_publish.PublishError as exc:
+        _emit(str(exc), "ERROR")
+        return exc.exit_code
+    except Exception as exc:
+        _emit(f"Repository handoff failed safely: {type(exc).__name__}: {exc}", "ERROR")
+        return 2
 
 def cmd_split(args: argparse.Namespace) -> int:
     repo_preflight = _repo_mode_preflight(args)
@@ -4395,6 +4482,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
     try:
         _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
         part_dir = requested_part_dir.resolve()
+        marker_path = part_dir / repo_inventory.HANDOFF_MARKER_FILENAME
+        try:
+            marker_info = os.lstat(marker_path)
+        except FileNotFoundError:
+            marker_info = None
+        if marker_info is not None:
+            if repo_publish._is_reparse(marker_path, marker_info) or not stat.S_ISREG(marker_info.st_mode):
+                print("[ERROR] Repository handoff marker is unsafe or not a regular file.")
+                return 2
+            from . import repo_handoff
+            return repo_handoff.verify_repository_handoff(
+                part_dir,
+                check_stale=bool(getattr(args, "check_stale", False)),
+                engine_module=sys.modules[__name__],
+            )
         manifest = load_part_manifest(part_dir)
         artifacts = _expected_part_artifacts(part_dir, manifest)
         extended = artifacts["extended_output"]
@@ -4633,6 +4735,17 @@ def cmd_clean(args: argparse.Namespace) -> int:
         print(f"[ERROR] Refusing to clean a symbolic-link/junction output root: {requested_root}")
         return 2
     root = requested_root.resolve()
+    marker_path = root / repo_inventory.HANDOFF_MARKER_FILENAME
+    try:
+        marker_info = os.lstat(marker_path)
+    except FileNotFoundError:
+        marker_info = None
+    if marker_info is not None:
+        if repo_publish._is_reparse(marker_path, marker_info) or not stat.S_ISREG(marker_info.st_mode):
+            print("[ERROR] Repository handoff marker is unsafe or not a regular file.")
+            return 2
+        from . import repo_handoff
+        return repo_handoff.clean_repository_handoff(root, yes=bool(getattr(args, "yes", False)))
     if not _is_root_owned(root):
         print(f"[ERROR] Refusing to clean: output root is not marked as tool-owned: {root}")
         return 2
@@ -4649,6 +4762,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
         for d in list(dirs):
             candidate = cur / d
             if candidate.is_symlink() or _is_junction(candidate):
+                dirs.remove(d)
+                continue
+            if os.path.lexists(candidate / repo_inventory.HANDOFF_MARKER_FILENAME):
                 dirs.remove(d)
                 continue
             candidate_name = candidate.name.casefold()
@@ -4780,6 +4896,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--include-untracked", action="store_true", default=False, help="Allow untracked inputs in Repository Mode (reserved for later generation gates)")
     sp.add_argument("--use-repo-root", action="store_true", default=False, help="Explicitly promote a nested selection to the Git repository root")
     sp.add_argument("--manual-repo-root", action="store_true", default=False, help="Explicitly allow a non-Git directory as the Repository Mode project root")
+    sp.add_argument("--confirm-broad-run", action="store_true", default=False, help="Confirm a Repository Mode run above the broad-run safety thresholds")
+    sp.add_argument("--recover-orphans", action="store_true", default=False, help="Recover recognized interrupted Repository Mode publication directories")
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
@@ -4797,6 +4915,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     vp = sub.add_parser("verify", help="Verify part hashes and byte-exact reconstruction")
     vp.add_argument("part_dir")
+    vp.add_argument("--check-stale", action="store_true", help="Also compare Repository Mode sources with the published hash snapshot")
     vp.set_defaults(func=cmd_verify)
 
     jp = sub.add_parser("join", help="Reconstruct original source from numbered part files")
