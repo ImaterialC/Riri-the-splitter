@@ -85,7 +85,7 @@ def _hold_lock_in_child(root_text, lock_dir_text, started, release):
 class RepositoryPublishTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.root = self.base / "repo"
         self.root.mkdir()
         self.lock_dir = self.base / "locks"
@@ -321,7 +321,7 @@ class RepositoryPublishTests(unittest.TestCase):
     def test_crash_between_7a_and_7b_restores_prev_before_deleting_stage(self):
         self.publish()
         destination = self.root / "riri-ai-handoff"
-        previous = self.root / f".riri-handoff-prev-{RUN_A}"
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
         os.rename(destination, previous)
         stage = self.root / f".riri-handoff-stage-{RUN_B}"
         stage.mkdir()
@@ -330,39 +330,52 @@ class RepositoryPublishTests(unittest.TestCase):
 
         inspected = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         self.assertEqual(inspected.status, "orphans_pending_recovery")
+        prior = next(entry for entry in inspected.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
         with self.assertRaises(OrphansPendingRecovery):
             reclaim_orphaned_handoff_dirs(_scope(self.root), allow_restore=False, lock_dir=self.lock_dir)
         recovered = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         self.assertEqual(recovered.status, "recovered")
-        self.assertEqual(inspect_handoff_destination(_scope(self.root)).status, "owned_clean")
+        restored = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((restored.status, restored.run_id), ("owned_clean", RUN_A))
         self.assertFalse(stage.exists())
         self.assertFalse(previous.exists())
 
     def test_crash_after_7b_reclaims_matching_prev_and_stage(self):
         self.publish()
         live = self.root / "riri-ai-handoff"
-        previous = self.root / f".riri-handoff-prev-{RUN_A}"
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
         shutil.copytree(live, previous)
-        stage = self.root / f".riri-handoff-stage-{RUN_B}"
+        shutil.rmtree(live)
+        _finalize_owned_folder(live, RUN_B, b"new live generation")
+        stage = self.root / f".riri-handoff-stage-{RUN_C}"
         stage.mkdir()
-        (stage / ".riri-handoff-marker.json").write_bytes(_provisional_marker(RUN_B))
+        (stage / ".riri-handoff-marker.json").write_bytes(_provisional_marker(RUN_C))
+        (stage / "partial.txt").write_text("partial", encoding="utf-8")
+
+        inspected = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        prior = next(entry for entry in inspected.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
         result = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         self.assertEqual(result.status, "recovered")
         self.assertFalse(previous.exists())
         self.assertFalse(stage.exists())
-        self.assertTrue(live.exists())
+        live_inspection = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((live_inspection.status, live_inspection.run_id), ("owned_clean", RUN_B))
 
     def test_mismatched_prev_multiple_prev_and_unowned_orphan_fail_closed(self):
         self.publish()
         live = self.root / "riri-ai-handoff"
         mismatched = self.root / f".riri-handoff-prev-{RUN_B}"
-        _finalize_owned_folder(mismatched, RUN_B, b"different previous run")
+        _finalize_owned_folder(mismatched, RUN_A, b"previous generation under wrong transaction suffix")
         with self.assertRaises(AmbiguousOrphansError):
             reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         shutil.rmtree(mismatched)
 
-        os.rename(live, self.root / f".riri-handoff-prev-{RUN_A}")
-        second = self.root / f".riri-handoff-prev-{RUN_B}"
+        os.rename(live, self.root / f".riri-handoff-prev-{RUN_B}")
+        second = self.root / f".riri-handoff-prev-{RUN_C}"
         _finalize_owned_folder(second, RUN_B)
         with self.assertRaises(AmbiguousOrphansError):
             reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
@@ -374,7 +387,7 @@ class RepositoryPublishTests(unittest.TestCase):
         with self.assertRaises(PublishSafetyError):
             reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
         self.assertTrue(unsafe.exists())
-        self.assertTrue((self.root / f".riri-handoff-prev-{RUN_A}").exists())
+        self.assertTrue((self.root / f".riri-handoff-prev-{RUN_B}").exists())
 
     def test_step_7b_transient_permission_error_retries_then_succeeds(self):
         original_rename = os.rename
@@ -410,6 +423,44 @@ class RepositoryPublishTests(unittest.TestCase):
         self.assertEqual(caught.exception.exit_code, 2)
         self.assertEqual(calls["count"], 1)
         self.assertFalse((self.root / "riri-ai-handoff").exists())
+
+    def test_exdev_after_step_7a_restores_previous_before_raising(self):
+        self.publish()
+        destination = self.root / "riri-ai-handoff"
+        old_payload = (destination / "packs" / "one.bin").read_bytes()
+        original_rename = os.rename
+        calls = {"promotion": 0}
+
+        def cross_volume(src, dst, *args, **kwargs):
+            if Path(src).name == f".riri-handoff-stage-{RUN_B}" and Path(dst).name == "riri-ai-handoff":
+                calls["promotion"] += 1
+                raise OSError(errno.EXDEV, "cross-device")
+            return original_rename(src, dst, *args, **kwargs)
+
+        with mock.patch("riri_splitter.repo_publish.os.rename", side_effect=cross_volume):
+            with self.assertRaises(PublishSafetyError) as caught:
+                self.publish(RUN_B)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertEqual(calls["promotion"], 1)
+        self.assertEqual(inspect_handoff_destination(_scope(self.root)).run_id, RUN_A)
+        self.assertEqual((destination / "packs" / "one.bin").read_bytes(), old_payload)
+        self.assertFalse((self.root / f".riri-handoff-prev-{RUN_B}").exists())
+        self.assertFalse((self.root / f".riri-handoff-stage-{RUN_B}").exists())
+
+    def test_publish_exit_codes_for_unowned_and_modified_destinations(self):
+        destination = self.root / "riri-ai-handoff"
+        destination.mkdir()
+        (destination / "user-data.txt").write_text("not owned", encoding="utf-8")
+        with self.assertRaises(PublishSafetyError) as unowned:
+            self.publish()
+        self.assertEqual(unowned.exception.exit_code, 2)
+
+        shutil.rmtree(destination)
+        self.publish()
+        (destination / "user-extra.txt").write_text("modified", encoding="utf-8")
+        with self.assertRaises(PublishSafetyError) as modified:
+            self.publish(RUN_B)
+        self.assertEqual(modified.exception.exit_code, 3)
 
     def test_step_7b_failure_rolls_back_previous_handoff(self):
         self.publish()
@@ -450,9 +501,22 @@ class RepositoryPublishTests(unittest.TestCase):
             with self.assertRaises(PublishSwapError) as caught:
                 self.publish(RUN_B)
         self.assertFalse(caught.exception.rolled_back)
-        self.assertTrue((self.root / f".riri-handoff-prev-{RUN_B}").exists())
-        self.assertTrue((self.root / f".riri-handoff-stage-{RUN_B}").exists())
+        previous = self.root / f".riri-handoff-prev-{RUN_B}"
+        stage = self.root / f".riri-handoff-stage-{RUN_B}"
+        self.assertTrue(previous.exists())
+        self.assertTrue(stage.exists())
         self.assertFalse((self.root / "riri-ai-handoff").exists())
+
+        orphan_state = inspect_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        prior = next(entry for entry in orphan_state.entries if entry.kind == "prev")
+        self.assertEqual(prior.folder_run_id, RUN_B)
+        self.assertEqual(prior.content_run_id, RUN_A)
+        recovered = reclaim_orphaned_handoff_dirs(_scope(self.root), lock_dir=self.lock_dir)
+        self.assertEqual(recovered.status, "recovered")
+        restored = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((restored.status, restored.run_id), ("owned_clean", RUN_A))
+        self.assertFalse(previous.exists())
+        self.assertFalse(stage.exists())
 
     def test_mid_build_edit_is_preserved_as_leftover_prev_warning(self):
         self.publish()
