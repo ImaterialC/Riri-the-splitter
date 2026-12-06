@@ -144,21 +144,23 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         build_paths = functions["_build_paths"]
         build_settings = functions["_build_settings"]
 
-        settings_tabs = {
-            keyword.value.value
-            for node in ast.walk(build_settings)
+        settings_tabs: set[str] = set()
+        for node in ast.walk(build_settings):
             if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "settings"
-                and node.func.attr == "add"
-                for keyword in node.keywords
-                if keyword.arg == "text"
-                and isinstance(keyword.value, ast.Constant)
-                and isinstance(keyword.value.value, str)
-            )
-        }
+                not isinstance(node, ast.Call)
+                or not isinstance(node.func, ast.Attribute)
+                or not isinstance(node.func.value, ast.Name)
+                or node.func.value.id != "settings"
+                or node.func.attr != "add"
+            ):
+                continue
+            for keyword in node.keywords:
+                if (
+                    keyword.arg == "text"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                ):
+                    settings_tabs.add(keyword.value.value)
         self.assertTrue(
             {"Split", "Options", "Repository"}.issubset(settings_tabs),
             f"Expected Split, Options, and Repository tabs; found {sorted(settings_tabs)}",
