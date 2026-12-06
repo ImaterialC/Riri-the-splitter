@@ -3521,6 +3521,22 @@ def _write_root_index(root: Path, results: list[dict[str, Any]], project_name: s
     raise RuntimeError("Could not allocate a unique generated project-index filename.")
 
 
+def _emit_repo_decision(reason: str, retry_flag: Optional[str], **details: Any) -> None:
+    """Emit the stable, machine-readable Repository Mode refusal event."""
+    payload = {
+        "schema_version": 1,
+        "reason": reason,
+        "retry_flag": retry_flag,
+        **details,
+    }
+    _emit(
+        "RepoDecision: " + json.dumps(
+            payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        ),
+        "REPO",
+    )
+
+
 def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     """Run the read-only inventory preflight and, unless dry-run, publish Gate 5."""
     repo_mode = getattr(args, "repo_mode", False) is True
@@ -3657,6 +3673,10 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             "Review the selected inputs and pass --include-untracked to acknowledge this fallback.",
             "ERROR",
         )
+        _emit_repo_decision(
+            "requires_untracked_opt_in", "--include-untracked",
+            ignore_evaluation_mode=plan["ignore_evaluation_mode"],
+        )
         return 3
     if plan["requires_confirmation"] and not getattr(args, "confirm_broad_run", False):
         _emit(
@@ -3665,15 +3685,20 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             + ". Re-run with --confirm-broad-run after reviewing the scope.",
             "ERROR",
         )
+        _emit_repo_decision(
+            "requires_confirmation", "--confirm-broad-run",
+            confirmation_reasons=list(plan["confirmation_reasons"]),
+            selected_file_count=plan["selected_file_count"],
+            split_file_count=plan["split_file_count"],
+            projected_parts=plan["projected_parts"],
+            projected_output_bytes=plan["projected_output_bytes"],
+        )
         return 3
 
     try:
         from . import repo_handoff
 
         orphan_state = repo_publish.inspect_orphaned_handoff_dirs(scope)
-        if orphan_state.status == "modified_or_extra":
-            _emit("Existing handoff has modified or extra files; review it before replacing.", "ERROR")
-            return 3
         if orphan_state.status == "orphans_pending_recovery":
             if not getattr(args, "recover_orphans", False):
                 _emit(
@@ -3681,9 +3706,21 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                     "re-run with --recover-orphans.",
                     "ERROR",
                 )
+                _emit_repo_decision(
+                    "orphans_pending_recovery", "--recover-orphans",
+                    orphan_count=int(getattr(orphan_state, "orphan_count", 0) or 0),
+                    handoff_rel=str(plan["handoff_rel"]),
+                )
                 return 3
             recovered = repo_publish.reclaim_orphaned_handoff_dirs(scope)
             _emit(f"Orphan recovery: {recovered.status}: {recovered.message}", "REPO")
+        elif orphan_state.status == "modified_or_extra":
+            _emit("Existing handoff has modified or extra files; review it before replacing.", "ERROR")
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=str(plan["handoff_rel"]), operation="split",
+            )
+            return 3
         elif orphan_state.status != "clean":
             _emit(
                 f"Repository handoff is not safe to publish: {orphan_state.status}: {orphan_state.message}",
@@ -3696,6 +3733,23 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             args,
             engine_module=sys.modules[__name__],
         )
+        if result.exit_code == 0:
+            _emit(
+                "RepoHandoffPublished: " + json.dumps(
+                    {
+                        "handoff_rel": str(plan["handoff_rel"]),
+                        "handoff_root": str(result.handoff_root),
+                        "schema_version": 1,
+                    },
+                    ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                ),
+                "REPO",
+            )
+        elif result.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=str(plan["handoff_rel"]), operation="split",
+            )
         _emit(f"Repository handoff published: {result.handoff_root}", "RESULT")
         for warning in result.warnings:
             _emit(warning, "WARN")
@@ -4745,7 +4799,20 @@ def cmd_clean(args: argparse.Namespace) -> int:
             print("[ERROR] Repository handoff marker is unsafe or not a regular file.")
             return 2
         from . import repo_handoff
-        return repo_handoff.clean_repository_handoff(root, yes=bool(getattr(args, "yes", False)))
+        clean_code = repo_handoff.clean_repository_handoff(
+            root, yes=bool(getattr(args, "yes", False))
+        )
+        if clean_code == 3:
+            try:
+                clean_manifest, _repository_root = repo_handoff._manifest_and_repository_root(root)
+                handoff_rel = str(clean_manifest.get("handoff_rel", root.name))
+            except Exception:
+                handoff_rel = root.name
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=handoff_rel, operation="clean",
+            )
+        return clean_code
     if not _is_root_owned(root):
         print(f"[ERROR] Refusing to clean: output root is not marked as tool-owned: {root}")
         return 2
