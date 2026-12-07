@@ -1058,7 +1058,7 @@ class RepositoryInventoryTests(unittest.TestCase):
             threshold_lines=300,
             threshold_bytes=1024,
             max_lines=1_000_000,
-            max_bytes=2 * repo_inventory.MAX_TOTAL_INPUT_BYTES,
+            max_bytes=repo_inventory.MAX_TOTAL_INPUT_BYTES // 2,
             max_tokens=1_000_000,
         )
         with mock.patch.object(repo_inventory, "_measure_file", side_effect=measure):
