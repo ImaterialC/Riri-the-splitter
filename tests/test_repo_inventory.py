@@ -1461,7 +1461,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertIn("handoff path is ignored", str(caught.exception))
 
     def test_fallback_gitignore_bypass_keeps_handoff_visibility_fail_closed(self):
-        root, scope = self.make_scope(git=False)
+        root, scope = self.make_scope()
         (root / ".gitignore").write_text("generated/local.py\n", encoding="utf-8")
         generated = root / "generated"
         generated.mkdir()
@@ -1473,8 +1473,11 @@ class RepositoryInventoryTests(unittest.TestCase):
         )
         self.assertEqual(plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
         self.assertIs(plan["gitignore_bypassed"], True)
-        selected = {item["canonical_path"] for item in plan["selected_files"]}
-        self.assertIn("generated/local.py", selected)
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in plan["selected_files"]
+        }
+        self.assertEqual(selected["generated/local.py"], "tracked_unknown")
 
         with (root / ".gitignore").open("a", encoding="utf-8") as handle:
             handle.write("riri-ai-handoff/\n")
@@ -1485,6 +1488,15 @@ class RepositoryInventoryTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.exit_code, 2)
         self.assertIn("handoff path is ignored", str(caught.exception))
+
+        (root / ".gitignore").write_text("[unterminated\n", encoding="utf-8")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn(".gitignore", str(caught.exception))
 
     def test_ignore_negation_is_rejected_and_bypass_requires_untracked_opt_in(self):
         root, scope = self.make_scope(git=False)
