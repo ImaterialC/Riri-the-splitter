@@ -1474,7 +1474,9 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertEqual(plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
         self.assertIs(plan["gitignore_bypassed"], True)
 
-        manual_root, manual_scope = self.make_scope(git=False)
+        manual_root, manual_scope = self.make_scope(
+            root=self.base / "manual-project", git=False,
+        )
         (manual_root / ".gitignore").write_text("generated/manual.py\n", encoding="utf-8")
         (manual_root / "generated").mkdir()
         (manual_root / "generated" / "manual.py").write_text("manual = True\n", encoding="utf-8")
