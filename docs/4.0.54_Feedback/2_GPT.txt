@@ -1,0 +1,419 @@
+# Evaluation of the Riri AI Handoff / Splitter System
+
+**Repository:** [ImaterialC/Misora-Editor](https://github.com/ImaterialC/Misora-Editor/tree/A)  
+**Branch reviewed:** `A`  
+**Evaluation perspective:** Actual AI code-audit workflow, followed by a retrospective inspection of `riri-ai-handoff/`.
+
+## 1. Upon first viewing the repository contents, did you immediately notice the `riri-ai-handoff/` folder and grasp its purpose?
+
+**No.**
+
+I did not notice it during my initial inspection.
+
+My actual workflow was:
+
+1. Retrieved repository metadata and checked the requested branch.
+2. Opened the root `README.md`.
+3. Read `AGENTS.md` and `PROJECT_STATE.md`.
+4. Inspected the architecture documentation and technical specification.
+5. Began retrieving and examining actual Python source files.
+6. Used the generated symbol index to locate relevant declarations.
+
+I did not initially enumerate the complete root directory.
+
+Consequently, I did not discover `riri-ai-handoff/` until you explicitly mentioned it in your questionnaire.
+
+This is an important distinction: the folder existed, but its existence and purpose were not apparent through the navigation path I actually followed.
+
+**My criticism:** A handoff system designed to help an AI auditor should not depend on the user explicitly telling the AI that it exists.
+
+## 2. Did you open `README_FOR_AI_AUDIT.md` and `repository-overview.md` before reading the source code?
+
+**No. I read source code first.**
+
+I opened both handoff documents only after you asked these evaluation questions.
+
+The reasons are:
+
+- The root `README.md` does not mention `riri-ai-handoff/` in its project structure.
+- `AGENTS.md` directs an AI to read `PROJECT_STATE.md`, `docs/ai/CONTEXT_ROUTER.md`, and a relevant topic document. It does not mention the handoff system.
+- The repository already has an established architecture document and generated symbol index, so I followed those familiar navigation mechanisms.
+- I did not list the complete root directory before beginning source inspection.
+
+The most important problem is the absence of integration with the repository's existing AI instructions.
+
+An AI following the documented startup procedure has no particular reason to discover the Riri handoff system.
+
+This is not primarily an AI reasoning failure. It is a discoverability and integration problem.
+
+Relevant files:
+
+- [Root README](https://github.com/ImaterialC/Misora-Editor/blob/A/README.md)
+- [AGENTS.md](https://github.com/ImaterialC/Misora-Editor/blob/A/AGENTS.md)
+- [Riri audit instructions](https://github.com/ImaterialC/Misora-Editor/blob/A/riri-ai-handoff/README_FOR_AI_AUDIT.md)
+
+## 3. How helpful is the handoff structure for an AI with a limited context window?
+
+**My assessment: Potentially very useful, but its current entry-point instructions and metadata organization need improvement.**
+
+I inspected the handoff structure after your question.
+
+The generated inventory reports:
+
+- 155 selected source files.
+- 35 split source files.
+- 120 mapped, non-split source files.
+- 211 individually tracked handoff artifacts.
+- Zero reported inventory truncation reasons.
+
+The system is solving a legitimate problem: large source files are difficult to inspect efficiently when the AI cannot load an entire repository into context.
+
+### Most useful components
+
+**A. `0_INDEX_<source>.md`**
+
+This is probably the most useful component in the entire system.
+
+For example, the `misora.py` index identifies:
+
+- The original file size and line count.
+- Estimated original token count.
+- Parser status.
+- Available source fragments.
+- Original line ranges.
+- Estimated token counts for each fragment.
+
+The original `misora.py` contains approximately 168,776 estimated tokens.
+
+It has been divided into 26 fragments, generally containing around 5,000–8,000 estimated tokens each.
+
+This is a sensible approach.
+
+Instead of loading an enormous file, an AI can identify the relevant area and retrieve only the necessary fragments.
+
+[Example: misora.py split index](https://github.com/ImaterialC/Misora-Editor/blob/A/riri-ai-handoff/packs/misora.py--d337af8157fc89fe_part/0_INDEX_misora.md)
+
+**B. `3_SYMBOL_CATALOG.md`**
+
+This is also valuable.
+
+It provides a declaration-oriented navigation mechanism, mapping functions, classes, original line numbers, and the fragments containing their declarations.
+
+For example, the `MisoraApp` class spans multiple fragments, and the catalog identifies where its methods are located.
+
+This is especially useful for large Python files where searching by filename alone is insufficient.
+
+It reduces unnecessary source retrieval and makes it easier to follow a particular function or method.
+
+[Example: misora.py symbol catalog](https://github.com/ImaterialC/Misora-Editor/blob/A/riri-ai-handoff/packs/misora.py--d337af8157fc89fe_part/3_SYMBOL_CATALOG.md)
+
+**C. `repository-overview.md`**
+
+This is useful for understanding the overall repository structure.
+
+It tells an AI which files were selected, which were split, and where their indexes and symbol catalogs are located.
+
+It also provides file sizes, line counts, and newline-format information.
+
+This could have helped me discover that `core/story_ast.py` was the actual AST implementation instead of initially guessing an incorrect filename.
+
+**D. Original source fragments and integrity metadata**
+
+I consider this an important architectural decision.
+
+The handoff README explicitly states that the original repository files remain authoritative and that the generated fragments are navigation artifacts.
+
+The system also records SHA-256 hashes, including separate raw-byte and LF-normalized hashes.
+
+This is important because source integrity should not be assumed merely because a generated fragment looks correct.
+
+### What feels redundant or wasteful?
+
+There are three areas I would reconsider.
+
+**A. The global manifest is too large for the prescribed reading order.**
+
+`handoff-manifest.json` is approximately 155 KB.
+
+However, `README_FOR_AI_AUDIT.md` explicitly instructs the AI to read the complete manifest before the repository overview.
+
+That is not a good default for a limited-context model.
+
+The global manifest contains 155 file records and 211 owned artifact records.
+
+Most of that information is unnecessary when auditing one specific subsystem.
+
+I would keep the comprehensive JSON manifest for machines and automated verification, but instruct AI agents to query only the relevant entries.
+
+**B. The overview is relatively expensive to load in full.**
+
+`repository-overview.md` is approximately 27 KB.
+
+Although it is useful, it enumerates the entire selected repository inventory.
+
+For a focused audit of bundle persistence, for example, an AI does not need to consume information about every UI dialog and unrelated test file.
+
+A compact summary followed by selective navigation would be more efficient.
+
+**C. Some per-pack metadata duplicates other information.**
+
+The `misora.py` pack contains:
+
+- `0_INDEX_misora.md`: approximately 3 KB.
+- `1_MANIFEST.json`: approximately 59 KB.
+- `3_SYMBOL_CATALOG.md`: approximately 33 KB.
+
+The per-pack manifest contains substantial import and symbol information that overlaps with the symbol catalog.
+
+This may be justified for machine-readable consumers, but it is not efficient to encourage an AI to load both documents indiscriminately.
+
+My suggested division of responsibility:
+
+| Component | Primary purpose | Recommendation |
+|---|---|---|
+| Repository overview | Structural discovery | Keep, but add a compact summary |
+| Global manifest | Integrity and machine-readable inventory | Keep; query selectively |
+| Pack index | Context-efficient navigation | Retain as the primary AI entry point |
+| Symbol catalog | Declaration lookup | Load only when needed |
+| Pack manifest | Machine-readable metadata | Avoid unnecessary AI ingestion |
+| Source fragments | Actual code inspection | Retain as authoritative-hash-verified navigation artifacts |
+
+**Overall:** The splitting approach is useful. The main inefficiency is not the source splitting itself; it is the amount of supporting metadata an AI might consume before reaching the actual code.
+
+## 4. What are the most apparent flaws in the Riri handoff/splitter system itself, and what improvements are needed?
+
+I would prioritize the following problems.
+
+### Problem 1: The handoff system is not discoverable through normal repository instructions
+
+<ins>Severity: High</ins>
+
+This is the most significant weakness I encountered.
+
+The root README does not introduce the handoff system.
+
+The root `AGENTS.md` does not mention it.
+
+The documented AI startup procedure does not direct auditors toward it.
+
+As a result, an AI can follow the existing repository instructions correctly and still completely miss the handoff system.
+
+This is exactly what happened during my audit.
+
+**Recommended improvement:**
+
+Add a prominent section to the root README:
+
+"AI Repository Handoff — Riri"
+
+It should explain that `riri-ai-handoff/` contains generated navigation indexes, symbol catalogs, integrity metadata, and source fragments.
+
+Also add a short section to `AGENTS.md` explaining when to use the handoff.
+
+For example:
+
+- Check whether `riri-ai-handoff/` exists before manually traversing very large source files.
+- Read `README_FOR_AI_AUDIT.md` before using generated artifacts.
+- Prefer the pack index for navigating large files.
+- Consult the symbol catalog when locating declarations.
+- Verify the referenced source against the specified repository revision.
+- Always treat the original repository files as authoritative.
+
+This single change would substantially improve the probability that another AI discovers and uses the system.
+
+### Problem 2: The prescribed reading order is unnecessarily expensive
+
+<ins>Severity: High</ins>
+
+The current instructions essentially say:
+
+1. Read `README_FOR_AI_AUDIT.md`.
+2. Read the complete `handoff-manifest.json`.
+3. Read `repository-overview.md`.
+4. Open the relevant pack index.
+
+I disagree with this sequence for context-limited models.
+
+The global manifest should not be a mandatory full-document reading requirement.
+
+**Recommended improvement:**
+
+Use this reading order instead:
+
+1. Read `README_FOR_AI_AUDIT.md`.
+2. Read a compact repository summary.
+3. Identify the relevant source file.
+4. Retrieve only its manifest record.
+5. Open its `0_INDEX`.
+6. Read `3_SYMBOL_CATALOG` if necessary.
+7. Retrieve only relevant source fragments.
+8. Verify the original source revision and hashes.
+
+The full manifest should remain available, but it should be treated as a queryable data source rather than mandatory reading material.
+
+### Problem 3: There are too many overlapping metadata representations
+
+<ins>Severity: Medium–High</ins>
+
+The current system has several overlapping layers:
+
+- Global manifest.
+- Repository overview.
+- Per-pack manifest.
+- Pack index.
+- Symbol catalog.
+
+Each has a purpose, but their boundaries are not sufficiently optimized for AI consumption.
+
+For instance, the symbol information is represented in the machine-readable pack manifest and the human-readable symbol catalog.
+
+The repository overview and global manifest also repeat portions of the inventory information.
+
+**Recommended improvement:**
+
+Establish one canonical source for each type of information.
+
+| Information | Canonical location |
+|---|---|
+| Repository inventory | Global manifest |
+| Human-readable repository structure | Compact repository overview |
+| Part boundaries and token estimates | Pack index |
+| Symbol-to-part mapping | Symbol catalog |
+| File integrity | Global and per-pack machine-readable manifests |
+| Actual source code | Original source or verified source fragments |
+
+Generate the human-readable documents from the canonical metadata rather than maintaining multiple independent representations.
+
+Do not require the AI to read every representation.
+
+### Problem 4: Folder and filename conventions are too machine-oriented
+
+<ins>Severity: Medium</ins>
+
+Examples include:
+
+`core__story_ast.py--19051814ea5f150c_part`
+
+and:
+
+`tests__test_stab_w1_11_bundle_external_fingerp--116ad23b9f3a20a2_part`
+
+These identifiers are understandable after examining the manifest, but they are not particularly friendly for manual navigation.
+
+The hash suffix is useful for uniqueness and identity. I would retain that property.
+
+However, the naming scheme could be simpler.
+
+For example:
+
+`packs/core-story-ast--19051814/`
+
+The canonical source path should remain explicitly recorded in the manifest.
+
+There is also a minor naming inconsistency between single-digit part names such as `P1` and zero-padded names such as `P01`.
+
+This is not a functional defect, but standardizing the convention would make the system easier to navigate.
+
+### Problem 5: The handoff instructions should explain snapshot identity more explicitly
+
+<ins>Severity: Medium</ins>
+
+The manifest records useful provenance information, including:
+
+- Git HEAD SHA.
+- Riri version.
+- Generation timestamp.
+- Source hashes.
+- Source line counts.
+- Source encoding and newline information.
+
+However, the recorded metadata does not explicitly identify the branch name.
+
+For an AI auditing a specific branch, it would be helpful to know immediately which branch and exact revision produced the handoff.
+
+**Recommended improvement:**
+
+Include:
+
+- Repository name.
+- Branch or ref name.
+- Exact Git HEAD SHA.
+- Working-tree cleanliness status.
+- Generation timestamp.
+- Riri version.
+- Inventory completeness.
+- Hash-verification status.
+
+Also provide a simple verification procedure.
+
+For example, an AI should be able to establish:
+
+"These fragments correspond to the exact source revision being audited."
+
+This matters because a perfectly structured handoff generated from an older commit can still produce an inaccurate audit of the current branch.
+
+### Problem 6: The handoff needs a more explicit quick-start for external AI agents
+
+<ins>Severity: Medium</ins>
+
+The existing README explains the reading order and source-of-truth rules reasonably well.
+
+However, I would add a short practical example of how an AI should use the system.
+
+For instance:
+
+**Task: Audit the bundle-save implementation.**
+
+1. Locate `core/bundle_io.py` in `repository-overview.md`.
+2. Determine whether the file has a split pack.
+3. Open its pack index.
+4. Locate `save_bundle_story()` in the symbol catalog.
+5. Open the fragment containing the function.
+6. Follow its dependencies into other source files.
+7. Verify the corresponding source revision and integrity.
+
+This would demonstrate the intended workflow without requiring prior knowledge of Riri.
+
+I would also add an explicit warning:
+
+"Do not read every source fragment, symbol catalog, or manifest in the repository. Retrieve only material relevant to the current task."
+
+---
+
+## Final assessment
+
+My evaluation is that the Riri splitting mechanism is more mature than its integration into the repository's normal AI workflow.
+
+The actual source-fragment organization is useful. The line mapping, token estimates, symbol catalog, and hash metadata address real problems associated with large repositories and limited AI context windows.
+
+However, there is a serious practical weakness:
+
+**The system does not reliably introduce itself to the very AI agents it was designed to help.**
+
+My priorities for the developers would be:
+
+| Priority | Improvement |
+|---|---|
+| P0 | Link the handoff system from root README and AGENTS.md |
+| P0 | Stop requiring full ingestion of the 155 KB global manifest |
+| P1 | Add a compact AI-oriented repository entry point |
+| P1 | Reduce duplication between metadata representations |
+| P1 | Add explicit branch/revision verification guidance |
+| P2 | Simplify naming and standardize part identifiers |
+| P2 | Add a worked example of the intended audit workflow |
+
+**One particularly important observation:**
+
+During my original audit, I spent time locating actual source files, consulting the architecture documentation, and navigating the symbol index. I did not benefit from the Riri handoff because I never discovered it.
+
+After inspecting the handoff, I believe it could have made that process more efficient, particularly when locating declarations inside the 13,000-line `misora.py`.
+
+But that potential benefit is not enough.
+
+The handoff system must become part of the repository's natural discovery process. Otherwise, it remains an excellent navigation facility that many AI auditors will never use.
+
+**My recommendation:** Prioritize discoverability and context-efficient reading instructions before adding more metadata or additional splitting features. Those changes would deliver more practical value than expanding the existing system's complexity.
+
+---
+
+**Evaluation limitation:** This assessment is based on the actual workflow I performed and a retrospective inspection of the handoff artifacts on branch `A`. I did not independently execute Riri's generation process or test its hash-verification implementation end to end. The observations about discovery, document size, duplication, and reading order are directly grounded in the files inspected.

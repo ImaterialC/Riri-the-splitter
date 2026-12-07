@@ -1,0 +1,50 @@
+Pertanyaan yang bagus, dan jawabannya jujur: ya, saya memakai keduanya di analisis sebelumnya, tapi dengan cara berbeda.
+
+## Apakah saya memakai context? Apakah berguna?
+
+**Ya, keduanya.** Saya membuka `0_INDEX_misora.md` dari kedua folder untuk menghitung statistik (jumlah part, rasio `valid_python_unit` vs `fragment`, ukuran token per part) dan untuk menelusuri symbol map (misal `MisoraApp.open_file` L9911–10196 → P20). Lalu saya membuka context P06 dari masing-masing folder untuk menilai kualitas batas potong.
+
+Dan justru di situ context terbukti berguna secara nyata. Dari context saja, tanpa membuka file `.py`-nya, saya langsung tahu:
+
+- Part P06 di folder A memotong di tengah `MisoraApp._build_main_panels` (L5548–L7125), dan saya tahu fungsi apa saja yang menyusul setelahnya (`_on_speaker_dropdown_clicked`, `_jump_to_speaker`, dst. beserta siapa yang memanggilnya).
+- Part P06 di folder B berada di awal class `MisoraApp` dan mencakup `__init__` utuh (L2199–L2608), plus closure-closure di dalamnya.
+
+Fitur paling bernilai di context menurut saya adalah **daftar "Called by"**. Untuk audit, itu menjawab pertanyaan "siapa yang memanggil fungsi ini?" tanpa harus membuka part lain. Itu yang membedakan Riri dari pemotongan baris-baris membabi buta.
+
+Kelemahan context yang saya rasakan langsung:
+
+1. **Snipet "Before" terlalu tipis** (±24 baris) dan tidak ada "After". Untuk part yang mulai di tengah ekspresi, 24 baris kadang belum cukup menangkap konteks.
+2. **Tidak ada ringkasan satu kalimat** "part ini berisi apa". Saya harus membaca daftar deklarasi dulu untuk memutuskan relevan atau tidak, padahal tujuan akhirnya adalah tidak membuka file yang tidak perlu.
+3. Context mendaftar semua deklarasi yang tumpang tindih lengkap dengan calls/called-by untuk semuanya. Bagus untuk menyelam, boros untuk memindai. Mode "ringkas" (hanya nama + rentang) akan membantu.
+
+## Apa yang harus dibenahi dari index?
+
+Ini bagian yang menurut saya paling perlu diperbaiki, karena index adalah pintu masuk wajib:
+
+**1. Ukurannya sendiri sudah makan anggaran.** Index yang saya hitung ±33 ribu karakter, sekitar 9 ribu token estimasi. Untuk AI yang justru "keterbatasan token", index ini sendiri sudah setara 1–2 part penuh. Ironis: alat navigasi hemat token menjadi beban token. Solusi: index bertingkat.
+
+- `0_INDEX` tetap: tabel part + peta level atas (kelas-kelas utuh, fungsi top-level). Target ≤ 2 ribu token.
+- `0_INDEX_SYMBOLS` opsional: daftar lengkap ±290 entri yang sekarang. AI membuka ini hanya kalau butuh resolusi method.
+
+**2. Symbol list-nya datar dan hanya urut baris.** Semua entri (sampai closure dalam closure seperti `MisoraApp.on_insert_ruby._commit`) ditulis rata dalam satu daftar. Untuk manusia tidak bisa discan; untuk AI, group by class jauh lebih murah secara token daripada mengulang prefix `MisoraApp.` di setiap baris. Saran struktur:
+
+```
+### MisoraApp (class, L2196–L22078)
+  __init__ L2199–2608
+  _build_main_panels L5548–7125
+  open_file L9911–10196
+```
+
+Nested closure bisa dielompokkan atau disembunyikan di belakang tanda `(+3 helper)`.
+
+**3. Index tidak memakai aset yang sudah dimiliki sendiri.** Riri sudah mendeteksi boundary `section_comment` (terlihat di kolom Cut index), tapi index tidak menampilkannya sebagai penanda bagian. Padahal untuk monolith 26 ribu baris, peta bertingkat "bagian UI utama, bagian MTL, bagian workspace, bagian undo" jauh lebih menuntun daripada 290 nama method. Ini perbaikan termurah dengan dampak terbesar.
+
+**4. Tidak ada deskriptor per simbol.** Index memberi tahu di mana sesuatu berada, tapi tidak memberi tahu apa itu. Satu baris docstring (baris pertama saja) per class/fungsi besar akan membuat keputusan "buka atau skip" bisa diambil sepenuhnya dari index.
+
+**5. Tabel part bagus, tapi bisa lebih bisa-diputuskan.** Tambahkan kolom "simbol utama" (2–3 nama teratas per part) sehingga tabel part sendiri sudah cukup untuk routing kasar, tanpa scroll symbol list.
+
+**6. Metadata reproducibility hilang.** Index tidak menyebut versi Riri atau parameter split (target baris/token) yang menghasilkan folder itu. Karena Anda bandingkan dua folder dari sumber yang sama, ini persis informasi yang dibutuhkan untuk tahu beda konfigurasinya apa. Satu baris kecil di header index cukup.
+
+## Pendapat ringkas
+
+Context sidecar adalah fitur terbaik Riri dan layak dipertahankan apa adanya (dengan tambahan snipet "After" dan mode ringkas). Index adalah titik lemahnya saat ini: fungsi sudah benar, tapi bentuk dan ukurannya belum ber Pikirkan index sebagai "halaman depan" yang harus menghemat token, bukan mirror lengkap dari isi repo. Prinsip praktisnya: **index untuk memutuskan, symbol map untuk menemukan, context untuk memahami, part untuk membaca.** Saat ini langkah pertama dan kedua menyatu dalam satu file yang terlalu besar; memisahkannya adalah satu perubahan yang membuat seluruh alur kerja audit Anda jauh lebih hemat.

@@ -1,0 +1,33 @@
+Before I answer, I want to look at the folder, because I never opened it during the audit. I'll label anything below that comes from this look as post-hoc.
+
+**Evaluation answers on `riri-ai-handoff/`, for forwarding to the developers**
+
+Correction first: I never actually used the handoff system during my audit. I made no read of it before writing my findings. Items 1 and 2 describe what I did, item 3 is inference only, and item 4 mixes what I saw in a quick look afterwards with speculation.
+
+**1. Did I notice the folder and grasp its purpose on first viewing?**
+No. My first file listing was `find ... | head -100`, which cut off before reaching the folder. The first time its name appeared was a single path in a later `wc -l` output (`riri-ai-handoff/packs/core__xuat_cleanup.py--724fcadbba4ec178_part/P1L1-703_xuat_cleanup.py`). I registered it as "some copy of a source file". Its inflated contribution to the repo-wide line count (123,985 total, which includes the packs) didn't make me stop and look either. I did not understand it was a navigation aid for AI auditors until I opened the folder after your questionnaire.
+
+**2. Did I open `README_FOR_AI_AUDIT.md` and `repository-overview.md` before the source?**
+No. I opened neither during the audit. The reasons are these, and none of them is a good excuse:
+- The truncated listing meant I never saw the folder.
+- I went straight to my own targeted approach: grep for risky patterns, then read the matching code. I treated "audit" as "find bugs", not "learn the map first".
+- I also skipped the project's own start-here instruction. The top of `PROJECT_STATE.md` says to read `AGENTS.md`, then `PROJECT_STATE.md`, then `docs/ai/CONTEXT_ROUTER.md`, and I did not read `AGENTS.md`.
+- Nothing in the repo root pointed me at `riri-ai-handoff/` first.
+
+**3. How helpful is the structure for a limited-context AI? Which parts help, which are wasteful?**
+I can't answer this from experience because I didn't use it. I did not use `handoff-manifest.json`, the indexes, the symbol catalogs or the packs. After the fact I looked at the folder layout and read the README (the other parts I have not opened). From that:
+- **Probably most useful for a small context window:** the README's reading order, the per-source index and symbol catalog, and numbered parts such as `P1L1-703_...` with line ranges. These let an auditor load only the part of `misora.py` it needs instead of 13k lines.
+- **Probably wasteful:** `handoff-manifest.json` at 155 KB, which I did not read and which looks too large to load wholesale, and `repository-overview.md` at 27 KB. The packs duplicate source (the folder is about 3.3 MB across 213 files, 35 pack folders), which is wasteful if an agent can already read the repo, as I could here. Packs likely only pay off for chat-only AIs that cannot clone.
+- I can't say whether the catalogs are accurate or complete. I did not check them against the code.
+
+**4. Flaws and improvements (judging only from the layout and README)**
+- **Not discoverable.** Nothing outside the folder points to it. The README reading order only helps an AI that has already opened the folder. A one-line pointer in the repo root (README or `AGENTS.md`) is needed. The folder name `riri-ai-handoff` doesn't say "audit map".
+- **Duplicate entry points.** The project already has its own AI onboarding (`AGENTS.md` → `PROJECT_STATE.md` → `docs/ai/CONTEXT_ROUTER.md`). The handoff README describes a separate reading order. An AI following one has no reason to read the other, and the two do not reference each other.
+- **The manifest is too big to be the "step 2" file.** A 155 KB manifest is listed as required reading before the overview. For a small-context AI that is a poor first load. Ship a small summary file (a few KB: files, sizes, which sources were split) and make the full manifest optional.
+- **Pack folder names are hard to use.** Names are truncated and hash-suffixed (`tests__test_stab_w1_08_state_undo_lifecycle_sa--1824c8cb89570eb0_part`). The README says to open `packs/<pack-id>_part/0_INDEX_<source>.md`, but a reader cannot easily map a real source path to its pack folder without going through the manifest. A flat lookup table in the summary file would fix this.
+- **Packs dominated by test files.** Many pack folders are for `tests/`, which an auditor rarely needs first. Prioritise or mark them lower priority.
+- **Unclear if it is up to date.** The marker and README don't say which commit the handoff was generated from. Pack hashes exist, but a stale-handoff warning at the top of the README (commit SHA and generation date, compared against `git rev-parse HEAD`) would help.
+- **Committed to the branch.** The files are tracked in git (`git ls-files` lists them), which the README itself warns permanently embeds them in history. That also inflated my own line-count survey.
+- **Security wording.** The README's untrusted-data warning is good, but it sits in the middle of the file and the file is the third item in the reading order. State it at the top.
+
+Short version for the developers: the system may be useful for AI auditors without clone access, but it failed the "discover and use without prior guidance" test in my run, because I never found it until asked.

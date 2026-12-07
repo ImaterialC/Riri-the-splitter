@@ -1,0 +1,40 @@
+Saya sudah bisa melihat kedua output. Sekarang saya bedah isi index, manifest, dan sampel part dari masing-masing untuk menilai kualitasnya.Data bagus. Sekarang saya hitung jumlah part di masing-masing folder dan lihat spesifikasi teknis Riri untuk kritik yang lebih akurat.Satu langkah terakhir: baca spesifikasi teknis Riri untuk memastikan kritik saya akurat.Saya sudah membaca kedua output split, index-nya, README AI-nya, dan spesifikasi teknis Riri. Berikut penilaian saya sebagai "pengguna AI" yang jadi target utama tool ini.
+
+## Pilihan saya: B (`misora_part2`)
+
+Keduanya memecah [misora.py](https://github.com/ImaterialC/Misora-Editor/blob/docs/t15-qa-closeout-def10-next/misora.py) yang sama persis (26.543 baris, ~1,23 MB, ~344 ribu token estimasi, SHA-256 sumber sama di kedua index), jadi ini perbandingan murni granularitas:
+
+| | A (`misora_part`) | B (`misora_part2`) |
+|---|---|---|
+| Jumlah part | 23 | 52 |
+| Rata-rata ukuran | ~1.150 baris | ~500 baris |
+| Estimasi token/part | ~13.700–17.300 | ~4.500–9.400 |
+| Part yang unit Python valid | 3 dari 23 | 7 dari 52 |
+
+Alasan saya memilih B, khusus untuk use case "AI token-terbatas mengaudit monolith":
+
+1. **Muat dan sisa ruang berpikir.** Part di A berukuran 14–17 ribu token. Untuk model dengan jendela konteks kecil, satu part saja sudah memakan sebagian besar anggaran, menyisakan sedikit ruang untuk penalaran dan output. Part B (5–8 ribu token) menyisakan ruang kerja yang sehat.
+2. **Presisi navigasi.** Symbol map di [index B](https://github.com/ImaterialC/Misora-Reference/tree/main/misora_part2) memetakan simbol ke part dengan rentang baris (misal `MisoraApp.open_file` L9911–10196 ke P20). Dengan part kecil, AI hanya menarik persis yang dibutuhkan; dengan part besar, satu fungsi kecil "menyeret" 1.000 baris tetangganya ikut terbaca.
+3. **Batas potong lebih sering jatuh di unit utuh.** Part di level `top_level`/awal class lebih banyak valid sebagai unit Python, jadi AI lebih jarang menebak konteks.
+
+Kekurangan B yang perlu diakui: lebih banyak file (52 vs 23) dan fungsi yang melewati batas part lebih sering. Ini termitigasi dengan baik oleh sidecar `.md` yang berisi enclosing scope, deklarasi yang tumpang tindih, dan daftar pemanggil/dipanggil, jadi kompromi itu layak.
+
+## Kritik dan saran untuk Riri Splitter
+
+**Yang sudah bagus (patut dipertahankan):**
+- Index-first dengan symbol map lintas part. Ini fitur paling bernilai untuk AI; README AI-nya bahkan melarang membaca manifest mesin, instruksinya jelas.
+- Sidecar konteks per part (scope, calls/called-by, nearby declarations, potongan "before") mengurangi kebutuhan membuka part tetangga.
+- Sumber SHA-256 tercatat, Verify/Join tersedia, sumber read-only, ada Estimate dan Dry Run. Ini menjawab kekhawatiran terbesar pengguna: "apakah hasil split ini bisa dipercaya dan direkonstruksi?"
+- Standard library saja, tanpa dependensi. Aman untuk dipakai di lingkungan kerja.
+
+**Kritik dan saran:**
+
+1. **Rasio fragment terlalu tinggi, dan penyebabnya di level class.** 20/23 (A) dan 45/52 (B) part berstatus `fragment_or_incomplete_unit` karena class `MisoraApp` saja membentang L2196–L22078 (±20 ribu baris). AST-awareness Riri berhenti di bawah level class. Saran: mode "per-method part" yang memotong di batas method lalu menyisipkan header class sintetis (stub, bukan byte asli) sehingga tiap part jadi unit yang bisa dibaca berdiri sendiri. Part tetap persis untuk Join, stub hanya di lapisan tampilan.
+2. **README AI boros token, ironis untuk tool penghemat token.** Daftar impor menggabungkan ratusan nama dalam satu baris (impor `from core import ...` saja ratusan simbol, ditulis dua kali karena dua varian path). Saran: ringkas per modul, atau kelompokkan per area fitur, atau tautkan saja ke part P01 tempat impor aslinya berada.
+3. **Estimasi token masih heuristik.** Spesifikasi mengakuinya ("hard ceiling and not a model-specific tokenizer guarantee"). Untuk alat yang tujuannya budget planning, saran: preset budget per model (misal "8k token per part") sebagai default, bukan hanya target baris, dan tampilkan margin aman, bukan angka mentah.
+4. **Index hanya berisi nama + rentang baris, tanpa deskriptor.** AI harus membuka part untuk tahu apa yang dilakukan `MisoraApp._flush_active_widget`. Saran: satu baris docstring/ringkasan per simbol di index, sehingga keputusan "baca atau tidak" bisa diambil tanpa membuka part sama sekali. Untuk monolith tanpa docstring, ini bisa jadi opsi sidecar AI-guidance yang memang sudah ada jalurnya di Riri (extended context).
+5. **Part `.py` tanpa penanda posisi.** Fragment tidak membawa komentar header rentang barisnya (wajar, karena harus byte-exact untuk Join). Saran: sediakan opsional "annotated view" terpisah dari part join-safe, untuk pembacaan manusia/AI, sementara part asli tetap bersih untuk rekonstruksi.
+6. **Terbatas Windows + Tkinter.** Workflow Anda jelas berbasis GitHub dan AI; dukungan CLI headless lintas platform (atau setidaknya pip-installable) akan membuat Riri bisa masuk CI, misalnya mengecek ulang index setiap kali monolith berubah.
+7. **Catatan terakhir sebagai pengguna:** kedua hasil split menunjukkan bahwa masalah sebenarnya bukan cara memotong, melainkan monolith-nya sendiri: satu file 26 ribu baris dengan satu class 20 ribu baris. Riri adalah tourniquet yang sangat baik, tapi tabel `fragment_or_incomplete_unit` yang dominan di index sebenarnya adalah metrik "seberapa layak file ini di-refactor". Saran praktis: tambahkan di index sebuah ringkasan kesehatan struktur (class terbesar, fungsi terpanjang, rasio fragment) supaya setiap sesi audit sekaligus mengingatkan pemilik kode ke mana refactor harus diarahkan.
+
+Singkatnya: untuk pekerjaan audit AI Anda hari ini, pakai B, mulai selalu dari `0_INDEX_misora.md`, buka sidecar `.md` hanya saat batas part tidak jelas, dan biarkan `1_MANIFEST.json` tidak disentuh sesuai anjuran README AI-nya sendiri.

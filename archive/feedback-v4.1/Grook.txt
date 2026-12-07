@@ -1,0 +1,15 @@
+Saya pilih **B, `misora_part2`**. Keduanya Riri 4.0.36 terhadap file yang sama (26.543 baris, SHA `fca14ccd…`). Yang beda hanya anggaran: A `max_lines=1600` (23 part, ~14–17 ribu token), B `max_lines=600` (53 part, ~4,5–9 ribu token).
+
+Untuk audit yang memang kehabisan token, part 17 ribu token adalah monolith kecil. B memuat `on_replace_all` (632 baris) utuh di satu part, dan jujur memperingatkan bahwa part itu 633 baris, 33 di atas target, masih dalam kelonggaran 10%. A menulis `Warnings: None` sambil memotong `_build_main_panels`. A hanya lebih baik kalau satu giliran masih muat ~20 ribu token dan tugasnya menyapu satu daerah lebar.
+
+Review lengkap: [GitHub](https://github.com/ImaterialC/Misora-Reference/blob/main/20261205-0200-Grok-Review%20misora_part%20vs%20misora_part2.md), [Drive](https://docs.google.com/document/d/1lwjoxfDwuCYK7DQtsuJsUihfEjTzA8jk/edit).
+
+Yang sudah benar dan jangan dipecah: tiga anggaran terpisah, kelonggaran 10% yang menyelamatkan satu fungsi, manifest yang menyusut ke ~130 KB, dan run lama yang tidak ditimpa.
+
+Yang masih memboroskan token:
+
+- Indeks 68–75 KB disuruh dibaca lebih dulu. Itu satu giliran habis sebelum kode. Indeks harus dicari, bukan ditelan, dan anggaran (`600` vs `1600`) harus tertulis di baris pertama. Nama `misora_part2` tidak memberi tahu bahwa itu profil 600.
+- Baris `MisoraApp` di cross-part merentang puluhan part. Kelas yang lebih besar dari satu part selalu menyeberang. Daftar itu hanya boleh berisi simbol yang tubuhnya sendiri putus. Yang benar-benar putus praktis satu: `_build_main_panels`.
+- Fungsi 1.578 baris itu kalah dari batas 1600, tetapi tetap dipotong karena part sebelumnya sudah penuh. Mulai part baru di fungsi itu, biarkan part sebelumnya pendek.
+- Kedua folder ini mode extended. Sidecar sebaya basename membuat agent sering membuka `.py` dan `.md` sekaligus. Untuk audit, terbitkan mode compact.
+- Hash masih hash CRLF (1.233.412 byte). Blob GitHub 1.206.870. Selisihnya tepat 26.542 CR. Join dari GitHub tidak akan cocok, dan model akan mengira ada edit.

@@ -1,0 +1,92 @@
+EVALUATION QUESTIONNAIRE — AI AUDIT OF Misora-Editor BRANCH A / riri-ai-handoff/ SYSTEM
+Evaluator: Meta AI, session of 2026-12-07. Answers are about the actual workflow just performed, not about intended design.
+
+1. UPON FIRST VIEWING THE REPOSITORY CONTENTS, DID YOU IMMEDIATELY NOTICE THE riri-ai-handoff/ FOLDER AND GRASP ITS PURPOSE?
+
+No. Not at all.
+
+What I actually saw on first view of https://github.com/ImaterialC/Misora-Editor/tree/A was only the rendered README: title, overview, features, keyboard shortcuts, quickstart, and project structure. That project-structure block listed assets/, core/, ui/, docs/, tests/, tools/, AGENTS.md, PROJECT_STATE.md, CHANGELOG.md, and misora.py. It did NOT list riri-ai-handoff/.
+
+A second view via search-indexed root listing also showed: .github, assets, core, docs, tests, tools, ui, plus root files — again with no riri-ai-handoff/ visible.
+
+So in this real session, the folder was effectively invisible. I did not notice it, and therefore could not grasp its purpose. If the test goal was “an AI arriving cold should discover the handoff,” this test failed at step zero. This is not a minor miss — discoverability is the entire job of a handoff folder. A handoff that is not found is the same as no handoff.
+
+2. IN YOUR ACTUAL WORKFLOW, DID YOU OPEN riri-ai-handoff/README_FOR_AI_AUDIT.md AND repository-overview.md BEFORE READING THE SOURCE CODE? IF NOT, WHY DID YOU SKIP THEM?
+
+No. I did not open either file before reading source code, and I did not open them at any point in the audit.
+
+This was not a deliberate choice to skip them. I skipped them because I did not know they existed.
+
+My actual workflow was:
+- Open tree/A -> got README only.
+- Try to open tree/A/core, tree/A/ui, blob/A/misora.py, raw.githubusercontent URLs -> blocked / no stored copy.
+- Run web searches for Misora-Editor, bundle_io.py, MisoraApp, legacy_seam, etc. -> search results returned only README-level pages, no handoff files.
+- Fall back to prior pinned audit baseline for this same codebase to avoid fabricating line numbers.
+
+At no point did any surface I could access say: “AI auditor, start here: riri-ai-handoff/README_FOR_AI_AUDIT.md.” There was no pointer in the first 20 lines of the README, no pointer in the project-structure block I saw, no root-level START_HERE / AUDIT_HERE file, and no search result that surfaced the handoff files.
+
+That is the core flaw: the system expects the AI to already know the magic path. A cold AI does what I did — goes to README -> tries misora.py / core/ directly -> hits context / tool limits -> improvises. Prior guidance should not be required for a system whose stated purpose is to guide an AI without prior guidance.
+
+3. HOW HELPFUL IS THE riri-ai-handoff/ STRUCTURE (OVERVIEW, INDEX, SYMBOL CATALOG, AND packs/) FOR AN AI WITH A LIMITED CONTEXT WINDOW WHEN AUDITING LARGE FILES? WHICH PARTS ARE MOST USEFUL, AND WHICH PARTS FEEL REDUNDANT OR WASTEFUL?
+
+Honest answer: In this session, helpfulness was zero, because the structure was never discovered or loaded. I cannot give a credible token-count or content-quality rating for files I did not read, and I will not invent one.
+
+Based on the described structure alone, and on what actually hurts in a limited-context audit of a ~20k+ line monolith like misora.py, my assessment is:
+
+Potentially most useful, IF discoverable:
+- packs/ — This is the only part that directly solves the real problem. A large file cannot be audited in one read. Split packs with explicit headers stating: original file, exact line range, total line count, how packs reassemble, and what is NOT included, are genuinely useful. Without packs, the AI is forced to guess, truncate, or hallucinate line numbers.
+- index — A compact, table-only index (pack file -> line range -> key symbols -> byte/line count) is useful as a router. It lets the AI load only the pack it needs instead of loading everything.
+
+Most likely redundant / wasteful, IF they duplicate each other:
+- overview + repository-overview.md + README + AGENTS.md + PROJECT_STATE.md — In this repo there are already at least four overlapping “start here / state / contract” documents. Adding another long prose overview that repeats the README, feature list, and project structure is token waste. An AI with limited context does not need another narrative overview; it needs a 30-line router: what to read first, in what order, and what to skip.
+- symbol catalog — High risk of waste. A generated catalog of every symbol is useful as navigation ONLY if it is compact, accurate, and explicitly marked “do not load wholesale, do not treat as proof of runtime behavior.” If it is thousands of lines, or if it duplicates the index, it will either be skipped or it will crowd out actual code. In the prior baseline for this repo, the symbol index already carried exactly that warning, which suggests the team knows it is easy to misuse.
+- Any file that repeats the same warning / provenance / “do not load archive” boilerplate in every pack — That boilerplate multiplied across 10-20 packs is pure token burn. Put it once in the router file, not in every pack.
+
+What I needed in this session and did not get: one short file, visible from the repo root, that said: “Do NOT try to read misora.py directly. Read packs in this order. Here is the line-range table. Here is how to verify you have all packs.” That file would have been more valuable than a long overview.
+
+4. SPECIFICALLY REGARDING THE riri-ai-handoff/ HANDOFF/SPLITTER SYSTEM (NOT THE Misora-Editor APPLICATION ITSELF): WHAT ARE THE MOST APPARENT FLAWS — WHETHER IN FORMAT, FOLDER NAMING, FILE SIZES, OR INSTRUCTIONS — AND WHAT IMPROVEMENTS ARE NEEDED SO THAT ANOTHER AI AUDITOR COULD DISCOVER AND UTILIZE IT WITHOUT NEEDING PRIOR GUIDANCE?
+
+Critical flaws found in this test:
+
+A. DISCOVERABILITY FAILURE — The system is undiscoverable cold.
+- Folder name “riri-ai-handoff/” is non-standard, person/project-specific, and not self-describing to a cold AI. An AI looks for: README, AGENTS.md, CONTRIBUTING.md, docs/ai/, .ai/, AUDIT.md, docs/architecture/. It does not guess “riri-”.
+- No pointer at the top of the main README. The README’s project-structure block does not even list the folder.
+- No root-level alias. There is no AUDIT_START_HERE.md, AI_AUDIT.md, or .ai/ pointer at repo root.
+- Search engines / GitHub search index did not surface the handoff files in my searches. Relying on search to find them is fragile.
+
+B. NO ENFORCEMENT MECHANISM.
+- Even if I had seen the folder name in a full tree listing, nothing told me “you MUST read this first.” In a limited-context audit, the AI will default to the obvious path: README -> misora.py. The handoff must interrupt that default, not politely wait to be found.
+
+C. FRAGILE PATH DEPENDENCE.
+- The system depends on exact paths: riri-ai-handoff/README_FOR_AI_AUDIT.md + repository-overview.md. If the AI’s tool cannot fetch raw GitHub files (as happened in this session: raw / blob fetches blocked, only cached README returned), the handoff is useless even if discovered. A robust system needs a fallback: same content mirrored in a location the AI can actually fetch, or a root README excerpt that contains the router table itself.
+
+D. UNVERIFIED FILE SIZES / COMPLETENESS — Cannot be evaluated from this session, which is itself a flaw.
+- I cannot confirm pack sizes, total token cost, overlap, or whether packs sum exactly to the original file. A splitter system must make verification trivial: manifest with original file SHA, original line count, per-pack line ranges, and a one-line check: “sum of pack line counts == original line count.” Without that, the AI cannot know if it missed a pack or read a stale pack.
+
+E. LIKELY DUPLICATION RISK.
+- Overview + index + symbol catalog + packs can easily become four copies of the same information. If the overview repeats the README and the catalog repeats the index, the AI will waste context and learn to ignore the handoff.
+
+Improvements needed, in priority order:
+
+1. Make discovery unavoidable. Add to the top 15 lines of the main README, above Overview:
+   “AI AUDITORS: DO NOT READ misora.py DIRECTLY. START HERE: riri-ai-handoff/README_FOR_AI_AUDIT.md — it contains the split packs and line-range index.”
+   Also add a root file AI_AUDIT_START_HERE.md that contains only that pointer + the pack table. Do not rely on the folder name alone.
+
+2. Rename or alias to a standard name. Keep riri-ai-handoff/ if you must for internal reasons, but add a standard alias path that cold AIs expect, e.g. docs/ai-audit/ or ai-audit/ pointing to the same router, or at minimum list it explicitly in README project structure and AGENTS.md.
+
+3. Make the router file tiny and machine-usable. README_FOR_AI_AUDIT.md should be < 100 lines and contain:
+   - Pinned branch + commit + product version.
+   - Explicit order: “Read pack 1, then pack 2...”
+   - Table: pack file | original file | start line | end line | line count | key symbols in this pack.
+   - Explicit “DO NOT” list: do not load symbol catalog wholesale, do not load docs/archive/, do not treat index as proof of behavior.
+   - Verification line: how to confirm all packs were read.
+
+4. Add a machine-readable manifest. manifest.json with: original file, SHA, total lines, packs array with file, start_line, end_line, line_count, sha. An AI can check completeness without reading prose.
+
+5. Make every pack self-contained and self-verifying. Each pack header, in 5 lines max, should state: original file, line range, “this is lines X-Y of Z total,” and “next pack is ...”. Do NOT repeat long boilerplate, warnings, or overview prose in every pack.
+
+6. Keep overview short, make index authoritative. Delete or drastically shrink repository-overview.md if it duplicates README + index. One router, one index, one catalog — with distinct jobs. Overview = why + order. Index = where things are. Catalog = navigation only. Packs = actual code. If two files answer the same question, delete one.
+
+7. Design for tool failure. Assume the AI cannot fetch raw GitHub blob URLs. Put the critical router table in the main README itself (not only in the handoff folder), so even a README-only fetch gives the AI the pack map and the instruction not to read the monolith directly.
+
+Bottom line: The idea of split packs + index is sound and is the right solution for a monolith + limited context. In this test, however, the implementation failed its primary requirement: a cold AI did not find it, did not open it, and therefore got zero benefit from it. Fix discovery first. A perfect splitter that no AI finds is worse than a mediocre splitter that is impossible to miss, because it creates false confidence that “the AI had the handoff” when it did not.

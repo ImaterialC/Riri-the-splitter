@@ -1,0 +1,39 @@
+Saya lihat dulu ketiga repo-nya.
+
+**Saya pilih B** (`misora_part2`).
+
+File aslinya 26.543 baris, sekitar 344 ribu token menurut estimasi index. Pada A ada 23 part, tiap part ±13–17 ribu token, ditambah sidecar `.md` ±4 ribu. Jadi satu kali buka sudah sekitar 19 ribu token. Pada B ada 53 part, tiap part ±4,5–8 ribu token (satu part terbesar, `on_replace_all`, ±10 ribu), ditambah sidecar ±2–3 ribu. Untuk AI yang tokennya terbatas, B yang masih muat. Dengan A, index sekitar 19 ribu token ditambah satu part dan sidecarnya sudah ±38 ribu token sebelum AI sempat berpikir. Isi sidecar B sama dengan A (SHA sumber sama, daftar deklarasinya identik), hanya diiris lebih halus, jadi tidak ada informasi yang hilang.
+
+A lebih unggul hanya kalau AI-nya punya konteks besar (100 ribu token ke atas) dan Anda mengaudit alur lintas fungsi. Untuk alur seperti itu A memerlukan lebih sedikit lompatan antar file.
+
+Saya hanya membaca README repo splitter, directory listing A dan B, `0_INDEX` (A), `2_README_AI` (B), dan dua sidecar `.md` (P01 A dan P01 B, plus P12 A). Isi file `.py` per part, `SPECIFICATION.md`, dan `misora.py` asli tidak saya buka, jadi beberapa saran mungkin sudah ada di spesifikasinya.
+
+## Kritik dan saran sebagai pengguna
+
+**1. Index terlalu besar (kritik terbesar).** `0_INDEX` berukuran 68 KB di A dan 75 KB di B, sekitar 19–21 ribu token. Padahal ia wajib dibaca pertama, jadi langkah pertama sudah memakan jatah token. Penyebabnya:
+- Setiap baris simbol mengulang nama file penuh, misalnya `[P12](P12L13076-14147_misora.py)`, ratusan kali.
+- Fungsi bersarang seperti `_safe_close`, `_ok`, dan `_cancel` ikut didaftar.
+- Daftar simbol yang sama diulang lagi di sidecar `.md` tiap part.
+
+Saran: buat index bertingkat. Level 0 (maksimal 2–3 ribu token) berisi tabel part, kelas top-level, dan peta fitur. Daftar simbol rinci cukup di sidecar, atau di file opsional `0_SYMBOLS.md`. Link bisa dipendekkan menjadi `P12` dengan legenda di atas.
+
+**2. Peta fitur, bukan hanya urutan baris.** `MisoraApp` memakan L2196–22078, sekitar 75% dari file, dan terbagi ke 19 part di A. Index mengurutkan simbol menurut posisi file, sedangkan auditor biasanya bertanya "bagaimana alur Save" atau "bagaimana modul MTL". Saran: kelompokkan otomatis berdasarkan prefiks nama (`_as_*`, `_mtl_*`, `_speaker_*`, `xuat`) atau kedekatan call graph, lalu keluarkan satu tabel kecil seperti "MTL → P35–P38, L19375–20466". Ini kemungkinan peningkatan paling berharga untuk monolith.
+
+**3. Call graph memuat tebakan yang salah.** Di sidecar P01, `ToolTip.show_tip` tertulis memanggil `MisoraApp.deiconify`, `MisoraApp.withdraw`, dan `_ReplaceRowProxy.pack`. Itu hasil pencocokan nama metode, bukan panggilan yang benar. Hal serupa terjadi di `_build_ui` dan `_rebuild_quick_edit_widgets`. Untuk audit, hubungan palsu lebih berbahaya daripada hubungan yang hilang karena membuat AI menelusuri jalur yang salah. Saran:
+- Beri penanda keyakinan (`resolved` atau `?`).
+- Buang builtin dan noise seperti `hasattr`, `len`, `int`, `range`, `strip.strip`.
+- Jangan tampilkan edge yang ambigu sebagai fakta.
+
+**4. Daftar "Called by" terpotong dan memboroskan token.** Muncul `(+27 more)` untuk `_flush_quick_edit_session`, padahal fan-in yang tinggi justru informasi audit yang penting. Saran: tampilkan jumlah total dan beberapa contoh, plus petunjuk untuk melihat sisanya. Pada part kecil di B, sidecar bisa mencapai 50–70% ukuran source-nya (misalnya P04: 10 KB `.md` untuk 15 KB `.py`). Sekitar sepertiga total ukuran repo B adalah sidecar.
+
+**5. `2_README_AI.md` boros dan tampak terpotong.** Daftar impor memuat dua versi (`from core ...` dan `from misora.core ...`) yang isinya hampir sama. Daftar "Constructor attributes" hanya nama tanpa lokasi atau tipe, dan di hasil baca saya berhenti mendadak di `_original_box_texts` tanpa penanda lanjutan. Saran: gabungkan impor duplikat, dan untuk atribut cukup tulis "didefinisikan di `__init__` P02" atau kelompokkan per prefiks.
+
+**6. Nomor baris di part tidak sama dengan nomor baris asli.** Part berisi byte sumber persis tanpa header. AI yang melaporkan "bug di baris 40" tidak tahu itu baris 13.115 di file asli. Saran: sediakan varian opsional dengan header `# Riri part 12/23, mulai L13076`, atau salinan bernomor baris asli. Alternatifnya, laporan memakai anchor simbol, karena nomor baris dan nama part akan bergeser begitu file diedit.
+
+**7. Jumlah file untuk unggahan.** B menghasilkan sekitar 109 file (53 part × 2, ditambah 3 file pendamping), A sekitar 49. Banyak UI chat membatasi jumlah file per pesan. Saran: tambahkan opsi menggabungkan sidecar sebagai komentar header di part, atau paket bundel per N part.
+
+**8. Ukuran part sebaiknya bisa diatur.** Perlu opsi `--target-tokens` dengan preset (misalnya 4k, 8k, 16k). Perlu juga pilihan menghitung token dengan tokenizer model target, karena heuristik "approx tokens" bisa meleset untuk teks Jepang atau Indonesia. Untuk fungsi raksasa seperti `_build_main_panels` (1.578 baris) dan `on_replace_all` (632 baris), tambahkan outline langkah internal di sidecar.
+
+**9. Konteks pembuka part.** Sebagian besar part berstatus `fragment_or_incomplete_unit`, karena terpotong di tengah kelas. Sidecar sudah mencatat "Enclosing scope", tetapi akan lebih baik ada stub seperti `class MisoraApp(...):  # anggota lain dihilangkan` supaya AI paham indentasi dan induk kelasnya tanpa membuka part lain.
+
+Yang sudah bagus: verifikasi rekonstruksi byte-exact, nama file yang memuat rentang baris, penandaan batas (`class_member → class_member`), dan instruksi eksplisit untuk tidak memuat manifest. Arah desainnya tepat. Perbaikan terbesar ada di biaya token untuk langkah navigasi (index dan sidecar), bukan di pemotongan source-nya.

@@ -1,0 +1,91 @@
+## Pilihan saya: B
+
+Kalau tujuannya audit oleh AI yang tokennya terbatas, saya pilih **B (misora_part2)**. Bukan karena B lebih rapi, tapi karena ukurannya lebih aman untuk dipakai kerja.
+
+A dan B itu program yang sama, beda parameter part saja. Jadi yang sebenarnya di-voting bukan programnya, tapi ukuran chunk yang paling bisa dipakai AI.
+
+### Perbandingan A vs B
+
+| Aspek | A: misora_part | B: misora_part2 |
+| --- | --- | --- |
+| File sumber | 26543 lines, 1.15 MB | Sama, 26543 lines |
+| Jumlah part | 23 part, P01 sampai P23L25365-26543 | 49 part yang terbaca, P01 sampai P49L24179-24663 |
+| Rata-rata per part | Sekitar 1154 baris, P01 saja 1-1452 | Sekitar 500 baris, P01 1-397 |
+| Estimasi token per part | Sekitar 12.000-14.000 token | Sekitar 5.000-7.000 token |
+| Jumlah file | Sekitar 49 file, tiap part ada versi.md dan.py | Sekitar 101 file, pola yang sama |
+| Risiko potong fungsi | Lebih kecil karena part besar, tapi kalau terpotong, kerusakannya lebih besar | Lebih sering ketemu batas, tapi lebih mudah dilacak karena partnya kecil |
+
+
+Estimasi token itu dari ukuran total 1.15 MB. Totalnya sekitar 290.000-330.000 token, dibagi jumlah part. Belum termasuk prompt, INDEX, dan output audit. Di A, satu part saja sudah bisa makan 15.000-20.000 token konteks begitu ditambah instruksi. Di B, satu part masih menyisakan ruang untuk buka 2-3 part tetangga plus INDEX dalam satu turn.
+
+### Kenapa B menang untuk audit
+
+**1. Satu part = satu tugas yang selesai.** Audit itu enak kalau AI bisa baca satu part sampai habis, lalu langsung tulis temuan, tanpa harus bilang "lanjutkan" atau "bagian sebelumnya kepotong". Di B, itu masih realistis. Di A, AI cenderung mulai meringkas, melompati detail, atau mengarang bagian yang tidak terbaca.
+
+**2. Lokasi bug lebih presisi.** Kalau AI bilang "bug di P27", di B area pencariannya 500 baris. Di A, area pencariannya 1150 baris. Untuk debugging, presisi ini lebih penting daripada jumlah file yang sedikit.
+
+**3. Gagalnya lebih murah.** Kalau satu part B gagal dipahami atau konteksnya kepotong, kamu ulang satu part kecil. Kalau satu part A gagal, kamu ulang satu part besar.
+
+### Kapan A masih menang
+
+A lebih enak untuk **baca arsitektur dan rewrite**, bukan audit. Kalau kamu mau paham alur besar satu modul, atau minta AI refactor satu fungsi besar yang saling terkait, part besar mengurangi lompat-lompat. Tapi itu bukan kasus utama splitter ini. Splitter ini diklaim mengubah file jadi "structure-aware parts that are easier for AI tools to navigate" dan "generated parts can be verified or joined back". Untuk navigasi dan audit, B lebih sesuai klaim itu.
+
+### Temuan penting sebelum pooling ditutup
+
+B yang terbaca berhenti di **P49L24179-24663**, belum sampai 26543. Selisihnya sekitar 1880 baris.
+
+Jangan voting dulu sebelum ini dicek. Kemungkinannya tiga: listing terpotong, B belum di-push lengkap, atau B berasal dari versi misora.py yang lebih lama. Kalau B memang tidak lengkap, B gugur, dan A menang sementara sampai B diperbaiki. Cek `1_MANIFEST.json` di kedua folder: total lines, hash sumber, dan daftar part harus sama persis dengan sumber.
+
+## Kritik splitter ini sebagai pengguna
+
+### 1. Masih split berbasis baris, bukan token
+Masalahmu token, tapi splitter mengatur part lewat baris. 500 baris kode padat logika beda jauh tokennya dengan 500 baris komentar dan baris kosong. Akibatnya A dan B hanya beda angka baris, bukan beda strategi. Harusnya ada target token, misal `--max-tokens 6000`, dengan baris sebagai batas sekunder.
+
+### 2. Tidak ada overlap dan konteks stub
+Ini kelemahan paling fatal untuk audit. Kalau AI hanya baca satu part, dia tidak tahu:
+- fungsi ini lanjutan dari part sebelumnya atau bukan
+- class dan global apa yang dipakai di part ini
+- fungsi ini dipanggil dari mana
+
+Splitter harus menambahkan di tiap part: 20-30 baris overlap, definisi class induk yang terpotong, daftar simbol yang didefinisikan di part itu, dan daftar simbol luar yang dipakai. Tanpa itu, audit antar-part akan melewatkan bug state global, efek samping, dan pemanggilan yang salah.
+
+### 3. Nama part tidak semantik
+`P27L13157-13658_misora.py` memberi tahu posisi, tapi tidak memberi tahu isi. AI dan manusia harus selalu buka INDEX dulu. README memang menyuruh mulai dari `0_INDEX_<source>.md` lalu ikuti link ke part, tapi itu tetap satu hop tambahan untuk tiap tugas. Lebih baik: `P27L13157-13658__editor_save_misora.py`, atau minimal INDEX per part berisi daftar `def`, `class`, dan fungsi yang paling penting.
+
+### 4. Duplikasi.md +.py per part
+Tiap part muncul dua kali, satu.md dan satu.py. Kalau.md hanya berisi header dan link, itu masih beban navigasi. Kalau.md berisi salinan kode yang sama, itu pemborosan token dan risiko divergensi: AI bisa tidak sengaja baca dua versi yang sama dan mengira itu dua kode berbeda. Harusnya satu file kanonis per part,.py saja, plus satu INDEX pusat.
+
+### 5. P01 di A membengkak jadi 1452 baris
+Itu tanda splitter mengalah saat ketemu blok besar. Diam-diam melebihi target itu lebih berbahaya daripada memotong secara eksplisit. Kalau satu `def` atau `class` lebih besar dari target, splitter harus memotong di dalamnya dengan penanda jelas seperti `# CONTINUED FROM P01` plus ulang signature fungsi, bukan diam-diam membiarkan part membengkak.
+
+### 6. Tidak ada peta ketergantungan
+INDEX, MANIFEST, dan README_AI itu bagus untuk navigasi, tapi belum menjawab pertanyaan audit yang paling sering muncul: "fungsi ini dipakai di mana, dan fungsi ini memanggil apa?" Splitter butuh CALLMAP sederhana per part: defs, classes, globals, imports, dan panggilan ke part lain. Tanpa itu, AI auditnya jadi audit lokal, bukan audit sistem.
+
+### 7. Workflow-nya masih GUI-first
+Riri memang Windows dan Python stdlib, dan GUI disarankan untuk mulai. Untuk workflow AI, yang lebih penting justru CLI headless yang bisa diulang di script: `riri split --mode audit --max-tokens 6000 --overlap 30`. Drag-drop itu enak untuk sekali pakai, tapi lambat untuk dipakai berulang di banyak file.
+
+### 8. Tidak ada mode audit vs build
+Audit butuh part kecil, terisolasi, dengan stub konteks. Build butuh part lebih besar, tidak boleh memotong fungsi. Satu ukuran tidak cocok untuk keduanya. README menyebut compact output sebagai default dan extended context sebagai opsi, tapi itu belum sama dengan preset mode. Harusnya ada preset jelas: `audit`, `build`, `map`.
+
+## Saran konkret
+
+**P0, perbaiki dulu:**
+- Ganti target utama dari baris ke token, dengan hard cap baris sebagai pengaman
+- Tambah overlap dan stub konteks di tiap part
+- Pastikan B lengkap sampai baris terakhir, dan tambahkan cek kelengkapan yang bisa dibaca AI dalam satu baris: total part, total baris, hash
+
+**P1:**
+- Nama part semantik atau daftar fungsi di INDEX per part
+- Hapus duplikasi kode antara.md dan.py, tetapkan satu kanonis
+- Aturan eksplisit untuk blok yang lebih besar dari target, jangan overshoot diam-diam
+
+**P2:**
+- CALLMAP per part
+- Preset `audit` dan `build`
+- CLI headless yang bisa dipakai di script dan CI
+
+## Kesimpulan pooling
+
+Untuk audit AI dengan token terbatas: **vote B**, dengan syarat B terbukti lengkap sampai 26543 baris.
+
+Kalau B ternyata tidak lengkap, vote sementara jatuh ke A, bukan karena A lebih baik, tapi karena A yang lengkap. Dan untuk versi splitter berikutnya, jangan voting A vs B lagi. Votingnya harusnya: preset audit 500 baris dengan overlap dan stub konteks, versus preset build 1100 baris tanpa potong fungsi.
