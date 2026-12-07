@@ -201,9 +201,10 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             )
         }
         for attribute in (
-            "repo_settings_tab", "repo_handoff_dir_entry", "repo_banner_label",
-            "repo_repository_root", "repo_scan_scope", "repo_handoff_root",
-            "repo_use_root_button",
+            "repo_settings_tab", "repo_handoff_dir_entry", "repo_ignore_patterns_entry",
+            "repo_respect_gitignore_check", "repo_include_untracked_check",
+            "repo_banner_label", "repo_repository_root", "repo_scan_scope",
+            "repo_handoff_root", "repo_use_root_button",
         ):
             self.assertIn(attribute, settings_self_attributes, attribute)
 
@@ -219,7 +220,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                 "max_file_mb": 128,
                 "encoding": "auto",
                 "extensions": ".py,.ts",
-                "ignore_patterns": "tests/*, *.log",
+                "ignore_patterns": "legacy-only-pattern",
+                "repo_ignore_patterns": "tests/*, *.log",
                 "include_subfolders": True,
                 "filter_extensions": True,
                 "include_sensitive": False,
@@ -244,6 +246,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertIn("--encoding", args)
             self.assertIn("--extensions", args)
             self.assertEqual(args.count("--ignore"), 2)
+            ignore_values = [args[index + 1] for index, flag in enumerate(args[:-1]) if flag == "--ignore"]
+            self.assertEqual(ignore_values, ["tests/*", "*.log"])
 
     def test_repo_args_root_and_manual_flags_are_explicit_only(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -356,6 +360,82 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                 self.assertFalse(blocked["can_run_repo"])
                 self.assertEqual(blocked["banner_kind"], "blocked")
                 self.assertIn("safe diagnostic", blocked["banner_text"])
+
+    def test_repo_engine_args_pair_gitignore_bypass_with_untracked_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            settings = {
+                "source_kind": "folder",
+                "repo_handoff_dir": "riri-ai-handoff",
+                "repo_ignore_patterns": "",
+                "repo_include_untracked": True,
+                "repo_respect_gitignore": False,
+            }
+            args = build_repo_engine_args(folder, settings)
+            self.assertEqual(args.count("--include-untracked"), 1)
+            self.assertEqual(args.count("--no-gitignore"), 1)
+            self.assertNotIn("--ignore", args)
+
+            retry_args = build_repo_engine_args(
+                folder, settings,
+                retry_flags=("--include-untracked", "--include-untracked"),
+            )
+            self.assertEqual(retry_args.count("--include-untracked"), 1)
+            self.assertEqual(retry_args.count("--no-gitignore"), 1)
+
+            invalid = dict(settings, repo_include_untracked=False)
+            with self.assertRaisesRegex(ValueError, "Include untracked files"):
+                build_repo_engine_args(folder, invalid)
+            retry_opt_in = build_repo_engine_args(
+                folder, invalid, retry_flags=("--include-untracked",),
+            )
+            self.assertIn("--no-gitignore", retry_opt_in)
+
+    def test_repo_gitignore_controls_follow_repository_and_busy_widget_states(self) -> None:
+        controls = (
+            "repo_respect_gitignore_check",
+            "repo_include_untracked_check",
+            "repo_ignore_patterns_entry",
+        )
+        enabled = compute_widget_states(
+            source_kind="folder", repo_mode=True, subfolder_enabled=True,
+            strategy="max_budget", busy=False,
+        )
+        disabled = compute_widget_states(
+            source_kind="folder", repo_mode=False, subfolder_enabled=True,
+            strategy="max_budget", busy=False,
+        )
+        busy = compute_widget_states(
+            source_kind="folder", repo_mode=True, subfolder_enabled=True,
+            strategy="max_budget", busy=True,
+        )
+        for key in controls:
+            self.assertEqual(enabled[key], "normal", key)
+            self.assertEqual(disabled[key], "disabled", key)
+            self.assertEqual(busy[key], "disabled", key)
+
+    def test_repo_ignore_checkbox_coupling_is_fail_safe(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        dashboard = SimpleNamespace(
+            repo_respect_gitignore=Value(False),
+            repo_include_untracked=Value(False),
+            repo_ignore_warning=Value(""),
+            _apply_widget_states=lambda: None,
+        )
+        RiriDashboard._repo_ignore_options_changed(dashboard, "respect")
+        self.assertIs(dashboard.repo_include_untracked.get(), True)
+        self.assertIn("WARNING", dashboard.repo_ignore_warning.get())
+
+        dashboard.repo_include_untracked.set(False)
+        RiriDashboard._repo_ignore_options_changed(dashboard, "untracked")
+        self.assertIs(dashboard.repo_respect_gitignore.get(), True)
+        self.assertEqual(dashboard.repo_ignore_warning.get(), "")
 
     def test_repo_widget_lock_includes_force_and_restores_profile_controls(self) -> None:
         locked = compute_widget_states(
@@ -500,6 +580,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             force=Value(True),
             repo_mode=Value(True),
             repo_handoff_dir=Value("custom/handoff"),
+            repo_respect_gitignore=Value(False),
+            repo_include_untracked=Value(True),
+            repo_ignore_patterns=Value(""),
             _repo_detection={"repository_root": "/private/repo"},
             _repo_use_root=True,
             _last_published_handoff=Path("/private/repo/custom/handoff"),
@@ -508,6 +591,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         normalized = normalize_profile(captured, 1)
         self.assertTrue(normalized["repo_mode"])
         self.assertEqual(normalized["repo_handoff_dir"], "custom/handoff")
+        self.assertIs(normalized["repo_respect_gitignore"], False)
+        self.assertIs(normalized["repo_include_untracked"], True)
+        self.assertEqual(normalized["repo_ignore_patterns"], "")
         self.assertTrue(normalized["clean_to_recycle_bin"])
         for key in (
             "output", "create_gitignore", "extended_context", "force",
@@ -568,6 +654,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "context_lines": "0", "max_file_mb": "128", "encoding": "auto",
             "extensions": ".py", "ignore_patterns": "", "include_sensitive": False,
             "force": True, "repo_mode": True, "repo_handoff_dir": "custom/ai-handoff",
+            "repo_respect_gitignore": True, "repo_include_untracked": False,
+            "repo_ignore_patterns": "docs, tests, backups",
         }
         dashboard = SimpleNamespace(**{
             name: Value(value) for name, value in variables.items()
@@ -587,6 +675,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard._last_published_handoff = Path("/private/repo/custom/ai-handoff")
         dashboard._source_kind = "file"
         dashboard.status = Value("")
+        dashboard.repo_ignore_warning = Value("")
         dashboard._capture_profile = lambda: RiriDashboard._capture_profile(dashboard)
         dashboard._load_profile = lambda index: RiriDashboard._load_profile(dashboard, index)
         dashboard._update_default_output = lambda: None
@@ -596,6 +685,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard._update_source_indicator = lambda: None
         dashboard._update_source_controls = lambda: None
         dashboard._apply_widget_states = lambda: None
+        dashboard._repo_ignore_options_changed = lambda changed="": RiriDashboard._repo_ignore_options_changed(dashboard, changed)
         dashboard._render_repo_detection = lambda: None
         dashboard._log = lambda _message: None
 
@@ -651,6 +741,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         RiriDashboard._apply_default_preset(dashboard)
         self.assertFalse(dashboard.repo_mode.get())
         self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        self.assertIs(dashboard.repo_respect_gitignore.get(), True)
+        self.assertIs(dashboard.repo_include_untracked.get(), False)
+        self.assertEqual(dashboard.repo_ignore_patterns.get(), "docs, tests, backups")
         self.assertEqual(dashboard.profiles[0], saved_slot)
         self.assertFalse(dashboard._repo_use_root)
         self.assertIsNone(dashboard._last_published_handoff)

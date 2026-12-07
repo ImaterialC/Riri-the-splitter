@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -52,6 +53,7 @@ class RepositoryInventoryTests(unittest.TestCase):
             "all_extensions": False,
             "include_sensitive": False,
             "include_untracked": False,
+            "no_gitignore": False,
             "no_recursive": False,
             "ignore": [],
         }
@@ -1390,6 +1392,144 @@ class RepositoryInventoryTests(unittest.TestCase):
         # The root .git marker and cache/visible.py are counted; cache's
         # nested directory and file are never walked.
         self.assertLessEqual(plan["discovered_entries"], 3)
+
+
+    def test_gitignore_bypass_includes_ignored_files_but_keeps_guardrails(self):
+        root = self.base / "gitignore-bypass"
+        root.mkdir()
+        (root / ".gitignore").write_text("generated/local.py\n", encoding="utf-8")
+        generated = root / "generated"
+        generated.mkdir()
+        (generated / "local.py").write_text(
+            'secret = "synthetic_secret_token"\n', encoding="utf-8"
+        )
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "guide.py").write_text("documentation = True\n", encoding="utf-8")
+        (root / ".env").write_text("TOKEN=private\n", encoding="utf-8")
+        (root / "tracked.py").write_text("tracked = True\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        _root, scope = self.make_scope(root=root)
+
+        default = repo_inventory.build_repository_plan(scope, self.args(), engine_module=engine)
+        self.assertEqual(default["ignore_evaluation_mode"], "git_cli")
+        default_exclusions = {
+            item.get("path"): item.get("reason")
+            for item in default["exclusions"] if item.get("path")
+        }
+        self.assertEqual(default_exclusions.get("generated/local.py"), "git_ignored")
+
+        synthetic_pattern = re.compile(r"synthetic_secret_token")
+        with mock.patch.object(engine, "SECRET_PATTERNS", [synthetic_pattern]):
+            bypassed = repo_inventory.build_repository_plan(
+                scope,
+                self.args(
+                    no_gitignore=True,
+                    include_untracked=True,
+                    ignore=["docs"],
+                ),
+                engine_module=engine,
+            )
+
+        self.assertEqual(bypassed["ignore_evaluation_mode"], "git_cli_gitignore_bypassed")
+        self.assertIs(bypassed["gitignore_bypassed"], True)
+        self.assertEqual(bypassed["active_ignore_patterns"], ["docs"])
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in bypassed["selected_files"]
+        }
+        self.assertEqual(selected["generated/local.py"], "untracked")
+        self.assertEqual(selected["tracked.py"], "tracked")
+        self.assertNotIn(".env", selected)
+        self.assertFalse(any(path.startswith(".git/") for path in selected))
+        self.assertFalse(any(path.startswith("docs/") for path in selected))
+        self.assertTrue(any(
+            item["canonical_path"] == "generated/local.py"
+            and item["pattern_name"] == "secret_pattern_1"
+            for item in bypassed["secret_warnings"]
+        ))
+
+        with (root / ".gitignore").open("a", encoding="utf-8") as handle:
+            handle.write("riri-ai-handoff/\n")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            repo_inventory.build_repository_plan(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+                engine_module=engine,
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("handoff path is ignored", str(caught.exception))
+
+    def test_fallback_gitignore_bypass_keeps_handoff_visibility_fail_closed(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text("generated/local.py\n", encoding="utf-8")
+        generated = root / "generated"
+        generated.mkdir()
+        (generated / "local.py").write_text("ignored = True\n", encoding="utf-8")
+
+        plan = self.build_fallback(
+            scope,
+            self.args(no_gitignore=True, include_untracked=True),
+        )
+        self.assertEqual(plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
+        self.assertIs(plan["gitignore_bypassed"], True)
+
+        manual_root, manual_scope = self.make_scope(
+            root=self.base / "manual-project", git=False,
+        )
+        (manual_root / ".gitignore").write_text("generated/manual.py\n", encoding="utf-8")
+        (manual_root / "generated").mkdir()
+        (manual_root / "generated" / "manual.py").write_text("manual = True\n", encoding="utf-8")
+        manual_plan = repo_inventory.build_repository_plan(
+            manual_scope,
+            self.args(no_gitignore=True, include_untracked=True),
+            engine_module=engine,
+        )
+        self.assertEqual(manual_plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
+        self.assertIs(manual_plan["gitignore_bypassed"], True)
+        self.assertIn(
+            "generated/manual.py",
+            {item["canonical_path"] for item in manual_plan["selected_files"]},
+        )
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in plan["selected_files"]
+        }
+        self.assertEqual(selected["generated/local.py"], "tracked_unknown")
+
+        with (root / ".gitignore").open("a", encoding="utf-8") as handle:
+            handle.write("riri-ai-handoff/\n")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("handoff path is ignored", str(caught.exception))
+
+        (root / ".gitignore").write_text("[unterminated\n", encoding="utf-8")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn(".gitignore", str(caught.exception))
+
+    def test_ignore_negation_is_rejected_and_bypass_requires_untracked_opt_in(self):
+        root, scope = self.make_scope(git=False)
+        (root / "keep.py").write_text("keep = True\n", encoding="utf-8")
+        for pattern in ("!keep.py", "  !keep.py"):
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                    self.build_fallback(scope, self.args(ignore=[pattern]))
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertIn("! negation", str(caught.exception))
+
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope, self.args(no_gitignore=True))
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("--include-untracked", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -1207,8 +1207,9 @@ def _walk_inventory(
         str(value).casefold()
         for value in getattr(engine_module, "DEFAULT_IGNORED_DIRS", set())
     }
+    no_gitignore = getattr(args, "no_gitignore", False) is True
     rules_for_dir: dict[Path, list[IgnoreRule]] = {}
-    if fallback:
+    if fallback and not no_gitignore:
         rules_for_dir[scan_scope] = list(initial_rules or [])
 
     directories: list[Path] = [scan_scope]
@@ -1248,8 +1249,8 @@ def _walk_inventory(
     ):
         deadline.check()
         current_path = Path(current)
-        current_rules = rules_for_dir.get(current_path) if fallback else []
-        if fallback and current_rules is None:
+        current_rules = rules_for_dir.get(current_path) if fallback and not no_gitignore else []
+        if fallback and not no_gitignore and current_rules is None:
             dirnames[:] = []
             continue
         depth = len(current_path.relative_to(scan_scope).parts)
@@ -1257,7 +1258,7 @@ def _walk_inventory(
         filenames.sort(key=lambda name: (name.casefold(), name))
         kept: list[str] = []
         ignored_dirs_for_parent: dict[str, str] = {}
-        if git_context is not None and dirnames:
+        if git_context is not None and not no_gitignore and dirnames:
             # Ask Git about this directory's immediate children before os.walk
             # descends. This keeps ignored trees out of the discovery budget
             # while still allowing ignored parents that contain tracked files.
@@ -1359,7 +1360,7 @@ def _walk_inventory(
                 add_rollup(child, "recursive_scan_disabled")
                 continue
 
-            if git_context is not None:
+            if git_context is not None and not no_gitignore:
                 provenance = ignored_dirs_for_parent.get(child_rel)
                 if provenance:
                     tracked_prefix = child_rel.rstrip("/") + "/"
@@ -1373,7 +1374,7 @@ def _walk_inventory(
                     git_ignored_directories[child_rel] = provenance
 
             child_rules = list(current_rules or [])
-            if fallback:
+            if fallback and not no_gitignore:
                 ignored, _provenance = _is_ignored(
                     child_rel, True, child_rules, fallback_case_sensitive
                 )
@@ -1442,7 +1443,7 @@ def _walk_inventory(
                 if scan_rel and relative.startswith(scan_rel.rstrip("/") + "/")
                 else relative
             )
-            if fallback:
+            if fallback and not no_gitignore:
                 ignored, provenance = _is_ignored(
                     relative, False, current_rules or [], fallback_case_sensitive
                 )
@@ -1891,6 +1892,23 @@ def build_repository_plan(
         from . import engine as engine_module
 
     deadline = _Deadline(deadline_seconds)
+    no_gitignore = getattr(args, "no_gitignore", False) is True
+    include_untracked = getattr(args, "include_untracked", False) is True
+    if no_gitignore and not include_untracked:
+        raise RepositoryInventoryError(
+            "--no-gitignore requires --include-untracked; files excluded by .gitignore "
+            "are untracked in Git and require explicit --include-untracked opt-in.",
+            2,
+        )
+    user_patterns = [
+        str(value) for value in (getattr(args, "ignore", None) or []) if str(value)
+    ]
+    if any(pattern.lstrip().startswith("!") for pattern in user_patterns):
+        raise RepositoryInventoryError(
+            "--ignore supports exclusion globs and folder names only; "
+            ".gitignore-style ! negation is not supported.",
+            2,
+        )
     try:
         root_input = Path(scope.repository_root)
         scan_input = Path(scope.scan_scope)
@@ -1912,7 +1930,15 @@ def build_repository_plan(
     except (OSError, ValueError, RuntimeError, _GitOperationalError) as exc:
         raise RepositoryInventoryError(f"Unsafe Repository Mode scope: {exc}", 2) from exc
 
-    ignore_mode = "manual_non_git" if not getattr(scope, "is_git_repo", False) else "fallback_subset_global_unknown"
+    ignore_mode = (
+        "fallback_gitignore_bypassed"
+        if no_gitignore
+        else (
+            "manual_non_git"
+            if not getattr(scope, "is_git_repo", False)
+            else "fallback_subset_global_unknown"
+        )
+    )
     git_context: Optional[_GitContext] = None
     validated_git_dir: Optional[Path] = None
     tracked_paths: set[str] = set()
@@ -1939,7 +1965,7 @@ def build_repository_plan(
                 tracked_paths, invalid_git_paths = _git_tracked_paths(
                     git_context, scope, deadline
                 )
-                ignore_mode = "git_cli"
+                ignore_mode = "git_cli_gitignore_bypassed" if no_gitignore else "git_cli"
         except _DubiousOwnershipError as exc:
             raise RepositoryInventoryError(str(exc), 2) from exc
         except RepositoryInventoryError:
@@ -1949,7 +1975,10 @@ def build_repository_plan(
             git_context = None
             tracked_paths = set()
             invalid_git_paths = 0
-            ignore_mode = "fallback_subset_global_unknown"
+            ignore_mode = (
+                "fallback_gitignore_bypassed"
+                if no_gitignore else "fallback_subset_global_unknown"
+            )
 
     if git_context is not None:
         try:
@@ -1962,14 +1991,17 @@ def build_repository_plan(
                 git_context=git_context,
                 tracked_paths=tracked_paths,
             )
-            ignored_files, ignored_files_directories, bad_count = _git_ignore_candidates(
-                git_context,
-                walk["files"],
-                [],
-                tracked_paths,
-                scope,
-                deadline,
-            )
+            if no_gitignore:
+                ignored_files, ignored_files_directories, bad_count = {}, {}, 0
+            else:
+                ignored_files, ignored_files_directories, bad_count = _git_ignore_candidates(
+                    git_context,
+                    walk["files"],
+                    [],
+                    tracked_paths,
+                    scope,
+                    deadline,
+                )
             ignored_directories = dict(walk["git_ignored_directories"])
             ignored_directories.update(ignored_files_directories)
             invalid_git_paths += bad_count + int(walk["git_invalid_paths"])
@@ -1985,7 +2017,10 @@ def build_repository_plan(
             ignored_files = {}
             ignored_directories = {}
             invalid_git_paths = 0
-            ignore_mode = "fallback_subset_global_unknown"
+            ignore_mode = (
+                "fallback_gitignore_bypassed"
+                if no_gitignore else "fallback_subset_global_unknown"
+            )
     else:
         walk = None
 
@@ -2078,14 +2113,14 @@ def build_repository_plan(
             if item.canonical_path in tracked_paths:
                 tracking_status = "tracked"
             else:
-                if item.canonical_path in ignored_files:
+                if not no_gitignore and item.canonical_path in ignored_files:
                     exclusions.append({
                         "path": item.canonical_path,
                         "reason": "git_ignored",
                         "rule": ignored_files[item.canonical_path],
                     })
                     continue
-                if any(
+                if not no_gitignore and any(
                     item.canonical_path == prefix.rstrip("/")
                     or item.canonical_path.startswith(prefix.rstrip("/") + "/")
                     for prefix in ignored_dir_prefixes
@@ -2103,7 +2138,7 @@ def build_repository_plan(
                     })
                     continue
                 tracking_status = "untracked"
-        elif ignore_mode == "fallback_subset_global_unknown":
+        elif ignore_mode in {"fallback_subset_global_unknown", "fallback_gitignore_bypassed"}:
             tracking_status = "tracked_unknown"
         else:
             tracking_status = "manual_non_git"
@@ -2200,6 +2235,16 @@ def build_repository_plan(
                     deadline,
                     MAX_SECRET_PER_RUN - len(secret_warnings),
                 ))
+        elif no_gitignore and tracking_status != "tracked":
+            if len(secret_warnings) < MAX_SECRET_PER_RUN:
+                secret_warnings.extend(_secret_findings(
+                    item,
+                    measured["encoding"],
+                    measured["bom"],
+                    secret_patterns,
+                    deadline,
+                    MAX_SECRET_PER_RUN - len(secret_warnings),
+                ))
 
         selected_files.append({
             "canonical_path": item.canonical_path,
@@ -2249,6 +2294,8 @@ def build_repository_plan(
         "scan_scope_rel": _repo_rel(scan_scope, root),
         "handoff_rel": _repo_rel(handoff_root, root),
         "ignore_evaluation_mode": ignore_mode,
+        "gitignore_bypassed": bool(no_gitignore),
+        "active_ignore_patterns": list(user_patterns),
         "inventory_complete": bool(walk["inventory_complete"]),
         "truncation_reasons": sorted(set(walk["truncation_reasons"])),
         "discovered_entries": int(walk["discovered_entries"]),

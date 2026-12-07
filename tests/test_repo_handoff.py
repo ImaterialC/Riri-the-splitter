@@ -649,6 +649,49 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             self.assertFalse(any(path.name.startswith(".riri-handoff-stage-") for path in root.iterdir()))
 
 
+
+    def test_gitignore_bypass_and_active_ignore_patterns_are_published_and_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            (root / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+            (root / "ignored.py").write_text("local = True\n", encoding="utf-8")
+            (root / "kept.py").write_text("kept = True\n", encoding="utf-8")
+            for name in ("docs", "tests", "backups"):
+                directory = root / name
+                directory.mkdir()
+                (directory / "excluded.py").write_text("excluded = True\n", encoding="utf-8")
+
+            code, output, handoff = self._generate(
+                root,
+                extra_args=(
+                    "--no-gitignore",
+                    "--ignore", "docs",
+                    "--ignore", "tests",
+                    "--ignore", "backups",
+                ),
+            )
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            self.assertIs(manifest["gitignore_bypassed"], True)
+            self.assertEqual(
+                manifest["active_ignore_patterns"],
+                ["docs", "tests", "backups"],
+            )
+            records = {item["canonical_path"] for item in manifest["files"]}
+            self.assertIn("ignored.py", records)
+            for name in ("docs", "tests", "backups"):
+                self.assertFalse(any(path.startswith(name + "/") for path in records))
+
+            overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
+            self.assertIn("- Ignore patterns: docs, tests, backups", overview)
+            self.assertIn(
+                "> **Warning:** .gitignore rules were explicitly bypassed for source scanning; review all included files carefully before committing.",
+                overview,
+            )
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+
+
 class RepositoryHandoffDispatchTests(RepositoryHandoffTestSupport):
     def test_stale_verify_reports_raw_lf_modified_and_missing_states_and_clean_refuses_edits(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

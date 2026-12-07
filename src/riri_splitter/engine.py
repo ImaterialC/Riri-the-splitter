@@ -3594,6 +3594,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     repo_only_flags = (
         ("--repo-handoff-dir", getattr(args, "repo_handoff_dir", None) is not None),
         ("--include-untracked", getattr(args, "include_untracked", False) is True),
+        ("--no-gitignore", getattr(args, "no_gitignore", False) is True),
         ("--use-repo-root", getattr(args, "use_repo_root", False) is True),
         ("--manual-repo-root", getattr(args, "manual_repo_root", False) is True),
         ("--confirm-broad-run", getattr(args, "confirm_broad_run", False) is True),
@@ -3609,6 +3610,17 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             )
             return 2
         return None
+
+    if (
+        getattr(args, "no_gitignore", False) is True
+        and getattr(args, "include_untracked", False) is not True
+    ):
+        _emit(
+            "--no-gitignore requires --include-untracked; files excluded by .gitignore "
+            "are untracked in Git and require explicit --include-untracked opt-in.",
+            "ERROR",
+        )
+        return 2
 
     incompatible = (
         ("--create-gitignore", getattr(args, "create_gitignore", False)),
@@ -5636,7 +5648,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--create-gitignore", action="store_true", help="Create a .gitignore for generated *_part/ folders (and legacy *.parts/); never overwrite an existing file")
     sp.add_argument("--repo-mode", action="store_true", default=False, help="Enable the fail-closed Repository Mode scope preflight")
     sp.add_argument("--repo-handoff-dir", default=None, help="Repository-relative handoff directory (Repository Mode only)")
-    sp.add_argument("--include-untracked", action="store_true", default=False, help="Allow untracked inputs in Repository Mode (reserved for later generation gates)")
+    sp.add_argument("--include-untracked", action="store_true", default=False, help="Allow untracked inputs in Repository Mode")
+    sp.add_argument("--no-gitignore", action="store_true", default=False, help="Bypass source .gitignore rules in Repository Mode (requires --include-untracked)")
     sp.add_argument("--use-repo-root", action="store_true", default=False, help="Explicitly promote a nested selection to the Git repository root")
     sp.add_argument("--manual-repo-root", action="store_true", default=False, help="Explicitly allow a non-Git directory as the Repository Mode project root")
     sp.add_argument("--confirm-broad-run", action="store_true", default=False, help="Confirm a Repository Mode run above the broad-run safety thresholds")

@@ -99,11 +99,24 @@ def build_repo_engine_args(
     extensions = str(settings.get("extensions", "") or "").strip()
     if extensions:
         args.extend(["--extensions", extensions])
-    ignore_text = str(settings.get("ignore_patterns", "") or "")
+    ignore_text = str(settings.get("repo_ignore_patterns", "") or "")
     for pattern in (item.strip() for item in ignore_text.split(",") if item.strip()):
         args.extend(["--ignore", pattern])
     if settings.get("include_sensitive") is True:
         args.append("--include-sensitive")
+    include_untracked = (
+        settings.get("repo_include_untracked") is True
+        or "--include-untracked" in retry_flags
+    )
+    bypass_gitignore = settings.get("repo_respect_gitignore") is False
+    if bypass_gitignore and not include_untracked:
+        raise ValueError(
+            "Bypassing .gitignore requires Include untracked files to be enabled."
+        )
+    if settings.get("repo_include_untracked") is True:
+        args.append("--include-untracked")
+    if bypass_gitignore:
+        args.append("--no-gitignore")
     if use_repo_root:
         args.append("--use-repo-root")
     if manual_repo_root:
@@ -111,7 +124,7 @@ def build_repo_engine_args(
     if dry_run:
         args.append("--dry-run")
 
-    seen: set[str] = set()
+    seen: set[str] = set(args)
     for flag in retry_flags:
         if not isinstance(flag, str) or flag not in _REPO_RETRY_FLAGS:
             raise ValueError(f"Unsupported Repository Mode retry flag: {flag}")
@@ -405,6 +418,9 @@ def compute_widget_states(
         "group_parts_check": "normal",
         "force_check": "normal",
         "repo_handoff_dir_entry": "normal" if repo_mode else "disabled",
+        "repo_respect_gitignore_check": "normal" if repo_mode else "disabled",
+        "repo_include_untracked_check": "normal" if repo_mode else "disabled",
+        "repo_ignore_patterns_entry": "normal" if repo_mode else "disabled",
         "repo_mode_check": "normal",
         "include_subfolders_check": "normal" if folder_controls else "disabled",
         "filter_extensions_check": "normal" if folder_controls else "disabled",
@@ -641,6 +657,9 @@ class RiriDashboard:
         self.force = tk.BooleanVar()
         self.repo_mode = tk.BooleanVar(value=False)
         self.repo_handoff_dir = tk.StringVar(value="riri-ai-handoff")
+        self.repo_respect_gitignore = tk.BooleanVar(value=True)
+        self.repo_include_untracked = tk.BooleanVar(value=False)
+        self.repo_ignore_patterns = tk.StringVar(value="docs, tests, backups")
         self._repo_detection: dict[str, Any] | None = None
         self._repo_view: dict[str, Any] = {}
         self._repo_use_root = False
@@ -920,7 +939,7 @@ class RiriDashboard:
 
         split = ttk.Frame(settings, padding=4)
         options = ttk.Frame(settings, padding=4)
-        repository = ttk.Frame(settings, padding=4)
+        repository = ttk.Frame(settings, padding=2)
         self.split_panel = split
         self.options_panel = options
         self.repo_settings_tab = repository
@@ -932,24 +951,53 @@ class RiriDashboard:
 
         repository.columnconfigure(1, weight=1)
         ttk.Label(repository, text="Handoff folder").grid(
-            row=0, column=0, sticky="w", padx=(0, 8), pady=2,
+            row=0, column=0, sticky="w", padx=(0, 8), pady=0,
         )
         self.repo_handoff_dir_entry = ttk.Entry(
             repository, textvariable=self.repo_handoff_dir, width=36,
         )
-        self.repo_handoff_dir_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        self.repo_handoff_dir_entry.grid(row=0, column=1, sticky="ew", pady=0)
         self._tip(
             self.repo_handoff_dir_entry,
             "Repository-relative destination for the generated handoff. Unsafe paths are rejected during background scope validation.",
         )
+        ttk.Label(repository, text="Ignore folders").grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=0,
+        )
+        self.repo_ignore_patterns_entry = ttk.Entry(
+            repository, textvariable=self.repo_ignore_patterns, width=36,
+        )
+        self.repo_ignore_patterns_entry.grid(row=1, column=1, sticky="ew", pady=0)
+        self._tip(
+            self.repo_ignore_patterns_entry,
+            "Comma-separated folders or globs fully excluded from the Repository Mode handoff. Optional examples: archive, logs, tmp, fixtures, snapshots. Clear the field to disable these exclusions.",
+        )
+        self.repo_ignore_options_row = ttk.Frame(repository)
+        self.repo_ignore_options_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=0)
+        self.repo_respect_gitignore_check = ttk.Checkbutton(
+            self.repo_ignore_options_row, text="Respect .gitignore",
+            variable=self.repo_respect_gitignore,
+            command=lambda: self._repo_ignore_options_changed("respect"),
+        )
+        self.repo_respect_gitignore_check.pack(side="left", padx=(0, 12))
+        self.repo_include_untracked_check = ttk.Checkbutton(
+            self.repo_ignore_options_row, text="Include untracked files",
+            variable=self.repo_include_untracked,
+            command=lambda: self._repo_ignore_options_changed("untracked"),
+        )
+        self.repo_include_untracked_check.pack(side="left")
+        self.repo_ignore_warning = tk.StringVar(value="")
+        self.repo_ignore_warning_label = ttk.Label(
+            repository, textvariable=self.repo_ignore_warning, wraplength=680,
+            justify="left", foreground="#9a6700",
+        )
+        self.repo_ignore_warning_label.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 1))
         self.repo_banner = tk.StringVar(value="Repository detection runs for folder sources.")
         self.repo_banner_label = ttk.Label(
-            repository, textvariable=self.repo_banner, wraplength=690,
+            repository, textvariable=self.repo_banner, wraplength=680,
             justify="left", foreground="#555555",
         )
-        self.repo_banner_label.grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(4, 6),
-        )
+        self.repo_banner_label.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(1, 2))
         self.repo_repository_root = tk.StringVar(value="—")
         self.repo_scan_scope = tk.StringVar(value="—")
         self.repo_handoff_root = tk.StringVar(value="—")
@@ -957,7 +1005,7 @@ class RiriDashboard:
             ("Repository root", self.repo_repository_root),
             ("Scan scope", self.repo_scan_scope),
             ("Handoff root", self.repo_handoff_root),
-        ), start=2):
+        ), start=5):
             ttk.Label(repository, text=label).grid(
                 row=row, column=0, sticky="nw", padx=(0, 8), pady=2,
             )
@@ -974,7 +1022,7 @@ class RiriDashboard:
             repository, text="Use repository root", command=self._use_repository_root,
         )
         self.repo_use_root_button.grid(
-            row=5, column=0, sticky="w", pady=(5, 0),
+            row=8, column=0, sticky="w", pady=(1, 0),
         )
         self.repo_use_root_button.configure(state="disabled")
         repository.bind(
@@ -1354,6 +1402,10 @@ class RiriDashboard:
         self.force.set(profile["force"])
         self.repo_mode.set(profile.get("repo_mode") is True)
         self.repo_handoff_dir.set(str(profile.get("repo_handoff_dir") or "riri-ai-handoff"))
+        self.repo_respect_gitignore.set(profile.get("repo_respect_gitignore") is not False)
+        self.repo_include_untracked.set(profile.get("repo_include_untracked") is True)
+        self.repo_ignore_patterns.set(str(profile.get("repo_ignore_patterns", "docs, tests, backups")))
+        self._repo_ignore_options_changed()
         self._repo_detection = None
         self._repo_view = {}
         self._repo_use_root = False
@@ -1401,6 +1453,9 @@ class RiriDashboard:
             "force": bool(self.force.get()),
             "repo_mode": bool(self.repo_mode.get()),
             "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
+            "repo_respect_gitignore": bool(self.repo_respect_gitignore.get()),
+            "repo_include_untracked": bool(self.repo_include_untracked.get()),
+            "repo_ignore_patterns": self.repo_ignore_patterns.get().strip(),
         }
 
     def _update_profile_buttons(self) -> None:
@@ -1611,6 +1666,9 @@ class RiriDashboard:
             "group_parts_check": getattr(self, "group_parts_check", None),
             "force_check": getattr(self, "force_check", None),
             "repo_handoff_dir_entry": getattr(self, "repo_handoff_dir_entry", None),
+            "repo_respect_gitignore_check": getattr(self, "repo_respect_gitignore_check", None),
+            "repo_include_untracked_check": getattr(self, "repo_include_untracked_check", None),
+            "repo_ignore_patterns_entry": getattr(self, "repo_ignore_patterns_entry", None),
             "repo_mode_check": getattr(self, "repo_mode_check", None),
             "include_subfolders_check": getattr(self, "include_subfolders_check", None),
             "filter_extensions_check": getattr(self, "filter_extensions_check", None),
@@ -1629,6 +1687,25 @@ class RiriDashboard:
                 bool(self.repo_mode.get()) and bool(self._repo_view.get("can_run_repo"))
             )
             self.open_generated_button.configure(state="normal" if can_open else "disabled")
+
+    def _repo_ignore_options_changed(self, changed: str = "") -> None:
+        """Keep the .gitignore bypass coupled to explicit untracked opt-in."""
+        respect = self.repo_respect_gitignore.get() is True
+        include = self.repo_include_untracked.get() is True
+        if changed == "respect" and not respect:
+            self.repo_include_untracked.set(True)
+            include = True
+        elif changed == "untracked" and not include and not respect:
+            self.repo_respect_gitignore.set(True)
+            respect = True
+        elif not respect and not include:
+            self.repo_include_untracked.set(True)
+            include = True
+        self.repo_ignore_warning.set(
+            "WARNING: .gitignore rules will be bypassed; untracked and ignored local files may be scanned. Review every included file before committing."
+            if not respect and include else ""
+        )
+        self._apply_widget_states()
 
     def _repo_mode_changed(self) -> None:
         settings_notebook = getattr(self, "settings_notebook", None)
@@ -1935,6 +2012,9 @@ class RiriDashboard:
             "output_base": output_base,
             "repo_mode": repo_mode,
             "repo_handoff_dir": self.repo_handoff_dir.get().strip() or "riri-ai-handoff",
+            "repo_respect_gitignore": bool(self.repo_respect_gitignore.get()),
+            "repo_include_untracked": bool(self.repo_include_untracked.get()),
+            "repo_ignore_patterns": self.repo_ignore_patterns.get().strip(),
             "strategy": strategy,
             "target_parts": integer("Exact part count", self.target_parts.get(), 2),
             "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),

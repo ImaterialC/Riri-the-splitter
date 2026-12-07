@@ -8,7 +8,10 @@ from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from riri_splitter.profiles import DEFAULT_PROFILE, load_store, make_default_preset, normalize_profile, save_store
+from riri_splitter.profiles import (
+    DEFAULT_PROFILE, DEFAULT_REPO_IGNORE_PATTERNS, load_store,
+    make_default_preset, normalize_profile, save_store,
+)
 
 
 class ProfileOutputPreferenceTests(unittest.TestCase):
@@ -219,6 +222,78 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             save_store({"active_profile": 0, "profiles": [profile]}, store)
             loaded = load_store(store)
             self.assertIs(loaded["profiles"][0]["clean_to_recycle_bin"], False)
+
+    def test_repository_ignore_preferences_are_fail_safe_and_clearable(self) -> None:
+        self.assertEqual(DEFAULT_REPO_IGNORE_PATTERNS, "docs, tests, backups")
+        self.assertEqual(DEFAULT_PROFILE["repo_ignore_patterns"], DEFAULT_REPO_IGNORE_PATTERNS)
+
+        legacy = normalize_profile({"repo_mode": True}, 1)
+        self.assertIs(legacy["repo_respect_gitignore"], True)
+        self.assertIs(legacy["repo_include_untracked"], False)
+        self.assertEqual(legacy["repo_ignore_patterns"], DEFAULT_REPO_IGNORE_PATTERNS)
+
+        for invalid in (None, "false", 0):
+            with self.subTest(repo_respect_gitignore=invalid):
+                self.assertIs(
+                    normalize_profile({"repo_respect_gitignore": invalid}, 1)["repo_respect_gitignore"],
+                    True,
+                )
+        self.assertIs(
+            normalize_profile({"repo_respect_gitignore": False}, 1)["repo_respect_gitignore"],
+            False,
+        )
+        for invalid in ("true", 1, None):
+            with self.subTest(repo_include_untracked=invalid):
+                self.assertIs(
+                    normalize_profile({"repo_include_untracked": invalid}, 1)["repo_include_untracked"],
+                    False,
+                )
+        self.assertIs(
+            normalize_profile({"repo_include_untracked": True}, 1)["repo_include_untracked"],
+            True,
+        )
+
+        self.assertEqual(
+            normalize_profile({"repo_ignore_patterns": "  archive, tmp  "}, 1)["repo_ignore_patterns"],
+            "archive, tmp",
+        )
+        self.assertEqual(
+            normalize_profile({"repo_ignore_patterns": "   "}, 1)["repo_ignore_patterns"],
+            "",
+        )
+        for invalid in (None, 123, []):
+            with self.subTest(repo_ignore_patterns=invalid):
+                self.assertEqual(
+                    normalize_profile({"repo_ignore_patterns": invalid}, 1)["repo_ignore_patterns"],
+                    DEFAULT_REPO_IGNORE_PATTERNS,
+                )
+
+        with tempfile.TemporaryDirectory() as folder:
+            store_path = Path(folder) / "profiles.json"
+            save_store({
+                "active_profile": 0,
+                "profiles": [{"name": "Cleared", "repo_ignore_patterns": ""}],
+            }, store_path)
+            loaded = load_store(store_path)
+            self.assertEqual(loaded["profiles"][0]["repo_ignore_patterns"], "")
+
+    def test_default_preset_resets_repository_ignore_preferences_without_mutating_saved_slots(self) -> None:
+        saved_profiles = [
+            normalize_profile({
+                "name": "Saved",
+                "repo_respect_gitignore": False,
+                "repo_include_untracked": True,
+                "repo_ignore_patterns": "",
+                "max_lines": 777,
+            }, 1)
+        ]
+        before = [dict(profile) for profile in saved_profiles]
+        preset = make_default_preset(source="project", name="Temporary")
+        self.assertIs(preset["repo_respect_gitignore"], True)
+        self.assertIs(preset["repo_include_untracked"], False)
+        self.assertEqual(preset["repo_ignore_patterns"], DEFAULT_REPO_IGNORE_PATTERNS)
+        self.assertEqual(saved_profiles, before)
+
 
 if __name__ == "__main__":
     unittest.main()

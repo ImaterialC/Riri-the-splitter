@@ -638,11 +638,17 @@ def _overview(
         f"- Scan scope: {_markdown_cell(scan_scope_rel, engine_module, root)}",
         f"- Handoff: {_markdown_cell(handoff_rel, engine_module, root)}",
         f"- Ignore evaluation: {_markdown_cell(plan.get('ignore_evaluation_mode', 'unknown'), engine_module, root)}",
+        f"- Ignore patterns: {_markdown_cell(', '.join(str(item) for item in (plan.get('active_ignore_patterns', []) or [])) or 'none', engine_module, root)}",
         f"- Git HEAD: {_markdown_cell(git_head_sha or 'unavailable', engine_module, root)}",
         f"- Inventory complete: {str(bool(plan.get('inventory_complete'))).lower()}",
         f"- Mapped hashes complete: {str(mapped_hashes_complete).lower()}",
         f"- Selected files: {len(records)}; split files: {len(split_rows)}",
     ]
+    if bool(plan.get("gitignore_bypassed")):
+        header.extend([
+            "",
+            "> **Warning:** .gitignore rules were explicitly bypassed for source scanning; review all included files carefully before committing.",
+        ])
     if not mapped_hashes_complete:
         header.extend([
             "",
@@ -956,6 +962,8 @@ def _build_stage(
         "scan_scope_rel": str(plan.get("scan_scope_rel", ".")),
         "handoff_rel": str(plan.get("handoff_rel", "")),
         "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
+        "gitignore_bypassed": bool(plan.get("gitignore_bypassed", False)),
+        "active_ignore_patterns": list(plan.get("active_ignore_patterns", []) or []),
         "inventory_complete": bool(plan.get("inventory_complete")),
         "mapped_hashes_complete": bool(mapped_hashes_complete),
         "truncation_reasons": sorted(set(reasons)),
