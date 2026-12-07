@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,10 +13,13 @@ from riri_splitter.dnd import single_drop_path
 from riri_splitter.gui import (
     RiriDashboard,
     _centered_window_origin,
+    build_clean_engine_args,
     build_repo_engine_args,
     classify_repo_detection,
     compute_widget_states,
+    parse_clean_protocol_line,
     parse_repo_protocol_line,
+    format_clean_confirmation_text,
     plan_to_estimate_view,
     repo_exit3_route,
     repo_process_completion_route,
@@ -478,6 +483,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             extended_context=Value(True),
             group_multi_file_parts=Value(False),
             create_gitignore=Value(True),
+            clean_to_recycle_bin=Value(True),
             strategy=Value("max_budget"),
             target_parts=Value("4"),
             max_lines=Value("600"),
@@ -502,9 +508,10 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         normalized = normalize_profile(captured, 1)
         self.assertTrue(normalized["repo_mode"])
         self.assertEqual(normalized["repo_handoff_dir"], "custom/handoff")
+        self.assertTrue(normalized["clean_to_recycle_bin"])
         for key in (
             "output", "create_gitignore", "extended_context", "force",
-            "output_is_auto", "group_multi_file_parts",
+            "output_is_auto", "group_multi_file_parts", "clean_to_recycle_bin",
         ):
             self.assertEqual(normalized[key], captured[key], key)
         self.assertFalse({"repository_root", "scan_scope", "handoff_root", "repo_use_root"} & set(captured))
@@ -554,6 +561,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "output_subfolder_enabled": True, "include_subfolders": True,
             "filter_extensions": True, "extended_context": True,
             "group_multi_file_parts": True, "create_gitignore": True,
+            "clean_to_recycle_bin": True,
             "strategy": "max_budget", "target_parts": "4",
             "max_lines": "600", "max_bytes_kb": "64", "max_tokens": "9000",
             "threshold_lines": "300", "threshold_bytes_kb": "32",
@@ -660,6 +668,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         default = make_default_preset(source="project-link", name="Temporary")
         self.assertFalse(default["repo_mode"])
         self.assertEqual(default["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertTrue(default["clean_to_recycle_bin"])
         self.assertEqual(saved_profiles, saved_before)
         self.assertFalse({"repository_root", "scan_scope", "handoff_root"} & set(default))
 
@@ -677,6 +686,246 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertEqual(Path(dropped), link)
             self.assertEqual(normalize_path_text(str(link)), str(link))
             self.assertTrue(Path(dropped).is_symlink())
+
+
+
+    def test_clean_helpers_parse_build_and_format_without_tk(self) -> None:
+        plan = {
+            "schema_version": 1,
+            "mode": "normal",
+            "status": "ready",
+            "delete_mode": "recycle_bin",
+            "target_root": "C:/Reference/Splitter",
+            "will_remove_subfolder": True,
+            "targets": [f"part_{index}.py" for index in range(17)],
+            "preserved": [{"path": "notes.txt", "reason": "User file"}],
+            "message": "Review the targets.",
+        }
+        line = "[2026-12-07 10:00:00] [CLEAN] CleanPlan: " + json.dumps(plan)
+        self.assertEqual(parse_clean_protocol_line(line), plan)
+        self.assertIsNone(parse_clean_protocol_line(line.replace("[CLEAN]", "[INFO]")))
+        self.assertIsNone(
+            parse_clean_protocol_line(
+                "[time] [CLEAN] CleanPlan: " + json.dumps({**plan, "schema_version": True})
+            )
+        )
+        self.assertIsNone(
+            parse_clean_protocol_line(
+                "[time] [CLEAN] CleanPlan: " + json.dumps({**plan, "targets": ["", 7]})
+            )
+        )
+
+        self.assertEqual(
+            build_clean_engine_args(
+                "C:/Reference/Splitter",
+                recycle_bin=True,
+                dry_run=True,
+                output_base="C:/Reference",
+            ),
+            [
+                "clean", os.path.normpath("C:/Reference/Splitter"), "--recycle-bin",
+                "--output-base", os.path.normpath("C:/Reference"), "--dry-run",
+            ],
+        )
+        self.assertEqual(
+            build_clean_engine_args("C:/Reference/Splitter", recycle_bin=False, yes=True),
+            ["clean", os.path.normpath("C:/Reference/Splitter"), "--permanent-delete", "--yes"],
+        )
+        with self.assertRaises(ValueError):
+            build_clean_engine_args(" ", recycle_bin=True)
+
+        formatted = format_clean_confirmation_text(plan)
+        self.assertIn("Move to Recycle Bin", formatted)
+        self.assertIn("Will remove the Use subfolder itself: Yes", formatted)
+        self.assertIn("part_14.py", formatted)
+        self.assertIn("... and 2 more", formatted)
+        self.assertIn("notes.txt: User file", formatted)
+
+    def test_clean_preview_shows_modals_for_exit_codes_and_nothing_to_clean(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        for code in (1, 2, 3):
+            dashboard = SimpleNamespace(
+                pending_clean={"token": 4, "raw": "src", "repo_mode": False},
+                source=Value("src"),
+                _source_probe_token=4,
+                repo_mode=Value(False),
+                status=Value(""),
+            )
+            with self.subTest(code=code):
+                with mock.patch("riri_splitter.gui.messagebox.showerror") as show:
+                    RiriDashboard._show_clean_preview(dashboard, "clean_preview", code, None)
+                show.assert_called_once()
+
+        plan = {
+            "schema_version": 1,
+            "mode": "normal",
+            "status": "nothing_to_clean",
+            "delete_mode": "permanent",
+            "target_root": "C:/Reference/Splitter",
+            "will_remove_subfolder": False,
+            "targets": [],
+            "preserved": [{"path": "notes.txt", "reason": "User data"}],
+            "message": "Nothing eligible remains.",
+        }
+        dashboard = SimpleNamespace(
+            pending_clean={"token": 4, "raw": "src", "repo_mode": False},
+            source=Value("src"),
+            _source_probe_token=4,
+            repo_mode=Value(False),
+            status=Value(""),
+        )
+        with unittest.mock.patch("riri_splitter.gui.messagebox.showinfo") as show:
+            RiriDashboard._show_clean_preview(dashboard, "clean_preview", 0, plan)
+        show.assert_called_once()
+        self.assertIn("notes.txt", show.call_args.args[1])
+
+    def test_clean_checkbox_is_bound_in_options_and_not_disabled_by_mode(self) -> None:
+        gui_path = Path(__file__).resolve().parents[1] / "src" / "riri_splitter" / "gui.py"
+        tree = ast.parse(gui_path.read_text(encoding="utf-8"))
+        functions = {
+            node.name: node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        settings = functions["_build_settings"]
+        checkbox_assignment = [
+            node for node in ast.walk(settings)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Attribute)
+                and target.attr == "clean_to_recycle_bin_check"
+                for target in node.targets
+            )
+        ]
+        self.assertTrue(checkbox_assignment)
+        calls = [node for node in ast.walk(settings) if isinstance(node, ast.Call)]
+        self.assertTrue(any(
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Checkbutton"
+            and any(
+                keyword.arg == "text"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value == "Move to Recycle Bin instead of deleting permanently"
+                for keyword in node.keywords
+            )
+            and any(
+                keyword.arg == "variable"
+                and isinstance(keyword.value, ast.Attribute)
+                and keyword.value.attr == "clean_to_recycle_bin"
+                for keyword in node.keywords
+            )
+            for node in calls
+        ))
+        states = functions["compute_widget_states"]
+        self.assertFalse(any(
+            isinstance(node, ast.Constant)
+            and node.value == "clean_to_recycle_bin_check"
+            for node in ast.walk(states)
+        ))
+
+    def test_clean_preview_displays_refusal_plan_details_for_nonzero_exit_codes(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        cases = (
+            (
+                3,
+                "modified_or_extra",
+                "showwarning",
+                "subpart/core/user.txt",
+                "User-modified file was preserved",
+            ),
+            (
+                2,
+                "unowned_or_corrupt",
+                "showerror",
+                "legacy-index.md",
+                "Legacy index hash is missing",
+            ),
+        )
+        for code, status, modal, preserved_path, reason in cases:
+            plan = {
+                "schema_version": 1,
+                "mode": "normal",
+                "status": status,
+                "delete_mode": "recycle_bin",
+                "target_root": "C:/Reference/Splitter",
+                "will_remove_subfolder": False,
+                "targets": ["subpart/core/alpha_part/"],
+                "preserved": [{"path": preserved_path, "reason": reason}],
+                "message": f"{status} refusal details",
+            }
+            dashboard = SimpleNamespace(
+                pending_clean={"token": 4, "raw": "src", "repo_mode": False},
+                source=Value("src"),
+                _source_probe_token=4,
+                repo_mode=Value(False),
+                status=Value(""),
+            )
+            with self.subTest(status=status):
+                with mock.patch(f"riri_splitter.gui.messagebox.{modal}") as show:
+                    RiriDashboard._show_clean_preview(
+                        dashboard, "clean_preview", code, plan,
+                    )
+                show.assert_called_once()
+                details = show.call_args.args[1]
+                self.assertIn(preserved_path, details)
+                self.assertIn(reason, details)
+                self.assertIn("subpart/core/alpha_part/", details)
+
+    def test_clean_passes_output_base_only_for_a_direct_child_use_subfolder(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            cases = (
+                (base / "Splitter", "Splitter", True),
+                (base / "a" / "b", "a/b", False),
+                (base, "", False),
+            )
+            for effective_folder, subfolder_text, expect_output_base in cases:
+                with self.subTest(folder=effective_folder):
+                    dashboard = SimpleNamespace(
+                        _select_main_tab=mock.Mock(),
+                        clean_to_recycle_bin=Value(True),
+                        repo_mode=Value(False),
+                        output=Value(str(base)),
+                        output_subfolder_enabled=Value(True),
+                        output_subfolder=Value(subfolder_text),
+                        source=Value("source"),
+                        _source_probe_token=4,
+                        status=Value(""),
+                        _log=mock.Mock(),
+                        _run_engine=mock.Mock(),
+                    )
+                    with mock.patch(
+                        "riri_splitter.gui.resolve_output_path",
+                        return_value=effective_folder,
+                    ):
+                        RiriDashboard._clean(dashboard)
+                    preview_args = dashboard._run_engine.call_args.args[0]
+                    clean_args = dashboard.pending_clean["clean_args"]
+                    self.assertEqual("--output-base" in preview_args, expect_output_base)
+                    self.assertEqual("--output-base" in clean_args, expect_output_base)
 
 
 if __name__ == "__main__":

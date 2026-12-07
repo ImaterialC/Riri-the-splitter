@@ -1223,9 +1223,83 @@ def _lock_root_for_clean(folder: Path) -> Path:
         return folder.parent.resolve(strict=True)
 
 
-def clean_repository_handoff(handoff_root: Path | str, *, yes: bool = False) -> int:
-    """Delete only a fully verified handoff, while holding the publication lock."""
-    folder = Path(handoff_root)
+def plan_repository_handoff_clean(
+    handoff_root: Path | str,
+    *,
+    recycle_bin: bool = False,
+) -> dict[str, Any]:
+    """Return a lock-protected, manifest-verified Repository CleanPlan."""
+    folder = Path(handoff_root).expanduser().absolute()
+    plan: dict[str, Any] = {
+        "schema_version": 1,
+        "mode": "repository_handoff",
+        "status": "nothing_to_clean",
+        "delete_mode": "recycle_bin" if recycle_bin else "permanent",
+        "target_root": str(folder),
+        "will_remove_subfolder": True,
+        "targets": [],
+        "preserved": [],
+        "message": "The Repository Mode handoff does not exist; nothing was removed.",
+    }
+    try:
+        repo_publish._assert_no_reparse_points(folder.parent, require_exists=False)
+        if not os.path.lexists(folder):
+            return plan
+        repo_publish._assert_no_reparse_points(folder, require_exists=True)
+        folder = folder.resolve(strict=True)
+        lock_root = _lock_root_for_clean(folder)
+        with repo_publish._publish_lock(lock_root):
+            inspection = repo_publish._inspect_folder(folder)
+            if inspection.status == "owned_clean":
+                plan.update(
+                    status="ready",
+                    targets=[folder.name + "/"],
+                    message="The complete Repository Mode handoff is manifest-verified and can be removed.",
+                )
+            elif inspection.status == "modified_or_extra":
+                plan.update(
+                    status="modified_or_extra",
+                    preserved=[{
+                        "path": folder.name + "/",
+                        "reason": inspection.message or "Modified or extra handoff content.",
+                    }],
+                    message="Modified or extra content was found; the handoff will be preserved.",
+                )
+            else:
+                status = "unsafe" if inspection.status == "unsafe_reparse_or_unreadable" else "unowned_or_corrupt"
+                plan.update(
+                    status=status,
+                    preserved=[{
+                        "path": folder.name + "/",
+                        "reason": inspection.message or inspection.status,
+                    }],
+                    message="The handoff is not safely verifiable and will not be removed.",
+                )
+    except (OSError, RuntimeError, ValueError, repo_publish.PublishError) as exc:
+        plan.update(
+            status="unsafe",
+            preserved=[{"path": folder.name + "/", "reason": str(exc)}],
+            message=f"Repository Clean preflight failed closed: {exc}",
+        )
+    return plan
+
+
+def clean_repository_handoff(
+    handoff_root: Path | str,
+    *,
+    yes: bool = False,
+    recycle_bin: bool = False,
+) -> int:
+    """Remove/recycle only a fully verified handoff while holding the publish lock."""
+    folder = Path(handoff_root).expanduser()
+    if not os.path.lexists(folder):
+        try:
+            repo_publish._assert_no_reparse_points(folder.parent, require_exists=False)
+            print("[OK] Repository handoff is already absent; nothing to clean.")
+            return 0
+        except (OSError, repo_publish.PublishError) as exc:
+            print(f"[ERROR] Cannot verify absent Repository handoff ancestors: {_scrub_host_text(exc)}")
+            return 2
     try:
         repo_publish._assert_no_reparse_points(folder, require_exists=True)
         folder = folder.resolve(strict=True)
@@ -1244,12 +1318,22 @@ def clean_repository_handoff(handoff_root: Path | str, *, yes: bool = False) -> 
                 print(f"[ERROR] Refusing to clean handoff with status {inspection.status}.")
                 return 2
             if not yes:
-                answer = input("Delete this verified Repository Mode handoff? Type DELETE to confirm: ").strip()
-                if answer != "DELETE":
+                prompt = (
+                    "Move this verified Repository Mode handoff to the OS Recycle Bin? "
+                    if recycle_bin else
+                    "Permanently delete this verified Repository Mode handoff? "
+                )
+                if input(prompt + "Type DELETE to confirm: ").strip() != "DELETE":
                     print("[CANCEL] No files deleted.")
                     return 0
-            repo_publish._remove_owned_tree(folder, verify_clean=True)
-        print("[OK] Verified Repository Mode handoff removed.")
+            if recycle_bin:
+                repo_publish.recycle_owned_tree_to_trash(folder)
+            else:
+                repo_publish._remove_owned_tree(folder, verify_clean=True)
+        print(
+            "[OK] Verified Repository Mode handoff "
+            + ("moved to Recycle Bin." if recycle_bin else "permanently removed.")
+        )
         return 0
     except repo_publish.PublishError as exc:
         print(f"[ERROR] {_scrub_host_text(exc)}")
@@ -1266,6 +1350,7 @@ __all__ = [
     "OVERVIEW_MAX_BYTES",
     "README_FOR_AI_AUDIT",
     "clean_repository_handoff",
+    "plan_repository_handoff_clean",
     "generate_repository_handoff",
     "hash_source_dual",
     "verify_repository_handoff",

@@ -76,6 +76,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "force": False,
     "repo_mode": False,
     "repo_handoff_dir": DEFAULT_HANDOFF_REL,
+    "clean_to_recycle_bin": True,
 }
 
 
@@ -144,6 +145,8 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     except (TypeError, ValueError, OverflowError):
         profile["max_file_mb"] = DEFAULT_PROFILE["max_file_mb"]
     profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
+    # Only an explicit JSON false disables the safer Recycle Bin default.
+    profile["clean_to_recycle_bin"] = False if profile.get("clean_to_recycle_bin") is False else True
     handoff_dir = profile.get("repo_handoff_dir")
     profile["repo_handoff_dir"] = (
         handoff_dir.strip()

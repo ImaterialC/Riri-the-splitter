@@ -6,6 +6,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
 
@@ -986,7 +987,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
             self.assertEqual(riri_engine.main(["clean", str(output), "--yes"]), 0)
             self.assertFalse(part_dir.exists())
-            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertFalse((output / ".ai-code-splitter-root.json").exists())
 
     def test_v3_primary_index_edits_are_detected_by_verify_join_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1698,6 +1699,506 @@ class EngineWorkflowTests(unittest.TestCase):
                 0,
             )
             self.assertEqual(restored.read_bytes(), original)
+
+
+class CleanPlanTests(unittest.TestCase):
+    @staticmethod
+    def _run(*args: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = riri_engine.main(list(args))
+        return code, output.getvalue()
+
+    @staticmethod
+    def _plan(output: str) -> dict:
+        marker = "] [CLEAN] CleanPlan: "
+        line = next((item for item in output.splitlines() if marker in item), None)
+        if line is None:
+            raise AssertionError(f"CleanPlan was not emitted:\n{output}")
+        return json.loads(line.split(marker, 1)[1])
+
+    def _make_folder_output(self, base: Path, *, create_gitignore: bool = True) -> Path:
+        source = base / "project-source"
+        source.mkdir(parents=True)
+        (source / "one.py").write_text(
+            "".join(f"def one_{index}():\n    return {index}\n\n" for index in range(24)),
+            encoding="utf-8",
+        )
+        (source / "two.py").write_text(
+            "".join(f"def two_{index}():\n    return {index}\n\n" for index in range(24)),
+            encoding="utf-8",
+        )
+        output = base / "Splitter"
+        args = [
+            "split", str(source), "--output", str(output),
+            "--max-lines", "6", "--max-bytes", "4096",
+            "--max-tokens", "9000", "--threshold-lines", "1",
+            "--threshold-bytes", "0",
+        ]
+        if create_gitignore:
+            args.append("--create-gitignore")
+        code, log = self._run(*args)
+        self.assertEqual(code, 0, log)
+        return output
+
+    def test_full_output_base_clean_removes_owned_payload_marker_last_and_never_base(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            marker = output / riri_engine.ROOT_MARKER
+            project_index = next(output.glob("0_INDEX_*.md"))
+            gitignore = output / ".gitignore"
+            self.assertTrue(marker.is_file())
+            self.assertTrue(project_index.is_file())
+            self.assertTrue(gitignore.is_file())
+            marker_data = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(marker_data["marker_version"], 2)
+            self.assertEqual(
+                marker_data["owned_root_artifacts"][project_index.name]["byte_size"],
+                project_index.stat().st_size,
+            )
+            self.assertIn(".gitignore", marker_data["owned_root_artifacts"])
+
+            code, preview_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, preview_output)
+            plan = self._plan(preview_output)
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["targets"], ["Splitter/"])
+            self.assertTrue(plan["will_remove_subfolder"])
+
+            removal_order: list[str] = []
+            original_unlink = Path.unlink
+
+            def tracked_unlink(path, *args, **kwargs):
+                removal_order.append(path.name)
+                return original_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", tracked_unlink):
+                code, clean_output = self._run(
+                    "clean", str(output), "--yes", "--permanent-delete",
+                    "--output-base", str(base),
+                )
+            self.assertEqual(code, 0, clean_output)
+            self.assertFalse(output.exists())
+            self.assertTrue(base.is_dir(), "The user-selected output base must never be removed.")
+            self.assertTrue(removal_order)
+            self.assertEqual(removal_order[-1], riri_engine.ROOT_MARKER)
+
+            code, absent_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, absent_output)
+            absent_plan = self._plan(absent_output)
+            self.assertEqual(absent_plan["status"], "nothing_to_clean")
+            self.assertEqual(absent_plan["targets"], [])
+
+    def test_mixed_direct_child_preserves_user_file_and_root_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            user_file = output / "user-notes.txt"
+            user_file.write_text("keep this user file\n", encoding="utf-8")
+            part_dirs = list((output / "subpart").rglob("*_part"))
+            self.assertTrue(part_dirs)
+
+            code, preview_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, preview_output)
+            plan = self._plan(preview_output)
+            self.assertFalse(plan["will_remove_subfolder"])
+            self.assertTrue(any(item["path"] == "user-notes.txt" for item in plan["preserved"]))
+
+            code, clean_output = self._run(
+                "clean", str(output), "--yes", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, clean_output)
+            self.assertTrue(output.is_dir())
+            self.assertTrue(user_file.is_file())
+            self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+            self.assertFalse(any(part.exists() for part in part_dirs))
+            self.assertTrue(base.is_dir())
+
+    def test_mixed_direct_child_preserves_modified_index_and_user_gitignore(self) -> None:
+        for edited_name in ("project_index", "gitignore"):
+            with self.subTest(edited_name=edited_name), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder) / "Reference"
+                base.mkdir()
+                output = self._make_folder_output(base)
+                if edited_name == "project_index":
+                    retained = next(output.glob("0_INDEX_*.md"))
+                else:
+                    retained = output / ".gitignore"
+                retained.write_bytes(retained.read_bytes() + b"\n# user edit\n")
+                marker = output / riri_engine.ROOT_MARKER
+                part_dirs = list((output / "subpart").rglob("*_part"))
+
+                code, preview_output = self._run(
+                    "clean", str(output), "--dry-run", "--output-base", str(base),
+                )
+                self.assertEqual(code, 0, preview_output)
+                plan = self._plan(preview_output)
+                self.assertFalse(plan["will_remove_subfolder"])
+                self.assertTrue(any(item["path"] == retained.name for item in plan["preserved"]))
+
+                code, clean_output = self._run(
+                    "clean", str(output), "--yes", "--output-base", str(base),
+                )
+                self.assertEqual(code, 0, clean_output)
+                self.assertTrue(output.is_dir())
+                self.assertTrue(marker.is_file())
+                self.assertTrue(retained.is_file())
+                self.assertFalse(any(part.exists() for part in part_dirs))
+                self.assertTrue(base.is_dir())
+
+    def test_recycle_bin_moves_whole_verified_subfolder_as_one_item(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            from riri_splitter import trash
+
+            with mock.patch.object(trash, "move_to_trash", return_value=base / "trashed-Splitter") as mover:
+                with mock.patch.object(riri_engine, "_rmtree_writable") as permanent_delete:
+                    code, log = self._run(
+                        "clean", str(output), "--yes", "--recycle-bin",
+                        "--output-base", str(base),
+                    )
+            self.assertEqual(code, 0, log)
+            mover.assert_called_once_with(output)
+            permanent_delete.assert_not_called()
+
+    def test_recycle_bin_failure_never_falls_back_to_permanent_delete(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "single.py"
+            source.write_text(
+                "".join(f"def fn_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            output = base / "generated"
+            code, split_log = self._run(
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            )
+            self.assertEqual(code, 0, split_log)
+            part_dir = next(output.glob("*_part"))
+            marker = output / riri_engine.ROOT_MARKER
+            with mock.patch.object(
+                trash, "move_to_trash",
+                side_effect=trash.TrashUnavailableError("Recycle Bin disabled"),
+            ) as mover:
+                with mock.patch.object(riri_engine, "_rmtree_writable") as permanent_delete:
+                    code, log = self._run("clean", str(output), "--yes", "--recycle-bin")
+            self.assertEqual(code, 2, log)
+            mover.assert_called_once_with(part_dir)
+            permanent_delete.assert_not_called()
+            self.assertTrue(part_dir.is_dir())
+            self.assertTrue(marker.is_file())
+
+
+    def test_absent_root_is_nothing_to_clean_even_when_output_base_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "not-created-yet"
+            target = parent / "Splitter"
+            code, output = self._run(
+                "clean", str(target), "--dry-run", "--output-base", str(parent),
+            )
+            self.assertEqual(code, 0, output)
+            plan = self._plan(output)
+            self.assertEqual(plan["status"], "nothing_to_clean")
+            self.assertEqual(plan["targets"], [])
+            self.assertFalse(parent.exists())
+
+    def test_clean_rejects_mutually_exclusive_flags_and_output_base_equal_target(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "generated"
+            output.mkdir()
+            (output / riri_engine.ROOT_MARKER).write_text(
+                json.dumps({
+                    "tool_id": riri_engine.TOOL_ID,
+                    "marker_version": 2,
+                    "owned_root_artifacts": {},
+                }),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    riri_engine.main([
+                        "clean", str(output), "--recycle-bin", "--permanent-delete",
+                    ])
+            self.assertEqual(caught.exception.code, 2)
+            code, log = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(output),
+            )
+            self.assertEqual(code, 2, log)
+            self.assertTrue(output.is_dir())
+
+
+    def _make_nested_multi_folder_output(
+        self,
+        base: Path,
+        *,
+        no_subpart: bool,
+    ) -> Path:
+        source = base / "source"
+        (source / "core").mkdir(parents=True)
+        (source / "ui").mkdir(parents=True)
+        (source / "core" / "alpha.py").write_text(
+            "".join(
+                f"def alpha_{index}():\n    return {index}\n\n"
+                for index in range(36)
+            ),
+            encoding="utf-8",
+        )
+        (source / "ui" / "beta.py").write_text(
+            "".join(
+                f"def beta_{index}():\n    return {index}\n\n"
+                for index in range(36)
+            ),
+            encoding="utf-8",
+        )
+        output_base = base / "Reference"
+        output_base.mkdir()
+        output = output_base / "Splitter"
+        args = [
+            "split", str(source), "--output", str(output),
+            "--max-lines", "8", "--max-bytes", "4096",
+            "--max-tokens", "9000", "--threshold-lines", "1",
+            "--threshold-bytes", "0", "--create-gitignore",
+        ]
+        if no_subpart:
+            args.append("--no-subpart")
+        code, log = self._run(*args)
+        self.assertEqual(code, 0, log)
+        part_dirs = sorted(output.rglob("*_part"))
+        self.assertEqual({path.name for path in part_dirs}, {"alpha_part", "beta_part"})
+        for part in part_dirs:
+            self.assertTrue(riri_engine._owned_part_dir(part), str(part))
+        return output
+
+    def test_nested_multi_folder_owned_tree_removes_splitter_for_both_layouts(self) -> None:
+        for no_subpart in (False, True):
+            with self.subTest(no_subpart=no_subpart), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                output = self._make_nested_multi_folder_output(base, no_subpart=no_subpart)
+                output_base = output.parent
+
+                code, preview = self._run(
+                    "clean", str(output), "--dry-run", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, preview)
+                plan = self._plan(preview)
+                self.assertEqual(plan["status"], "ready")
+                self.assertEqual(plan["targets"], ["Splitter/"])
+                self.assertTrue(plan["will_remove_subfolder"])
+
+                code, log = self._run(
+                    "clean", str(output), "--yes", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, log)
+                self.assertFalse(output.exists())
+                self.assertTrue(output_base.is_dir())
+
+    def test_nested_multi_folder_mixed_tree_preserves_unknown_file_and_containers(self) -> None:
+        for no_subpart in (False, True):
+            with self.subTest(no_subpart=no_subpart), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                output = self._make_nested_multi_folder_output(base, no_subpart=no_subpart)
+                output_base = output.parent
+                container = output if no_subpart else output / "subpart"
+                core = container / "core"
+                ui = container / "ui"
+                self.assertTrue(core.is_dir())
+                user_file = core / "user.txt"
+                user_file.write_text("preserve this content\n", encoding="utf-8")
+                alpha_part = core / "alpha_part"
+                beta_part = ui / "beta_part"
+                self.assertTrue(alpha_part.is_dir())
+                self.assertTrue(beta_part.is_dir())
+
+                code, preview = self._run(
+                    "clean", str(output), "--dry-run", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, preview)
+                plan = self._plan(preview)
+                self.assertFalse(plan["will_remove_subfolder"])
+                self.assertIn(alpha_part.relative_to(output).as_posix() + "/", plan["targets"])
+                self.assertIn(beta_part.relative_to(output).as_posix() + "/", plan["targets"])
+                self.assertTrue(any(
+                    item["path"] == user_file.relative_to(output).as_posix()
+                    for item in plan["preserved"]
+                ))
+
+                code, log = self._run(
+                    "clean", str(output), "--yes", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, log)
+                self.assertFalse(alpha_part.exists())
+                self.assertFalse(beta_part.exists())
+                self.assertTrue(user_file.is_file())
+                self.assertEqual(user_file.read_text(encoding="utf-8"), "preserve this content\n")
+                self.assertTrue(core.is_dir())
+                self.assertTrue(container.is_dir())
+                self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+                self.assertTrue(output.is_dir())
+                self.assertTrue(output_base.is_dir())
+
+    def test_nested_multi_folder_clean_preserves_unrelated_empty_user_directory(self) -> None:
+        for no_subpart in (False, True):
+            with self.subTest(no_subpart=no_subpart), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                output = self._make_nested_multi_folder_output(base, no_subpart=no_subpart)
+                output_base = output.parent
+                empty_user = output / "empty-user-dir"
+                empty_user.mkdir()
+                part_dirs = list(output.rglob("*_part"))
+                self.assertEqual(len(part_dirs), 2)
+
+                code, preview = self._run(
+                    "clean", str(output), "--dry-run", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, preview)
+                plan = self._plan(preview)
+                self.assertFalse(plan["will_remove_subfolder"])
+                self.assertTrue(any(
+                    item["path"] == "empty-user-dir" for item in plan["preserved"]
+                ))
+
+                code, log = self._run(
+                    "clean", str(output), "--yes", "--output-base", str(output_base),
+                )
+                self.assertEqual(code, 0, log)
+                self.assertFalse(any(path.exists() for path in part_dirs))
+                self.assertTrue(empty_user.is_dir())
+                self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+                self.assertTrue(output.is_dir())
+                self.assertTrue(output_base.is_dir())
+
+    def test_v1_project_index_hash_is_accepted_but_edits_and_missing_hash_are_preserved(self) -> None:
+        for index_state in ("unchanged", "edited", "unhashed"):
+            with self.subTest(index_state=index_state), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                output = self._make_folder_output(base, create_gitignore=False)
+                root_indexes = sorted(output.glob("0_INDEX_*.md"))
+                index_path = root_indexes[0] if root_indexes else output / "INDEX.md"
+                marker_path = output / riri_engine.ROOT_MARKER
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                self.assertEqual(marker["marker_version"], 2)
+                project_index_record = dict(marker["project_index"])
+                marker["marker_version"] = 1
+                marker.pop("owned_root_artifacts", None)
+                if index_state == "edited":
+                    index_path.write_bytes(index_path.read_bytes() + b"\n# user edit\n")
+                elif index_state == "unhashed":
+                    project_index_record.pop("sha256", None)
+                marker["project_index"] = project_index_record
+                marker_path.write_text(json.dumps(marker, indent=2), encoding="utf-8")
+
+                code, preview = self._run("clean", str(output), "--dry-run")
+                self.assertEqual(code, 0, preview)
+                plan = self._plan(preview)
+                if index_state == "unchanged":
+                    self.assertNotIn(index_path.name, [
+                        item["path"] for item in plan["preserved"]
+                    ])
+                    self.assertIn(index_path.name, plan["targets"])
+                else:
+                    self.assertTrue(any(
+                        item["path"] == index_path.name for item in plan["preserved"]
+                    ))
+                    self.assertNotIn(index_path.name, plan["targets"])
+
+                code, log = self._run("clean", str(output), "--yes")
+                self.assertEqual(code, 0, log)
+                if index_state == "unchanged":
+                    self.assertFalse(index_path.exists())
+                    self.assertFalse(marker_path.exists())
+                else:
+                    self.assertTrue(index_path.is_file())
+                    self.assertTrue(marker_path.is_file())
+                self.assertTrue(output.is_dir())
+
+
+    def test_nested_repository_handoff_marker_is_a_preserved_traversal_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output = self._make_nested_multi_folder_output(base, no_subpart=False)
+            output_base = output.parent
+            handoff = output / "subpart" / "riri-ai-handoff"
+            handoff.mkdir()
+            (handoff / ".riri-handoff-marker.json").write_text("{}", encoding="utf-8")
+            nested_part = handoff / "untrusted_part"
+            nested_part.mkdir()
+            (nested_part / "user.txt").write_text("keep", encoding="utf-8")
+
+            code, preview = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(output_base),
+            )
+            self.assertEqual(code, 0, preview)
+            plan = self._plan(preview)
+            self.assertFalse(plan["will_remove_subfolder"])
+            self.assertTrue(any(
+                item["path"] == "subpart/riri-ai-handoff"
+                for item in plan["preserved"]
+            ))
+            self.assertFalse(any(
+                target.startswith("subpart/riri-ai-handoff")
+                for target in plan["targets"]
+            ))
+
+            code, log = self._run(
+                "clean", str(output), "--yes", "--output-base", str(output_base),
+            )
+            self.assertEqual(code, 0, log)
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue((nested_part / "user.txt").is_file())
+            self.assertTrue((output / "subpart").is_dir())
+            self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+            self.assertTrue(output.is_dir())
+
+    def test_repository_clean_race_exit_three_emits_repo_decision_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            handoff = Path(folder) / "riri-ai-handoff"
+            handoff.mkdir()
+            (handoff / ".riri-handoff-marker.json").write_text("{}", encoding="utf-8")
+            plan = {
+                "schema_version": 1,
+                "mode": "repository_handoff",
+                "status": "ready",
+                "delete_mode": "permanent",
+                "target_root": str(handoff),
+                "will_remove_subfolder": True,
+                "targets": [handoff.name + "/"],
+                "preserved": [],
+                "message": "verified before execution",
+            }
+            from riri_splitter import repo_handoff
+
+            with mock.patch.object(
+                repo_handoff, "plan_repository_handoff_clean", return_value=plan,
+            ):
+                with mock.patch.object(
+                    repo_handoff, "clean_repository_handoff", return_value=3,
+                ) as clean:
+                    with mock.patch.object(riri_engine, "_emit_repo_decision") as decision:
+                        code, log = self._run("clean", str(handoff), "--yes")
+            self.assertEqual(code, 3, log)
+            clean.assert_called_once()
+            decision.assert_called_once_with(
+                "modified_or_extra",
+                None,
+                handoff_rel=handoff.name,
+                operation="clean",
+            )
 
 
 if __name__ == "__main__":

@@ -197,5 +197,28 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
         self.assertEqual(preset["repo_handoff_dir"], "riri-ai-handoff")
         self.assertEqual(saved, before)
 
+
+    def test_clean_to_recycle_bin_fails_safe_and_persists_explicit_false(self) -> None:
+        self.assertIs(DEFAULT_PROFILE["clean_to_recycle_bin"], True)
+        for value in (None, "false", 0, "0", "no"):
+            with self.subTest(value=value):
+                normalized = normalize_profile({"clean_to_recycle_bin": value}, 1)
+                self.assertIs(normalized["clean_to_recycle_bin"], True)
+
+        disabled = normalize_profile({"clean_to_recycle_bin": False}, 1)
+        self.assertIs(disabled["clean_to_recycle_bin"], False)
+        preset = make_default_preset(source="project", name="Temporary")
+        self.assertIs(preset["clean_to_recycle_bin"], True)
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "profiles.json"
+            profile = normalize_profile(
+                {"name": "No recycle", "clean_to_recycle_bin": False},
+                1,
+            )
+            save_store({"active_profile": 0, "profiles": [profile]}, store)
+            loaded = load_store(store)
+            self.assertIs(loaded["profiles"][0]["clean_to_recycle_bin"], False)
+
 if __name__ == "__main__":
     unittest.main()

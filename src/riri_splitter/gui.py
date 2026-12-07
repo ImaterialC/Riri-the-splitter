@@ -40,6 +40,7 @@ _REPO_BLOCKING_STATUSES = {
     "invalid_marker", "bare_repository", "inside_git_metadata",
     "reparse_point", "walk_limit", "invalid_path",
 }
+_CLEAN_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[CLEAN\] CleanPlan: (.+)$")
 _REPO_PROTOCOL_RE = re.compile(
     r"^\[[^\]\r\n]+\] \[REPO\] "
     r"(RepoDecision|RepositoryPlan|RepoHandoffPublished): (.+)$"
@@ -118,6 +119,126 @@ def build_repo_engine_args(
             args.append(flag)
             seen.add(flag)
     return args
+
+
+
+
+def parse_clean_protocol_line(line: str) -> Optional[dict[str, Any]]:
+    """Parse a timestamped CleanPlan only when its complete schema is valid."""
+    if not isinstance(line, str):
+        return None
+    match = _CLEAN_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        return None
+    if payload.get("mode") not in {"normal", "repository_handoff"}:
+        return None
+    if payload.get("status") not in {
+        "ready", "nothing_to_clean", "modified_or_extra", "unowned_or_corrupt", "unsafe",
+    }:
+        return None
+    if payload.get("delete_mode") not in {"recycle_bin", "permanent"}:
+        return None
+    if not isinstance(payload.get("target_root"), str) or not payload["target_root"]:
+        return None
+    if type(payload.get("will_remove_subfolder")) is not bool:
+        return None
+    targets = payload.get("targets")
+    preserved = payload.get("preserved")
+    if not isinstance(targets, list) or any(
+        not isinstance(item, str) or not item or "\r" in item or "\n" in item
+        for item in targets
+    ):
+        return None
+    if not isinstance(preserved, list):
+        return None
+    for item in preserved:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("path"), str)
+            or not item["path"]
+            or not isinstance(item.get("reason"), str)
+            or not item["reason"]
+        ):
+            return None
+    if not isinstance(payload.get("message"), str):
+        return None
+    return payload
+
+
+def build_clean_engine_args(
+    output_root: str | os.PathLike[str],
+    *,
+    recycle_bin: bool,
+    dry_run: bool = False,
+    yes: bool = False,
+    output_base: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Build an explicit clean command without depending on Tk."""
+    root_text = normalize_path_text(os.fspath(output_root))
+    if not root_text or not root_text.strip():
+        raise ValueError("Clean requires an output root.")
+    args = ["clean", root_text]
+    args.append("--recycle-bin" if recycle_bin else "--permanent-delete")
+    if output_base is not None:
+        base_text = normalize_path_text(os.fspath(output_base))
+        if not base_text or not base_text.strip():
+            raise ValueError("Output base must not be empty.")
+        args.extend(["--output-base", base_text])
+    if dry_run:
+        args.append("--dry-run")
+    if yes:
+        args.append("--yes")
+    return args
+
+
+def format_clean_confirmation_text(plan: Mapping[str, Any]) -> str:
+    """Format a deterministic preview of exact targets and preserved items."""
+    mode = (
+        "Move to Recycle Bin"
+        if plan.get("delete_mode") == "recycle_bin"
+        else "Permanently delete"
+    )
+    targets = plan.get("targets", [])
+    preserved = plan.get("preserved", [])
+    targets = targets if isinstance(targets, list) else []
+    preserved = preserved if isinstance(preserved, list) else []
+    lines = [
+        f"Action: {mode}",
+        f"Output root: {plan.get('target_root', '(unknown)')}",
+        "",
+        "Exact cleanup targets:",
+    ]
+    if not targets:
+        lines.append("(none)")
+    else:
+        lines.extend(f"  • {item}" for item in targets[:15])
+        if len(targets) > 15:
+            lines.append(f"  ... and {len(targets) - 15} more")
+    lines.extend([
+        "",
+        "Will remove the Use subfolder itself: "
+        + ("Yes (the complete folder is Riri-owned)" if plan.get("will_remove_subfolder") is True else "No"),
+        "",
+        "Preserved items:",
+    ])
+    if not preserved:
+        lines.append("(none)")
+    else:
+        for item in preserved[:15]:
+            if isinstance(item, Mapping):
+                lines.append(f"  {item.get('path', '(unknown)')}: {item.get('reason', 'preserved')}")
+        if len(preserved) > 15:
+            lines.append(f"  ... and {len(preserved) - 15} more")
+    lines.extend(["", str(plan.get("message", ""))])
+    return "\n".join(lines)
 
 
 def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
@@ -486,6 +607,7 @@ class RiriDashboard:
         self.open_generated_button: ttk.Button | None = None
         self.pending_split_args: list[str] | None = None
         self.pending_existing_outputs: dict[str, Any] | None = None
+        self.pending_clean: dict[str, Any] | None = None
         self.output_is_auto = True
         self.loading_profile = False
         self.updating_output = False
@@ -502,6 +624,7 @@ class RiriDashboard:
         self.extended_context = tk.BooleanVar(value=False)
         self.group_multi_file_parts = tk.BooleanVar(value=True)
         self.create_gitignore = tk.BooleanVar(value=False)
+        self.clean_to_recycle_bin = tk.BooleanVar(value=True)
         self.strategy = tk.StringVar()
         self.target_parts = tk.StringVar()
         self.max_lines = tk.StringVar()
@@ -981,6 +1104,16 @@ class RiriDashboard:
         )
         self.create_gitignore_check = self.gitignore_check
         self.gitignore_check.grid(row=0, column=2, sticky="w", pady=2)
+        self.clean_to_recycle_bin_check = ttk.Checkbutton(
+            output_options,
+            text="Move to Recycle Bin instead of deleting permanently",
+            variable=self.clean_to_recycle_bin,
+        )
+        self.clean_to_recycle_bin_check.grid(row=1, column=0, columnspan=3, sticky="w", pady=(3, 0))
+        self._tip(
+            self.clean_to_recycle_bin_check,
+            "Clean first previews every verified target. When enabled, eligible items are moved to the OS Recycle Bin/Trash; if the OS cannot safely do that, Clean refuses without permanently deleting them.",
+        )
         self._tip(self.gitignore_check, "Optionally ignore generated part folders in Git. Off by default; existing .gitignore files are never overwritten.")
 
     def _fit_settings_tab(self, _event: Any = None) -> None:
@@ -1199,6 +1332,7 @@ class RiriDashboard:
         self.extended_context.set(profile["extended_context"])
         self.group_multi_file_parts.set(profile["group_multi_file_parts"])
         self.create_gitignore.set(profile["create_gitignore"])
+        self.clean_to_recycle_bin.set(profile.get("clean_to_recycle_bin") is not False)
         self.strategy.set(profile["strategy"])
         self.target_parts.set(str(profile["target_parts"]))
         self.max_lines.set(str(profile["max_lines"]))
@@ -1250,6 +1384,7 @@ class RiriDashboard:
             "extended_context": bool(self.extended_context.get()),
             "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
             "create_gitignore": bool(self.create_gitignore.get()),
+            "clean_to_recycle_bin": bool(self.clean_to_recycle_bin.get()),
             "strategy": self.strategy.get() or "max_budget",
             "target_parts": self.target_parts.get(),
             "max_lines": self.max_lines.get(),
@@ -2072,7 +2207,11 @@ class RiriDashboard:
                 repo_decision: dict[str, Any] | None = None
                 repo_plan: dict[str, Any] | None = None
                 repo_published: dict[str, Any] | None = None
+                clean_plan: dict[str, Any] | None = None
                 for line in process.stdout:
+                    parsed_clean_plan = parse_clean_protocol_line(line)
+                    if parsed_clean_plan is not None:
+                        clean_plan = parsed_clean_plan
                     protocol = parse_repo_protocol_line(line)
                     if protocol is not None:
                         protocol_kind, protocol_payload = protocol
@@ -2106,7 +2245,7 @@ class RiriDashboard:
                     self.messages.put(("history_error", history_error))
                 self.messages.put((
                     "process_done",
-                    (label, process.wait(), repo_decision, repo_plan, repo_published),
+                    (label, process.wait(), repo_decision, repo_plan, repo_published, clean_plan),
                 ))
             except Exception as exc:
                 self.messages.put(("process_error", str(exc)))
@@ -2441,8 +2580,113 @@ class RiriDashboard:
         if destination:
             self._run_engine(["join", folder, "--output", destination], "join")
 
+    def _show_clean_preview(
+        self,
+        label: str,
+        code: int,
+        plan: Optional[Mapping[str, Any]],
+    ) -> None:
+        pending = self.pending_clean
+        self.pending_clean = None
+        if not isinstance(pending, dict):
+            messagebox.showerror(
+                "Clean Preview",
+                "The clean preview could not be matched to its pending action. Nothing was removed.",
+            )
+            self.status.set("Clean preview was discarded; no files were removed.")
+            return
+        raw = self.source.get().strip().strip('"')
+        if (
+            pending.get("token") != self._source_probe_token
+            or pending.get("raw") != raw
+            or (pending.get("repo_mode") is True and not self.repo_mode.get())
+        ):
+            messagebox.showwarning(
+                "Clean Preview Expired",
+                "The source or Repository Mode selection changed while Clean was being checked. "
+                "The preview was discarded and no files were removed.",
+            )
+            self.status.set("Clean preview expired; run Clean again.")
+            return
+        if not isinstance(plan, Mapping):
+            if code != 0:
+                meanings = {
+                    1: "Clean could not completely inspect or process the selected output.",
+                    2: "Clean refused an unsafe, unowned, corrupt, or unavailable Recycle Bin target.",
+                    3: "Clean refused because the target changed or contains modified/extra repository handoff content.",
+                }
+                messagebox.showerror(
+                    "Clean Preflight Failed",
+                    f"{meanings.get(code, 'Clean preflight failed.')}\n\n"
+                    "No permanent-delete fallback was attempted. Review the activity log.",
+                )
+                self.status.set(f"Clean preflight failed with exit code {code}.")
+            else:
+                messagebox.showerror(
+                    "Clean Preview Unavailable",
+                    "The engine did not return a valid, schema-checked CleanPlan. Nothing was removed.",
+                )
+                self.status.set("Clean preview unavailable; no files were removed.")
+            return
+        status = plan.get("status")
+        if status in {"modified_or_extra", "unowned_or_corrupt", "unsafe"}:
+            details = format_clean_confirmation_text(plan)
+            if status == "modified_or_extra":
+                messagebox.showwarning("Clean Refused — Modified Content", details)
+            else:
+                messagebox.showerror("Clean Refused — Ownership Not Verified", details)
+            self.status.set(f"Clean refused ({status}); no files were removed.")
+            return
+        if code != 0:
+            meanings = {
+                1: "Clean could not completely inspect or process the selected output.",
+                2: "Clean refused an unsafe, unowned, corrupt, or unavailable Recycle Bin target.",
+                3: "Clean refused because the target changed or contains modified/extra repository handoff content.",
+            }
+            messagebox.showerror(
+                "Clean Preflight Failed",
+                f"{meanings.get(code, 'Clean preflight failed.')}\n\n"
+                "No permanent-delete fallback was attempted. Review the activity log.",
+            )
+            self.status.set(f"Clean preflight failed with exit code {code}.")
+            return
+        if status == "nothing_to_clean" or not plan.get("targets"):
+            messagebox.showinfo(
+                "Nothing to Clean",
+                format_clean_confirmation_text(plan),
+            )
+            self.status.set("Nothing eligible for Clean; preserved items were left untouched.")
+            return
+        if status != "ready":
+            details = format_clean_confirmation_text(plan)
+            if status == "modified_or_extra":
+                messagebox.showwarning("Clean Refused — Modified Content", details)
+            else:
+                messagebox.showerror("Clean Refused — Ownership Not Verified", details)
+            self.status.set(f"Clean refused ({status}); no files were removed.")
+            return
+        approved = messagebox.askyesno(
+            "Review Clean Targets",
+            format_clean_confirmation_text(plan) + "\n\nContinue with these exact targets?",
+        )
+        if not approved:
+            self.status.set("Clean cancelled; all output was left untouched.")
+            self._log("[CANCEL] Clean preview was declined; no files were removed.")
+            return
+        args = pending.get("clean_args")
+        clean_label = pending.get("clean_label")
+        if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
+            messagebox.showerror("Clean", "The confirmed clean command is invalid. Nothing was removed.")
+            self.status.set("Clean command invalid; no files were removed.")
+            return
+        pending["plan"] = dict(plan)
+        self.pending_clean = pending
+        self._run_engine(args, str(clean_label or "clean"))
+
+
     def _clean(self) -> None:
         self._select_main_tab("log")
+        recycle_bin = bool(self.clean_to_recycle_bin.get())
         if self.repo_mode.get():
             self._prepare_repo_action("clean")
             return
@@ -2452,21 +2696,44 @@ class RiriDashboard:
                 bool(self.output_subfolder_enabled.get()),
                 self.output_subfolder.get(),
             ).expanduser()
-        except ValueError as exc:
+            output_base = None
+            output_text = self.output.get().strip()
+            if bool(self.output_subfolder_enabled.get()) and output_text:
+                base_path = Path(normalize_path_text(output_text)).expanduser().absolute()
+                def clean_path_key(path: Path) -> str:
+                    return os.path.normcase(
+                        os.path.normpath(os.path.abspath(os.fspath(path)))
+                    )
+                folder_key = clean_path_key(folder)
+                base_key = clean_path_key(base_path)
+                parent_key = clean_path_key(folder.parent)
+                if folder_key != base_key and parent_key == base_key:
+                    output_base = os.fspath(base_path)
+            preview_args = build_clean_engine_args(
+                folder,
+                recycle_bin=recycle_bin,
+                dry_run=True,
+                output_base=output_base,
+            )
+            clean_args = build_clean_engine_args(
+                folder,
+                recycle_bin=recycle_bin,
+                yes=True,
+                output_base=output_base,
+            )
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Check Settings", str(exc))
             return
-        # The engine validates the selected root in its worker process. Avoid
-        # stat calls here: a UNC or removable output path can block Tk.
-        approved = messagebox.askyesno(
-            "Clean Riri Output",
-            f"Remove unchanged Riri-generated part folders under:\n\n{folder}\n\n"
-            "Manually edited part folders will be preserved.",
-        )
-        if approved:
-            self.last_generated_folder = folder
-            if self.open_generated_button is not None:
-                self.open_generated_button.configure(state="normal")
-            self._run_engine(["clean", str(folder), "--yes"], "clean")
+        self.pending_clean = {
+            "token": self._source_probe_token,
+            "raw": self.source.get().strip().strip('"'),
+            "repo_mode": False,
+            "clean_label": "clean",
+            "clean_args": clean_args,
+            "plan": None,
+        }
+        self._log("[CLEAN] Requesting a read-only ownership preview before confirmation.")
+        self._run_engine(preview_args, "clean_preview")
 
     def _drain_messages(self) -> None:
         for _ in range(500):
@@ -2560,17 +2827,30 @@ class RiriDashboard:
                     else:
                         self.status.set("Repository Join cancelled.")
                 elif action == "clean":
-                    approved = messagebox.askyesno(
-                        "Clean Repository Handoff",
-                        f"This deletes the entire verified Repository Mode handoff directory:\n\n{handoff_text}\n\n"
-                        "The engine verifies ownership and integrity immediately before deletion. "
-                        "Any modified or extra file causes Clean to refuse with exit code 3 rather than deleting user edits. "
-                        "Continue?",
-                    )
-                    if approved:
-                        self._run_engine(["clean", handoff_text, "--yes"], "repo_clean")
-                    else:
-                        self.status.set("Repository Clean cancelled; the handoff directory was left untouched.")
+                    try:
+                        preview_args = build_clean_engine_args(
+                            handoff_text,
+                            recycle_bin=bool(self.clean_to_recycle_bin.get()),
+                            dry_run=True,
+                        )
+                        clean_args = build_clean_engine_args(
+                            handoff_text,
+                            recycle_bin=bool(self.clean_to_recycle_bin.get()),
+                            yes=True,
+                        )
+                    except (OSError, ValueError) as exc:
+                        messagebox.showerror("Repository Clean", str(exc))
+                        continue
+                    self.pending_clean = {
+                        "token": token,
+                        "raw": raw,
+                        "repo_mode": True,
+                        "clean_label": "repo_clean",
+                        "clean_args": clean_args,
+                        "plan": None,
+                    }
+                    self._log("[REPO CLEAN] Requesting a manifest-verified preview before confirmation.")
+                    self._run_engine(preview_args, "repo_clean_preview")
                 elif action == "open":
                     self._open_repo_handoff_path(handoff_text)
             elif kind == "repo_action_error":
@@ -2589,9 +2869,9 @@ class RiriDashboard:
                     f"No published handoff directory exists yet:\n\n{payload}\n\nRun Estimate or Split Now after reviewing the detected scope.",
                 )
             elif kind == "process_done":
-                label, code, repo_decision, repo_plan, repo_published = (
-                    (*payload, None, None, None)[:5]
-                    if isinstance(payload, tuple) else (str(payload), 2, None, None, None)
+                label, code, repo_decision, repo_plan, repo_published, clean_plan = (
+                    (*payload, None, None, None, None)[:6]
+                    if isinstance(payload, tuple) else (str(payload), 2, None, None, None, None)
                 )
                 self._set_busy(False)
                 if label == "repo_estimate":
@@ -2623,21 +2903,46 @@ class RiriDashboard:
                 ) in {"repo_refusal", "repo_fallback"}:
                     self.pending_existing_outputs = None
                     self._handle_repo_split_refusal(repo_decision)
-                elif label == "repo_clean" and code == 3:
-                    self._last_published_handoff = None
-                    self.last_generated_folder = None
-                    self._apply_widget_states()
-                    messagebox.showwarning(
-                        "Repository Clean Refused",
-                        "Clean refused because the handoff contains modified or extra files. "
-                        "No files were deleted. Review the handoff manually and preserve user changes.",
-                    )
-                    self.status.set("Repository Clean refused; modified or extra content was preserved.")
-                elif label == "repo_clean" and code == 0:
-                    self._last_published_handoff = None
-                    self.last_generated_folder = None
-                    self._apply_widget_states()
-                    self.status.set("Verified Repository Mode handoff removed.")
+                elif label in {"clean_preview", "repo_clean_preview"}:
+                    self._show_clean_preview(label, code, clean_plan)
+                elif label in {"clean", "repo_clean"}:
+                    pending_clean = self.pending_clean if isinstance(self.pending_clean, dict) else {}
+                    if code == 0:
+                        self._last_published_handoff = None
+                        self.last_generated_folder = None
+                        self._apply_widget_states()
+                        previous_plan = pending_clean.get("plan")
+                        if isinstance(previous_plan, Mapping) and previous_plan.get("preserved"):
+                            messagebox.showinfo(
+                                "Clean Completed — Some Items Preserved",
+                                "Eligible Riri-owned items were cleaned. The following content remains untouched:\n\n"
+                                + format_clean_confirmation_text(previous_plan),
+                            )
+                        else:
+                            messagebox.showinfo(
+                                "Clean Completed",
+                                "Clean completed successfully. Only the targets shown in the confirmed preview were removed or moved to the OS Recycle Bin.",
+                            )
+                        self.status.set(
+                            "Verified Riri-owned output cleaned."
+                            if label == "clean" else
+                            "Verified Repository Mode handoff cleaned."
+                        )
+                    else:
+                        meanings = {
+                            1: "Clean stopped because a filesystem operation or complete inspection failed. "
+                               "Some earlier verified items may already have been processed; inspect the activity log.",
+                            2: "Clean refused an unsafe, unowned, corrupt, or unavailable Recycle Bin target. "
+                               "No permanent-delete fallback was attempted.",
+                            3: "Clean refused because the target contains modified or extra content. "
+                               "User changes were preserved.",
+                        }
+                        messagebox.showerror(
+                            "Clean Failed" if code == 1 else "Clean Refused",
+                            meanings.get(code, f"Clean returned exit code {code}."),
+                        )
+                        self.status.set(f"Clean returned exit code {code}; review the activity log.")
+                    self.pending_clean = None
                 elif label == "split" and code == 3 and self.pending_split_args is not None:
                     action = self._ask_existing_output_action(self.pending_existing_outputs or {"paths": []})
                     split_args = self.pending_split_args
@@ -2687,6 +2992,7 @@ class RiriDashboard:
                 messagebox.showerror("Open Output Folder", str(payload))
             elif kind == "process_error":
                 self._set_busy(False)
+                self.pending_clean = None
                 self.status.set("The operation could not be started.")
                 self._log(f"[ERROR] Could not start operation: {payload}")
                 messagebox.showerror("Riri Splitter", str(payload))
