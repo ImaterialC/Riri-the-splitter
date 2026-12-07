@@ -654,6 +654,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "context_lines": "0", "max_file_mb": "128", "encoding": "auto",
             "extensions": ".py", "ignore_patterns": "", "include_sensitive": False,
             "force": True, "repo_mode": True, "repo_handoff_dir": "custom/ai-handoff",
+            "repo_respect_gitignore": True, "repo_include_untracked": False,
+            "repo_ignore_patterns": "docs, tests, backups",
         }
         dashboard = SimpleNamespace(**{
             name: Value(value) for name, value in variables.items()
@@ -673,6 +675,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard._last_published_handoff = Path("/private/repo/custom/ai-handoff")
         dashboard._source_kind = "file"
         dashboard.status = Value("")
+        dashboard.repo_ignore_warning = Value("")
         dashboard._capture_profile = lambda: RiriDashboard._capture_profile(dashboard)
         dashboard._load_profile = lambda index: RiriDashboard._load_profile(dashboard, index)
         dashboard._update_default_output = lambda: None
@@ -737,6 +740,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         RiriDashboard._apply_default_preset(dashboard)
         self.assertFalse(dashboard.repo_mode.get())
         self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        self.assertIs(dashboard.repo_respect_gitignore.get(), True)
+        self.assertIs(dashboard.repo_include_untracked.get(), False)
+        self.assertEqual(dashboard.repo_ignore_patterns.get(), "docs, tests, backups")
         self.assertEqual(dashboard.profiles[0], saved_slot)
         self.assertFalse(dashboard._repo_use_root)
         self.assertIsNone(dashboard._last_published_handoff)
