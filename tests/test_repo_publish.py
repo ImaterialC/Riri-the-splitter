@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -32,7 +33,7 @@ from riri_splitter.repo_publish import (
     reclaim_orphaned_handoff_dirs,
     write_handoff_manifest,
 )
-from riri_splitter.repo_scope import manual_repository_scope
+from riri_splitter.repo_scope import ScopePathError, manual_repository_scope
 
 
 RUN_A = "20261206T100000Z-aaaaaaaaaaaa"
@@ -550,6 +551,188 @@ class RepositoryPublishTests(unittest.TestCase):
         self.publish(RUN_B)
         self.assertEqual(outside.read_text(encoding="utf-8"), "must survive")
         self.assertTrue(old_file.parent.exists())
+
+    def test_t10_hash_valid_forged_manifest_with_malicious_ledger_paths_refused(self):
+        malicious_keys = (
+            "../escape.txt",
+            "/etc/passwd",
+            "packs/file.txt:ads_stream",
+            "C:drive_prefixed.txt",
+            "packs/nested/../escape.txt",
+        )
+        for bad_key in malicious_keys:
+            with self.subTest(bad_key=bad_key):
+                dest = self.root / "riri-ai-handoff"
+                if dest.exists():
+                    shutil.rmtree(dest)
+                dest.mkdir()
+                manifest = {
+                    "marker_identity_sha256": marker_identity_sha256(RUN_A),
+                    "mode": "repository_handoff",
+                    "owned_artifacts": {
+                        bad_key: {"byte_size": 4, "sha256": hashlib.sha256(b"data").hexdigest()},
+                    },
+                    "run_id": RUN_A,
+                    "schema_version": 1,
+                    "tool_id": "riri_splitter",
+                }
+                manifest_raw = _canonical_json(manifest, newline=True)
+                (dest / "handoff-manifest.json").write_bytes(manifest_raw)
+                marker = {
+                    "manifest_bytes": len(manifest_raw),
+                    "manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+                    "output_kind": "repository_handoff",
+                    "run_id": RUN_A,
+                    "schema_version": 1,
+                    "tool_id": "riri_splitter",
+                }
+                (dest / ".riri-handoff-marker.json").write_bytes(_canonical_json(marker, newline=True))
+                result = inspect_handoff_destination(_scope(self.root))
+                self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+
+    def test_t11_hardlink_and_fifo_and_root_symlink_refused(self):
+        self.publish(RUN_A)
+        dest = self.root / "riri-ai-handoff"
+        outside = self.root / "external_hardlink.bin"
+        try:
+            os.link(dest / "packs" / "one.bin", outside)
+        except (OSError, AttributeError):
+            self.skipTest("Hardlinks are unavailable in this environment.")
+        try:
+            result = inspect_handoff_destination(_scope(self.root))
+            self.assertEqual((result.status, result.exit_code), ("unsafe_reparse_or_unreadable", 2))
+        finally:
+            outside.unlink(missing_ok=True)
+
+        marker_link = self.root / "external_marker.json"
+        os.link(dest / ".riri-handoff-marker.json", marker_link)
+        try:
+            result = inspect_handoff_destination(_scope(self.root))
+            self.assertEqual((result.status, result.exit_code), ("unsafe_reparse_or_unreadable", 2))
+        finally:
+            marker_link.unlink(missing_ok=True)
+
+        if hasattr(os, "mkfifo"):
+            fifo_path = dest / "packs" / "pipe.fifo"
+            try:
+                os.mkfifo(fifo_path)
+            except OSError:
+                pass
+            else:
+                try:
+                    result = inspect_handoff_destination(_scope(self.root))
+                    self.assertEqual((result.status, result.exit_code), ("unsafe_reparse_or_unreadable", 2))
+                finally:
+                    fifo_path.unlink(missing_ok=True)
+
+        shutil.rmtree(dest)
+        real_target = self.root / "real_target"
+        real_target.mkdir()
+        try:
+            dest.symlink_to(real_target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            with self.assertRaises(ScopePathError):
+                _scope(self.root)
+            raw_scope = SimpleNamespace(
+                repository_root=self.root,
+                scan_scope=self.root,
+                handoff_root=dest,
+                is_git_repo=False,
+            )
+            result = inspect_handoff_destination(raw_scope)
+            self.assertEqual((result.status, result.exit_code), ("unsafe_reparse_or_unreadable", 2))
+
+    def test_t12_duplicate_json_keys_and_nan_infinity_refused(self):
+        from riri_splitter import repo_publish
+
+        bad_payloads = (
+            b'{"run_id":"20261206T100000Z-aaaaaaaaaaaa","run_id":"20261206T100001Z-bbbbbbbbbbbb"}',
+            b'{"a":1,"nested":{"k":1,"k":2}}',
+            b'{"value":NaN}',
+            b'{"value":Infinity}',
+            b'{"value":-Infinity}',
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(PublishSafetyError):
+                    repo_publish._json_object(payload, "Test JSON")
+
+        for bad_manifest in (
+            (
+                b'{"marker_identity_sha256":"' + marker_identity_sha256(RUN_A).encode("ascii")
+                + b'","mode":"repository_handoff","owned_artifacts":{},"owned_artifacts":{},"run_id":"'
+                + RUN_A.encode("ascii") + b'","schema_version":1,"tool_id":"riri_splitter"}\n'
+            ),
+            (
+                b'{"marker_identity_sha256":"' + marker_identity_sha256(RUN_A).encode("ascii")
+                + b'","mode":"repository_handoff","owned_artifacts":{},"run_id":"'
+                + RUN_A.encode("ascii") + b'","schema_version":1,"score":NaN,"tool_id":"riri_splitter"}\n'
+            ),
+        ):
+            dest = self.root / "riri-ai-handoff"
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir()
+            (dest / "handoff-manifest.json").write_bytes(bad_manifest)
+            marker = {
+                "manifest_bytes": len(bad_manifest),
+                "manifest_sha256": hashlib.sha256(bad_manifest).hexdigest(),
+                "output_kind": "repository_handoff",
+                "run_id": RUN_A,
+                "schema_version": 1,
+                "tool_id": "riri_splitter",
+            }
+            (dest / ".riri-handoff-marker.json").write_bytes(_canonical_json(marker, newline=True))
+            result = inspect_handoff_destination(_scope(self.root))
+            self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+
+    def test_t13_case_insensitive_duplicate_artifact_paths_in_ledger_refused(self):
+        dest = self.root / "riri-ai-handoff"
+        dest.mkdir()
+        digest = hashlib.sha256(b"x").hexdigest()
+        manifest = {
+            "marker_identity_sha256": marker_identity_sha256(RUN_A),
+            "mode": "repository_handoff",
+            "owned_artifacts": {
+                "packs/Item.py": {"byte_size": 1, "sha256": digest},
+                "packs/item.py": {"byte_size": 1, "sha256": digest},
+            },
+            "run_id": RUN_A,
+            "schema_version": 1,
+            "tool_id": "riri_splitter",
+        }
+        manifest_raw = _canonical_json(manifest, newline=True)
+        (dest / "handoff-manifest.json").write_bytes(manifest_raw)
+        marker = {
+            "manifest_bytes": len(manifest_raw),
+            "manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+            "output_kind": "repository_handoff",
+            "run_id": RUN_A,
+            "schema_version": 1,
+            "tool_id": "riri_splitter",
+        }
+        (dest / ".riri-handoff-marker.json").write_bytes(_canonical_json(marker, newline=True))
+        result = inspect_handoff_destination(_scope(self.root))
+        self.assertEqual((result.status, result.exit_code), ("unowned_or_corrupt", 2))
+
+    def test_x3_permanent_delete_unlinks_marker_last(self):
+        from riri_splitter import repo_publish
+
+        self.publish(RUN_A)
+        dest = self.root / "riri-ai-handoff"
+        unlinked: list[str] = []
+        real_unlink = os.unlink
+
+        def tracked_unlink(path, *args, **kwargs):
+            unlinked.append(Path(path).name)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch("os.unlink", side_effect=tracked_unlink):
+            repo_publish._remove_owned_tree(dest, verify_clean=True)
+        self.assertTrue(unlinked)
+        self.assertEqual(unlinked[-1], repo_publish.HANDOFF_MARKER_FILENAME)
 
 
 if __name__ == "__main__":

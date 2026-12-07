@@ -372,6 +372,8 @@ def _read_raw_bounded(path: Path, limit: int) -> bytes:
         before = os.lstat(path)
         if _is_reparse(path, before) or not stat.S_ISREG(before.st_mode):
             raise PublishSafetyError(f"Expected a regular non-reparse file: {path}")
+        if getattr(before, "st_nlink", 1) > 1:
+            raise PublishSafetyError(f"Refusing hardlinked file in owned tree: {path}")
         if before.st_size > limit:
             raise PublishSafetyError(f"File exceeds the {limit}-byte safety limit: {path}")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -381,10 +383,11 @@ def _read_raw_bounded(path: Path, limit: int) -> bytes:
             if (
                 not stat.S_ISREG(opened.st_mode)
                 or _is_reparse(path, opened)
+                or getattr(opened, "st_nlink", 1) > 1
                 or opened.st_size != before.st_size
                 or (before.st_ino != 0 and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))
             ):
-                raise PublishSafetyError(f"File changed while it was being opened: {path}")
+                raise PublishSafetyError(f"File changed or became hardlinked while it was being opened: {path}")
             chunks: list[bytes] = []
             remaining = limit + 1
             while remaining:
@@ -446,6 +449,8 @@ def hash_source_raw(path: Path | str) -> tuple[str, int]:
 def _validate_rel_artifact(value: Any) -> str:
     if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
         raise PublishSafetyError("An owned_artifacts key is not a safe POSIX-relative path.")
+    if ":" in value:
+        raise PublishSafetyError("An owned_artifacts key must not contain ':' (drive prefix or alternate data stream).")
     if any(part in {"", ".", ".."} for part in value.split("/")):
         raise PublishSafetyError("An owned_artifacts key contains traversal or an empty component.")
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
@@ -490,6 +495,8 @@ def _iter_regular_files(root: Path, *, excluded: Optional[set[str]] = None) -> I
                 raise PublishSafetyError(f"Cannot inspect owned file {child}.") from exc
             if _is_reparse(child, info) or not stat.S_ISREG(info.st_mode):
                 raise PublishSafetyError(f"Owned tree contains a reparse or non-regular entry: {child}")
+            if getattr(info, "st_nlink", 1) > 1:
+                raise PublishSafetyError(f"Owned tree contains a hardlinked file (st_nlink={info.st_nlink}): {child}")
             relative = child.relative_to(root).as_posix()
             if relative not in excluded_names:
                 yield child, relative
@@ -564,9 +571,26 @@ def write_handoff_manifest(
     return path
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is not allowed: {token}")
+
+
 def _json_object(payload: bytes, label: str) -> dict[str, Any]:
     try:
-        value = json.loads(payload.decode("utf-8", errors="strict"))
+        value = json.loads(
+            payload.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise PublishSafetyError(f"{label} is not valid UTF-8 JSON.") from exc
     if not isinstance(value, dict):
@@ -601,6 +625,7 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
                 or marker_raw != _canonical_json(expected, newline=True)
                 or marker.get("tool_id") != "riri_splitter"
                 or marker.get("output_kind") != "repository_handoff"
+                or type(marker.get("schema_version")) is not int
                 or marker.get("schema_version") != 1
             ):
                 return HandoffInspection("unowned_or_corrupt", folder, message="Provisional marker is invalid in this context.")
@@ -616,6 +641,7 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
         if (
             marker.get("tool_id") != "riri_splitter"
             or marker.get("output_kind") != "repository_handoff"
+            or type(marker.get("schema_version")) is not int
             or marker.get("schema_version") != 1
             or isinstance(marker.get("manifest_bytes"), bool)
             or not isinstance(marker.get("manifest_bytes"), int)
@@ -633,6 +659,11 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
         ):
             return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest bytes do not match the finalized marker.")
         manifest = _json_object(manifest_raw, "Handoff manifest")
+        if "schema_version" in manifest and (
+            type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") != 1
+        ):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version is unsupported.")
         artifacts = manifest.get("owned_artifacts")
         if (
             manifest.get("tool_id") != "riri_splitter"
@@ -667,7 +698,25 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
             digest, size = hash_source_raw(path)
             actual[relative] = {"sha256": digest, "byte_size": size}
         if set(actual) != set(expected):
-            return HandoffInspection("modified_or_extra", folder, run_id, "Owned artifact paths differ from the manifest.", expected)
+            extra_paths = sorted(set(actual) - set(expected))
+            missing_paths = sorted(set(expected) - set(actual))
+            details: list[str] = []
+            if extra_paths:
+                preview = ", ".join(extra_paths[:10])
+                more = f" (+{len(extra_paths) - 10} more)" if len(extra_paths) > 10 else ""
+                details.append(f"extra: {preview}{more}")
+            if missing_paths:
+                preview = ", ".join(missing_paths[:10])
+                more = f" (+{len(missing_paths) - 10} more)" if len(missing_paths) > 10 else ""
+                details.append(f"missing: {preview}{more}")
+            detail_text = "; ".join(details)
+            return HandoffInspection(
+                "modified_or_extra",
+                folder,
+                run_id,
+                f"Owned artifact paths differ from the manifest ({detail_text}).",
+                expected,
+            )
         for relative, record in expected.items():
             if actual[relative] != record:
                 return HandoffInspection("modified_or_extra", folder, run_id, f"Owned artifact changed: {relative}", expected)
@@ -686,11 +735,34 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
                     return HandoffInspection("unsafe_reparse_or_unreadable", folder, run_id, f"Unsafe directory: {child}")
                 actual_dirs.add(child.relative_to(folder).as_posix())
         if actual_dirs != expected_dirs:
-            return HandoffInspection("unowned_or_corrupt", folder, run_id, "The handoff contains an unowned or missing directory.")
+            extra_dirs = sorted(actual_dirs - expected_dirs)
+            missing_dirs = sorted(expected_dirs - actual_dirs)
+            dir_details = []
+            if extra_dirs:
+                dir_details.append("extra dirs: " + ", ".join(extra_dirs[:10]))
+            if missing_dirs:
+                dir_details.append("missing dirs: " + ", ".join(missing_dirs[:10]))
+            return HandoffInspection(
+                "unowned_or_corrupt",
+                folder,
+                run_id,
+                "The handoff contains an unowned or missing directory"
+                + (f" ({'; '.join(dir_details)})." if dir_details else "."),
+            )
         return HandoffInspection("owned_clean", folder, run_id, "", expected)
     except PublishError as exc:
         lowered = str(exc).lower()
-        status = "unsafe_reparse_or_unreadable" if ("reparse" in lowered or "inspect" in lowered or "unreadable" in lowered) else "unowned_or_corrupt"
+        status = (
+            "unsafe_reparse_or_unreadable"
+            if (
+                "reparse" in lowered
+                or "inspect" in lowered
+                or "unreadable" in lowered
+                or "hardlink" in lowered
+                or "non-regular" in lowered
+            )
+            else "unowned_or_corrupt"
+        )
         return HandoffInspection(status, folder, message=str(exc))
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         return HandoffInspection("unsafe_reparse_or_unreadable", folder, message=f"Cannot inspect handoff safely: {exc}")
@@ -862,6 +934,8 @@ def _remove_owned_tree(path: Path, *, verify_clean: bool) -> None:
         info = os.lstat(target)
         if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode):
             raise PublishSafetyError(f"Refusing to delete a reparse or non-regular file: {target}")
+        if getattr(info, "st_nlink", 1) > 1:
+            raise PublishSafetyError(f"Refusing to delete a hardlinked file: {target}")
         try:
             os.unlink(target)
         except OSError:
@@ -879,6 +953,9 @@ def _remove_owned_tree(path: Path, *, verify_clean: bool) -> None:
             raise PublishSafetyError(f"Refusing to delete a reparse or non-directory entry: {target}")
         with os.scandir(target) as entries:
             names = [entry.name for entry in entries]
+        # Remove the finalized marker last so an interrupted deletion cannot
+        # leave behind an unowned markerless handoff tree (X3).
+        names.sort(key=lambda name: (name == HANDOFF_MARKER_FILENAME, name))
         for name in names:
             child = target / name
             child_info = os.lstat(child)

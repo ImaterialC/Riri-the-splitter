@@ -80,6 +80,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "repo_respect_gitignore": True,
     "repo_include_untracked": False,
     "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
+    "repo_pack_manifest": True,
     "clean_to_recycle_bin": True,
 }
 
@@ -109,6 +110,7 @@ def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str,
             "repo_respect_gitignore": True,
             "repo_include_untracked": False,
             "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
+            "repo_pack_manifest": True,
         },
         1,
     )
@@ -158,6 +160,9 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
         False if profile.get("repo_respect_gitignore") is False else True
     )
     profile["repo_include_untracked"] = profile.get("repo_include_untracked") is True
+    profile["repo_pack_manifest"] = (
+        False if profile.get("repo_pack_manifest") is False else True
+    )
     if isinstance(value, dict) and "repo_ignore_patterns" in value:
         raw_repo_ignore_patterns = value["repo_ignore_patterns"]
         profile["repo_ignore_patterns"] = (

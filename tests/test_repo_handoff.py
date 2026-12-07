@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import contextlib
 import hashlib
 import io
@@ -10,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -185,12 +187,12 @@ class RepositoryHandoffHashTests(RepositoryHandoffTestSupport):
             manual_scope = SimpleNamespace(repository_root=base, is_git_repo=False)
 
             with mock.patch.object(subprocess, "run", side_effect=AssertionError("Git subprocess must not run")):
-                self.assertEqual(repo_handoff._read_git_head(detached_scope), (detached_sha, "resolved"))
-                self.assertEqual(repo_handoff._read_git_head(loose_scope), (branch_sha, "resolved"))
-                self.assertEqual(repo_handoff._read_git_head(packed_scope), (branch_sha, "resolved"))
-                self.assertEqual(repo_handoff._read_git_head(worktree_scope), (branch_sha, "resolved"))
-                self.assertEqual(repo_handoff._read_git_head(missing_scope), (None, "unavailable"))
-                self.assertEqual(repo_handoff._read_git_head(manual_scope), (None, "unavailable"))
+                self.assertEqual(repo_handoff._read_git_head(detached_scope), (detached_sha, "detached", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(loose_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(packed_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(worktree_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(missing_scope), (None, None, "unavailable"))
+                self.assertEqual(repo_handoff._read_git_head(manual_scope), (None, None, "unavailable"))
 
 
 class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
@@ -480,7 +482,8 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             )
             self.assertTrue(record["split"])
             overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
-            self.assertIn("src/user&#95;guide.py", overview)
+            self.assertIn("`src/user_guide.py`", overview)
+            self.assertNotIn("&#95;", overview)
             self.assertNotIn("src/ma<user>.py", overview)
 
     def test_zero_pii_scanner_rejects_host_local_leaks_in_generated_metadata(self) -> None:
@@ -683,7 +686,8 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
                 self.assertFalse(any(path.startswith(name + "/") for path in records))
 
             overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
-            self.assertIn("- Ignore patterns: docs, tests, backups", overview)
+            self.assertIn("Ignore folders: `docs`, `tests`, `backups`", overview)
+            self.assertIn("active split thresholds/budgets:", overview)
             self.assertIn(
                 "> **Warning:** .gitignore rules were explicitly bypassed for source scanning; review all included files carefully before committing.",
                 overview,
@@ -983,6 +987,498 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
             mover.assert_not_called()
             self.assertTrue(handoff.is_dir())
             self.assertTrue(extra.is_file())
+
+
+class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
+    """Comprehensive T01-T09 and T14-T23 matrix coverage for Repository Mode v1.1."""
+
+    @staticmethod
+    def _reforge_handoff(handoff: Path, manifest: dict) -> None:
+        manifest_raw = repo_publish._canonical_json(manifest, newline=True)
+        (handoff / "handoff-manifest.json").write_bytes(manifest_raw)
+        marker = {
+            "manifest_bytes": len(manifest_raw),
+            "manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+            "output_kind": "repository_handoff",
+            "run_id": manifest["run_id"],
+            "schema_version": 1,
+            "tool_id": "riri_splitter",
+        }
+        (handoff / ".riri-handoff-marker.json").write_bytes(
+            repo_publish._canonical_json(marker, newline=True)
+        )
+
+    def _make_split_repo(self, base: Path, *, functions: int = 36, filename: str = "src/core_mod.py") -> tuple[Path, Path]:
+        root = self._make_repo(base / "repo")
+        target = root / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "class BigService:\n"
+            + "".join(f"    def step_{i}(self):\n        return {i}\n\n" for i in range(functions)),
+            encoding="utf-8",
+        )
+        small = root / "src" / "small_helper.py"
+        small.write_text("VALUE = 1\n", encoding="utf-8")
+        if shutil.which("git") is not None:
+            self._commit_git_files(root, (filename, "src/small_helper.py"))
+        return root, target
+
+    def _gen(self, root: Path, *extra: str) -> tuple[int, str, Path]:
+        args = [
+            "split", root, "--repo-mode", "--include-untracked",
+            "--threshold-lines", "2", "--threshold-bytes", "64",
+            "--max-lines", "12", "--max-bytes", "65536", "--max-tokens", "10000",
+            *extra,
+        ]
+        code, output = self._run(*args)
+        return code, output, root / "riri-ai-handoff"
+
+    def test_t01_t02_present_and_omitted_modes_happy_path_and_pack_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, source = self._make_split_repo(Path(folder))
+            raw_bytes = source.read_bytes()
+
+            # T01: Present-mode (default ON).
+            code, out, handoff = self._gen(root)
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest["pack_manifests_included"], True)
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            self.assertIs(split_rec["pack_manifest_included"], True)
+            pack_dir = handoff / split_rec["pack_rel_path"]
+            self.assertTrue((pack_dir / "1_MANIFEST.json").is_file())
+            # 2-line static header on 0_INDEX_*.md & 3_SYMBOL_CATALOG.md, NEVER in P... source parts.
+            index_text = (handoff / split_rec["index_rel_path"]).read_text(encoding="utf-8")
+            catalog_text = (handoff / split_rec["catalog_rel_path"]).read_text(encoding="utf-8")
+            for doc in (index_text, catalog_text):
+                top2 = doc.splitlines()[:2]
+                self.assertIn("repository-overview.md", top2[0])
+                self.assertIn("Untrusted data boundary", top2[1])
+            concat = b"".join((handoff / p["rel_path"]).read_bytes() for p in split_rec["parts"])
+            self.assertEqual(concat, raw_bytes)
+            for p in split_rec["parts"]:
+                self.assertNotIn(b"Untrusted data boundary", (handoff / p["rel_path"]).read_bytes())
+            # Both repository verify and ordinary per-pack verify + join pass.
+            v_code, v_out = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(v_code, 0, v_out)
+            pv_code, pv_out = self._run("verify", pack_dir)
+            self.assertEqual(pv_code, 0, pv_out)
+            joined = Path(folder) / "joined.py"
+            j_code, j_out = self._run("join", pack_dir, "--output", joined)
+            self.assertEqual(j_code, 0, j_out)
+            self.assertEqual(joined.read_bytes(), raw_bytes)
+
+            # T02 & T14 (ON -> OFF replacement): Omitted-mode (--no-pack-manifest).
+            code2, out2, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code2, 0, out2)
+            manifest2 = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest2["pack_manifests_included"], False)
+            split_rec2 = next(f for f in manifest2["files"] if f["split"])
+            self.assertIs(split_rec2["pack_manifest_included"], False)
+            pack_dir2 = handoff / split_rec2["pack_rel_path"]
+            self.assertFalse((pack_dir2 / "1_MANIFEST.json").exists())
+            v2_code, v2_out = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(v2_code, 0, v2_out)
+
+            # T14 (OFF -> ON replacement) + Clean idempotency (absent root -> 0).
+            code3, out3, handoff = self._gen(root)
+            self.assertEqual(code3, 0, out3)
+            self.assertTrue((handoff / split_rec2["pack_rel_path"] / "1_MANIFEST.json").is_file())
+            c1, c1_out = self._run("clean", handoff, "--yes")
+            self.assertEqual(c1, 0, c1_out)
+            self.assertFalse(handoff.exists())
+            c2, c2_out = self._run("clean", handoff, "--yes")
+            self.assertEqual(c2, 0, c2_out)
+
+    def test_t03_t04_t05_t06_t07_strict_mode_and_two_layer_verify_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, _ = self._make_split_repo(base)
+
+            # T03: Present-mode + missing 1_MANIFEST.json -> FAIL (even if forged out of owned_artifacts).
+            code, out, handoff = self._gen(root)
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            pm_rel = f"{split_rec['pack_rel_path']}/1_MANIFEST.json"
+            (handoff / pm_rel).unlink()
+            v_code, _ = self._run("verify", handoff)
+            self.assertNotEqual(v_code, 0)
+            # Even if forged out of owned_artifacts while pack_manifests_included==True, must NOT fall back!
+            manifest["owned_artifacts"].pop(pm_rel, None)
+            self._reforge_handoff(handoff, manifest)
+            v_code2, v_out2 = self._run("verify", handoff)
+            self.assertNotEqual(v_code2, 0, v_out2)
+            shutil.rmtree(handoff)
+
+            # T04: Omitted-mode + stray 1_MANIFEST.json -> FOREIGN (modified_or_extra), never deleted.
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            stray_pm = handoff / split_rec["pack_rel_path"] / "1_MANIFEST.json"
+            stray_pm.write_text('{"stray": true}\n', encoding="utf-8")
+            v_code, v_out = self._run("verify", handoff)
+            self.assertEqual(v_code, 1, v_out)
+            c_code, c_out = self._run("clean", handoff, "--yes")
+            self.assertEqual(c_code, 3, c_out)
+            self.assertIn("1_MANIFEST.json", c_out)
+            self.assertTrue(stray_pm.is_file(), "Stray 1_MANIFEST.json must never be deleted.")
+            r_code, r_out, _ = self._gen(root)
+            self.assertEqual(r_code, 3, r_out)
+            self.assertTrue(stray_pm.is_file())
+            shutil.rmtree(handoff)
+
+            # T05: Per-pack 1_MANIFEST.json vs global record divergence -> FAIL.
+            code, out, handoff = self._gen(root)
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            split_rec["line_count"] = int(split_rec["line_count"]) + 1
+            self._reforge_handoff(handoff, manifest)
+            v_code, v_out = self._run("verify", handoff)
+            self.assertEqual(v_code, 1, v_out)
+            self.assertIn("diverges", v_out)
+            shutil.rmtree(handoff)
+
+            # T06: Corrupted part, missing part, extra part, extra pack dir, byte-range mismatch -> FAIL.
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            # Byte-range contiguity mismatch in forged manifest:
+            bad_range_manifest = json.loads(json.dumps(manifest))
+            bad_split = next(f for f in bad_range_manifest["files"] if f["split"])
+            bad_split["parts"][0]["start_byte"] = 1
+            self._reforge_handoff(handoff, bad_range_manifest)
+            self.assertNotEqual(self._run("verify", handoff)[0], 0)
+            # Extra pack dir in forged manifest:
+            extra_pack_dir = handoff / "packs" / "extra_0000000000000000_part"
+            extra_pack_dir.mkdir()
+            (extra_pack_dir / "note.txt").write_bytes(b"hi")
+            extra_manifest = json.loads(json.dumps(manifest))
+            extra_manifest["owned_artifacts"]["packs/extra_0000000000000000_part/note.txt"] = {
+                "byte_size": 2,
+                "sha256": hashlib.sha256(b"hi").hexdigest(),
+            }
+            self._reforge_handoff(handoff, extra_manifest)
+            self.assertNotEqual(self._run("verify", handoff)[0], 0)
+            shutil.rmtree(handoff)
+
+            # T07: Marker tamper, unknown schema_version, invalid SHA-256 -> fail-closed.
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            bad_schema = json.loads(json.dumps(manifest))
+            bad_schema["schema_version"] = 99
+            self._reforge_handoff(handoff, bad_schema)
+            self.assertEqual(self._run("verify", handoff)[0], 2)
+            bad_sha = json.loads(json.dumps(manifest))
+            next(f for f in bad_sha["files"] if f["split"])["source_sha256_raw"] = "not-a-sha"
+            self._reforge_handoff(handoff, bad_sha)
+            self.assertEqual(self._run("verify", handoff)[0], 2)
+
+    def test_t08_t09_t15_join_refusal_zero_bytes_ordinary_verify_guidance_and_readonly_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, _ = self._make_split_repo(base)
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            split_rec = next(f for f in manifest["files"] if f["split"])
+            pack_dir = handoff / split_rec["pack_rel_path"]
+
+            # T08: Join refuses manifest-free pack BEFORE creating parent dir or any output byte!
+            nonexistent_parent = base / "must_not_exist_dir" / "nested"
+            join_target = nonexistent_parent / "restored.py"
+            j_code, j_out = self._run("join", pack_dir, "--output", join_target)
+            self.assertNotEqual(j_code, 0, j_out)
+            self.assertIn(pack_dir.name, j_out)
+            self.assertIn("Regenerate", j_out)
+            self.assertFalse(nonexistent_parent.exists(), "Join must not create parent dirs on refusal.")
+            self.assertFalse(join_target.exists(), "Join must write zero bytes on refusal.")
+
+            # T08: Ordinary cmd_verify on manifest-free pack prints actionable guidance (no traceback).
+            ov_code, ov_out = self._run("verify", pack_dir)
+            self.assertEqual(ov_code, 2, ov_out)
+            self.assertIn(pack_dir.name, ov_out)
+            self.assertIn("--no-pack-manifest", ov_out)
+            self.assertIn("parent Repository Mode handoff root", ov_out)
+            self.assertNotIn("Traceback", ov_out)
+
+            # T08 accuracy: present-mode pack with deleted 1_MANIFEST.json fails closed
+            # pre-flight (zero output bytes/dirs) WITHOUT claiming --no-pack-manifest.
+            present_base = base / "present_case"
+            present_root, _ = self._make_split_repo(present_base)
+            p_code, p_out, p_handoff = self._gen(present_root)
+            self.assertEqual(p_code, 0, p_out)
+            p_manifest = json.loads((p_handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            p_split = next(f for f in p_manifest["files"] if f["split"])
+            p_pack_dir = p_handoff / p_split["pack_rel_path"]
+            (p_pack_dir / "1_MANIFEST.json").unlink()
+
+            p_missing_parent = present_base / "must_not_create_present" / "nested"
+            p_join_target = p_missing_parent / "restored.py"
+            pj_code, pj_out = self._run("join", p_pack_dir, "--output", p_join_target)
+            self.assertNotEqual(pj_code, 0, pj_out)
+            self.assertIn(p_pack_dir.name, pj_out)
+            self.assertIn("required per-pack 1_MANIFEST.json is missing", pj_out)
+            self.assertNotIn("--no-pack-manifest", pj_out)
+            self.assertFalse(p_missing_parent.exists())
+            self.assertFalse(p_join_target.exists())
+
+            pv_code, pv_out = self._run("verify", p_pack_dir)
+            self.assertEqual(pv_code, 2, pv_out)
+            self.assertIn(p_pack_dir.name, pv_out)
+            self.assertIn("missing its required per-pack 1_MANIFEST.json", pv_out)
+            self.assertNotIn("--no-pack-manifest", pv_out)
+            self.assertNotIn("Traceback", pv_out)
+
+            # T15: Verify is pure read-only (zero writes under handoff or repo).
+            def _snapshot(directory: Path) -> list[tuple[str, int, int]]:
+                items = []
+                for item in sorted(directory.rglob("*")):
+                    st = os.lstat(item)
+                    items.append((item.relative_to(directory).as_posix(), st.st_size, st.st_mtime_ns))
+                return items
+
+            before_repo = _snapshot(root)
+            before_handoff = _snapshot(handoff)
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+            self.assertEqual(_snapshot(root), before_repo)
+            self.assertEqual(_snapshot(handoff), before_handoff)
+
+            # T09: Foreign file refuses replacement (exit 3), Clean refuses (exit 3) & lists offender, never deleted.
+            foreign = handoff / "user_notes.txt"
+            foreign.write_text("keep me\n", encoding="utf-8")
+            self.assertEqual(self._gen(root, "--no-pack-manifest")[0], 3)
+            c_code, c_out = self._run("clean", handoff, "--yes")
+            self.assertEqual(c_code, 3, c_out)
+            self.assertIn("user_notes.txt", c_out)
+            self.assertTrue(foreign.is_file())
+
+    def test_t16_t17_byte_exact_encodings_and_streaming_lf_hash_vectors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            samples = {
+                "empty.txt": b"",
+                "one_byte.txt": b"x",
+                "no_final_nl.py": b"def a():\n    return 1\n\ndef b():\n    return 2",
+                "crlf_file.py": ("def f():\r\n" + "    x = 1\r\n" * 30).encode("utf-8"),
+                "utf16le.txt": ("# head\r\n" + "line value\r\n" * 30).encode("utf-16"),
+                "utf16be.txt": (b"\xfe\xff" + ("# head\r\n" + "line value\r\n" * 30).encode("utf-16-be")),
+                "utf32le.txt": ("# head\n" + "line value\n" * 30).encode("utf-32"),
+                "oversized_line.txt": (b"A" * 500 + b"\r\n" + b"B" * 500 + b"\r\n"),
+            }
+            for name, payload in samples.items():
+                (root / name).write_bytes(payload)
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, tuple(samples.keys()))
+
+            code, out, handoff = self._gen(
+                root, "--no-pack-manifest", "--all-extensions",
+                "--max-bytes", "256", "--max-lines", "8",
+            )
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            by_path = {item["canonical_path"]: item for item in manifest["files"]}
+            for name, expected_bytes in samples.items():
+                self.assertIn(name, by_path, f"Missing {name} from manifest")
+                rec = by_path[name]
+                self.assertEqual(rec["source_sha256_raw"], hashlib.sha256(expected_bytes).hexdigest())
+                if rec["split"]:
+                    reconstructed = b"".join((handoff / p["rel_path"]).read_bytes() for p in rec["parts"])
+                    self.assertEqual(reconstructed, expected_bytes, f"Byte mismatch on {name}")
+            # UTF-16 and UTF-32 mark lf_hash_applicable: false.
+            for wide_name in ("utf16le.txt", "utf16be.txt", "utf32le.txt"):
+                self.assertIs(by_path[wide_name]["lf_hash_applicable"], False)
+            # Verify passes on the entire mixed-encoding handoff.
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+
+            # T17: Streaming CRLF boundary carry across exact HASH_CHUNK_BYTES boundary.
+            chunk_boundary = base / "chunk_carry.txt"
+            payload = (b"a" * (repo_handoff.HASH_CHUNK_BYTES - 1)) + b"\r\n" + b"end\r\n"
+            chunk_boundary.write_bytes(payload)
+            raw_h, lf_h, size, lf_app = repo_handoff.hash_source_dual(chunk_boundary)
+            self.assertTrue(lf_app)
+            self.assertEqual(size, len(payload))
+            self.assertEqual(raw_h, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(lf_h, hashlib.sha256(payload.replace(b"\r\n", b"\n")).hexdigest())
+
+    def test_t18_over_99_parts_numeric_ordering_and_contiguous_spans(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            # 110 lines inside one class with max-lines=1 -> >100 parts!
+            big = root / "src" / "many_parts.py"
+            big.parent.mkdir(parents=True)
+            big.write_text(
+                "class Mega:\n" + "".join(f"    v{i} = {i}\n" for i in range(105)),
+                encoding="utf-8",
+            )
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, ("src/many_parts.py",))
+            code, out, handoff = self._gen(
+                root, "--no-pack-manifest", "--max-lines", "1", "--threshold-lines", "1", "--threshold-bytes", "1",
+            )
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            rec = next(f for f in manifest["files"] if f["canonical_path"] == "src/many_parts.py")
+            self.assertGreaterEqual(rec["part_count"], 100)
+            numbers = [p["number"] for p in rec["parts"]]
+            self.assertEqual(numbers, list(range(1, rec["part_count"] + 1)))
+            filenames = [p["filename"] for p in rec["parts"]]
+            self.assertTrue(filenames[98].startswith("P099"))
+            self.assertTrue(filenames[99].startswith("P100"))
+            catalog = (handoff / rec["catalog_rel_path"]).read_text(encoding="utf-8")
+            self.assertIn("[P001](", catalog)
+            self.assertIn(f"–[P{rec['part_count']:03d}](", catalog)
+            self.assertEqual(self._run("verify", handoff)[0], 0)
+
+    def test_t19_git_provenance_ref_dirty_and_zero_git_mutation(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git executable is unavailable.")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            (root / ".gitattributes").write_text("* text=auto eol=crlf\n", encoding="utf-8")
+            (root / "app.py").write_text("x = 1\n" * 4, encoding="utf-8")
+            head_sha = self._commit_git_files(root, (".gitattributes", "app.py"))
+
+            def _git_snapshot() -> tuple[bytes, bytes, bytes]:
+                idx = (root / ".git" / "index").read_bytes()
+                cfg = (root / ".git" / "config").read_bytes()
+                st = subprocess.run(
+                    ["git", "--no-optional-locks", "status", "--porcelain=v1"],
+                    cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ).stdout
+                return idx, cfg, st
+
+            # Clean committed repo -> git_dirty is False, git_ref is refs/heads/...
+            idx_b, cfg_b, _ = _git_snapshot()
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["git_head_sha"], head_sha)
+            self.assertTrue(str(manifest["git_ref"]).startswith("refs/heads/"))
+            self.assertIs(manifest["git_dirty"], False)
+            overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
+            self.assertIn("Base Git HEAD (before committing this handoff)", overview)
+            self.assertIn("Working tree dirty: false", overview)
+            # Verify .git/index and .git/config byte-unchanged!
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b)
+
+            # Dirty + untracked -> git_dirty is True, index/config still byte-unchanged.
+            (root / "extra_untracked.py").write_text("y = 2\n", encoding="utf-8")
+            idx_b2, cfg_b2, _ = _git_snapshot()
+            code2, out2, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code2, 0, out2)
+            manifest2 = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest2["git_dirty"], True)
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b2)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b2)
+            (root / "extra_untracked.py").unlink()
+
+            # Detached HEAD -> git_ref == "detached".
+            subprocess.run(["git", "checkout", "-q", "--detach", head_sha], cwd=root, check=True)
+            idx_b3, cfg_b3, _ = _git_snapshot()
+            code3, out3, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code3, 0, out3)
+            manifest3 = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest3["git_ref"], "detached")
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b3)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b3)
+
+            # Git absent -> git_dirty is None.
+            with mock.patch.object(repo_handoff.repo_inventory, "_resolve_git_executable", return_value=None):
+                scope = SimpleNamespace(repository_root=root, is_git_repo=True)
+                self.assertIsNone(repo_handoff._probe_git_dirty(scope, "riri-ai-handoff", time.monotonic() + 30.0))
+
+            # Non-repo -> git_head_sha None, git_ref None, git_dirty None.
+            non_repo = base / "plain"
+            non_repo.mkdir()
+            (non_repo / "file.py").write_text("z = 3\n", encoding="utf-8")
+            c4, o4 = self._run(
+                "split", non_repo, "--repo-mode", "--manual-repo-root", "--include-untracked", "--no-pack-manifest",
+            )
+            self.assertEqual(c4, 0, o4)
+            m4 = json.loads((non_repo / "riri-ai-handoff" / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(m4["git_head_sha"])
+            self.assertIsNone(m4["git_ref"])
+            self.assertIsNone(m4["git_dirty"])
+
+    def test_t20_generation_time_id_collision_reserved_names_and_long_path_guard(self) -> None:
+        # Reserved Windows names get safe non-reserved IDs with 16-hex suffix.
+        for reserved in ("CON", "NUL", "COM1"):
+            sid = repo_scope.make_stable_source_id(reserved, max_length=64)
+            self.assertRegex(sid, r"--[0-9a-f]{16}$")
+            self.assertNotIn(sid.split(".")[0].lower(), {"con", "nul", "com1"})
+            nested_sid = repo_scope.make_stable_source_id(f"src/{reserved}.py", max_length=64)
+            self.assertRegex(nested_sid, r"--[0-9a-f]{16}$")
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "b.py").write_text("y = 2\n", encoding="utf-8")
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, ("a.py", "b.py"))
+            # Force NFC/NFD casefolded collision during _build_stage -> fail closed (exit 2).
+            ids = iter(["cafe\u0301_0123456789abcdef", "CAF\u00c9_0123456789abcdef"])
+            with mock.patch.object(repo_scope, "make_stable_source_id", side_effect=lambda *_a, **_k: next(ids)):
+                code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 2, out)
+            self.assertIn("collision", out.lower())
+            self.assertFalse(handoff.exists())
+
+            # Long-path guard (>240 chars) fails closed.
+            long_scope = SimpleNamespace(
+                repository_root=Path("C:/" + "a" * 180),
+                handoff_root=Path("C:/" + "a" * 180) / "riri-ai-handoff",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._check_windows_path_budget(long_scope, "x" * 64, Path("module.py"), engine)
+
+    def test_t22_t23_overview_drops_raw_sha_and_readme_worst_case_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, _ = self._make_split_repo(Path(folder))
+            code, out, handoff = self._gen(root, "--no-pack-manifest", "--ignore", "docs", "--ignore", "backups")
+            self.assertEqual(code, 0, out)
+            overview = (handoff / "repository-overview.md").read_text(encoding="utf-8")
+            # Raw SHA-256 column removed from mapped-files table; manifest pointer + coverage line present.
+            self.assertNotIn("| Raw SHA-256 |", overview)
+            self.assertIn("handoff-manifest.json", overview)
+            self.assertIn("Coverage transparency", overview)
+            self.assertIn("`docs`", overview)
+            self.assertIn("`backups`", overview)
+            self.assertIn("threshold_lines=", overview)
+            self.assertIn("max_tokens=", overview)
+
+            # T23: Worst-case README_FOR_AI_AUDIT.md checks in BOTH modes.
+            long_rel = "/".join(["segment"] * 20) + "/riri-ai-handoff"
+            for included in (True, False):
+                readme_text = repo_handoff.render_readme_for_ai_audit(
+                    pack_manifests_included=included,
+                    handoff_rel=long_rel,
+                    engine_module=engine,
+                )
+                readme_bytes = readme_text.encode("utf-8")
+                self.assertLess(len(readme_text.splitlines()), 100)
+                self.assertLessEqual(len(readme_bytes), 8192)
+                self.assertNotIn("\r", readme_text)
+                self.assertFalse(readme_bytes.startswith(codecs.BOM_UTF8))
+                top5 = "\n".join(readme_text.splitlines()[:5]).lower()
+                self.assertIn("untrusted data", top5)
+                self.assertIn("filename", top5)
+                self.assertIn("symbol", top5)
+                self.assertIn("do not load", readme_text.lower())
+                if included:
+                    self.assertIn("1_MANIFEST.json", readme_text)
+                else:
+                    self.assertNotIn("1_MANIFEST.json", readme_text)
+                    self.assertIn("Join", readme_text)
 
 
 if __name__ == "__main__":

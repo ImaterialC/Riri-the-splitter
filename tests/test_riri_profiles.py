@@ -292,7 +292,35 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
         self.assertIs(preset["repo_respect_gitignore"], True)
         self.assertIs(preset["repo_include_untracked"], False)
         self.assertEqual(preset["repo_ignore_patterns"], DEFAULT_REPO_IGNORE_PATTERNS)
+        self.assertIs(preset["repo_pack_manifest"], True)
         self.assertEqual(saved_profiles, before)
+
+    def test_t24_legacy_profile_migration_and_fail_safe_repo_pack_manifest(self) -> None:
+        self.assertIs(DEFAULT_PROFILE["repo_pack_manifest"], True)
+        legacy = normalize_profile({"name": "Legacy", "repo_mode": True}, 1)
+        self.assertIs(legacy["repo_pack_manifest"], True)
+        for invalid in (None, "false", 0, "", []):
+            with self.subTest(repo_pack_manifest=invalid):
+                self.assertIs(
+                    normalize_profile({"repo_pack_manifest": invalid}, 1)["repo_pack_manifest"],
+                    True,
+                )
+        self.assertIs(
+            normalize_profile({"repo_pack_manifest": False}, 1)["repo_pack_manifest"],
+            False,
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            store_path = Path(folder) / "profiles.json"
+            save_store({
+                "active_profile": 0,
+                "profiles": [{"name": "Omitted", "repo_pack_manifest": False}],
+            }, store_path)
+            loaded = load_store(store_path)
+            self.assertIs(loaded["profiles"][0]["repo_pack_manifest"], False)
+            saved_copy = [dict(p) for p in loaded["profiles"]]
+            preset = make_default_preset(source="src", name="Temp")
+            self.assertIs(preset["repo_pack_manifest"], True)
+            self.assertEqual(loaded["profiles"], saved_copy)
 
 
 if __name__ == "__main__":
