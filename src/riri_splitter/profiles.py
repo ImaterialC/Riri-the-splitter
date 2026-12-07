@@ -16,6 +16,7 @@ from .repo_scope import DEFAULT_HANDOFF_REL
 PROFILE_COUNT = 5
 STORE_VERSION = 1
 MAX_PROFILE_STORE_BYTES = 1024 * 1024
+DEFAULT_REPO_IGNORE_PATTERNS = "docs, tests, backups"
 _PROFILE_SAVE_LOCK = threading.RLock()
 
 
@@ -76,6 +77,9 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "force": False,
     "repo_mode": False,
     "repo_handoff_dir": DEFAULT_HANDOFF_REL,
+    "repo_respect_gitignore": True,
+    "repo_include_untracked": False,
+    "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
     "clean_to_recycle_bin": True,
 }
 
@@ -102,6 +106,9 @@ def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str,
             "name": name,
             "repo_mode": False,
             "repo_handoff_dir": DEFAULT_HANDOFF_REL,
+            "repo_respect_gitignore": True,
+            "repo_include_untracked": False,
+            "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
         },
         1,
     )
@@ -147,6 +154,19 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     profile["strategy"] = "exact_parts" if profile["strategy"] == "exact_parts" else "max_budget"
     # Only an explicit JSON false disables the safer Recycle Bin default.
     profile["clean_to_recycle_bin"] = False if profile.get("clean_to_recycle_bin") is False else True
+    profile["repo_respect_gitignore"] = (
+        False if profile.get("repo_respect_gitignore") is False else True
+    )
+    profile["repo_include_untracked"] = profile.get("repo_include_untracked") is True
+    if isinstance(value, dict) and "repo_ignore_patterns" in value:
+        raw_repo_ignore_patterns = value["repo_ignore_patterns"]
+        profile["repo_ignore_patterns"] = (
+            raw_repo_ignore_patterns.strip()
+            if isinstance(raw_repo_ignore_patterns, str)
+            else DEFAULT_REPO_IGNORE_PATTERNS
+        )
+    else:
+        profile["repo_ignore_patterns"] = DEFAULT_REPO_IGNORE_PATTERNS
     handoff_dir = profile.get("repo_handoff_dir")
     profile["repo_handoff_dir"] = (
         handoff_dir.strip()
