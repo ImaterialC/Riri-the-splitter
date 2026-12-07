@@ -1501,10 +1501,12 @@ class RepositoryInventoryTests(unittest.TestCase):
     def test_ignore_negation_is_rejected_and_bypass_requires_untracked_opt_in(self):
         root, scope = self.make_scope(git=False)
         (root / "keep.py").write_text("keep = True\n", encoding="utf-8")
-        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
-            self.build_fallback(scope, self.args(ignore=["!keep.py"]))
-        self.assertEqual(caught.exception.exit_code, 2)
-        self.assertIn("! negation", str(caught.exception))
+        for pattern in ("!keep.py", "  !keep.py"):
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                    self.build_fallback(scope, self.args(ignore=[pattern]))
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertIn("! negation", str(caught.exception))
 
         with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
             self.build_fallback(scope, self.args(no_gitignore=True))

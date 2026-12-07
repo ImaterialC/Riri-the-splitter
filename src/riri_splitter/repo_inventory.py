@@ -1903,7 +1903,7 @@ def build_repository_plan(
     user_patterns = [
         str(value) for value in (getattr(args, "ignore", None) or []) if str(value)
     ]
-    if any(pattern.startswith("!") for pattern in user_patterns):
+    if any(pattern.lstrip().startswith("!") for pattern in user_patterns):
         raise RepositoryInventoryError(
             "--ignore supports exclusion globs and folder names only; "
             ".gitignore-style ! negation is not supported.",
