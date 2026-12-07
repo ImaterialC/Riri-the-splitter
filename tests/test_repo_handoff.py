@@ -835,5 +835,107 @@ class RepositoryHandoffDispatchTests(RepositoryHandoffTestSupport):
                     self.assertEqual(code, 0, output)
 
 
+class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
+    def _make_generated_handoff(self, base: Path) -> tuple[Path, Path]:
+        root = self._make_repo(base / "repo")
+        source = root / "src" / "main.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(36)),
+            encoding="utf-8",
+        )
+        self._commit_git_files(root, ("src/main.py",))
+        code, output, handoff = self._generate(root)
+        self.assertEqual(code, 0, output)
+        self.assertTrue(handoff.is_dir())
+        return root, handoff
+
+    @staticmethod
+    def _clean_plan(output: str) -> dict:
+        marker = "] [CLEAN] CleanPlan: "
+        line = next((item for item in output.splitlines() if marker in item), None)
+        if line is None:
+            raise AssertionError(f"CleanPlan was not emitted:\n{output}")
+        return json.loads(line.split(marker, 1)[1])
+
+    def test_repository_clean_dry_run_emits_plan_without_deleting_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _root, handoff = self._make_generated_handoff(Path(folder))
+            before = repo_handoff.sha256_file(handoff / "handoff-manifest.json")
+            code, output = self._run("clean", handoff, "--dry-run")
+            self.assertEqual(code, 0, output)
+            plan = self._clean_plan(output)
+            self.assertEqual(plan["schema_version"], 1)
+            self.assertEqual(plan["mode"], "repository_handoff")
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["targets"], [handoff.name + "/"])
+            self.assertTrue(plan["will_remove_subfolder"])
+            self.assertTrue(handoff.is_dir())
+            self.assertEqual(
+                repo_handoff.sha256_file(handoff / "handoff-manifest.json"),
+                before,
+            )
+
+    def test_recycle_bin_holds_publish_lock_and_rechecks_owned_clean_before_move(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _root, handoff = self._make_generated_handoff(Path(folder))
+            from riri_splitter import trash
+
+            original_lock = repo_publish._publish_lock
+            original_inspect = repo_publish._inspect_folder
+            state = {"depth": 0, "inspected_under_lock": 0}
+
+            @contextlib.contextmanager
+            def tracked_lock(lock_root, *args, **kwargs):
+                with original_lock(lock_root, *args, **kwargs):
+                    state["depth"] += 1
+                    try:
+                        yield
+                    finally:
+                        state["depth"] -= 1
+
+            def tracked_inspect(path):
+                if state["depth"] > 0:
+                    state["inspected_under_lock"] += 1
+                return original_inspect(path)
+
+            def tracked_move(path):
+                self.assertGreater(state["depth"], 0, "Recycle Bin move must happen under _publish_lock")
+                self.assertEqual(repo_publish._inspect_folder(path).status, "owned_clean")
+                return Path(path)
+
+            with mock.patch.object(repo_publish, "_publish_lock", side_effect=tracked_lock):
+                with mock.patch.object(repo_publish, "_inspect_folder", side_effect=tracked_inspect):
+                    with mock.patch.object(trash, "move_to_trash", side_effect=tracked_move) as mover:
+                        code, output = self._run(
+                            "clean", handoff, "--yes", "--recycle-bin",
+                        )
+            self.assertEqual(code, 0, output)
+            mover.assert_called_once_with(handoff)
+            self.assertGreaterEqual(state["inspected_under_lock"], 2)
+            self.assertTrue(handoff.is_dir(), "The mocked Trash move must not mutate the test fixture.")
+
+    def test_recycle_bin_refuses_modified_or_extra_handoff_with_exit_three(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _root, handoff = self._make_generated_handoff(Path(folder))
+            extra = handoff / "manual-extra.txt"
+            extra.write_text("user-owned\n", encoding="utf-8")
+            from riri_splitter import trash
+
+            code, preview_output = self._run("clean", handoff, "--dry-run", "--recycle-bin")
+            self.assertEqual(code, 3, preview_output)
+            plan = self._clean_plan(preview_output)
+            self.assertEqual(plan["status"], "modified_or_extra")
+            self.assertEqual(plan["targets"], [])
+            self.assertTrue(extra.is_file())
+
+            with mock.patch.object(trash, "move_to_trash") as mover:
+                code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
+            self.assertEqual(code, 3, output)
+            mover.assert_not_called()
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue(extra.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
