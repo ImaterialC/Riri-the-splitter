@@ -685,6 +685,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard._update_source_indicator = lambda: None
         dashboard._update_source_controls = lambda: None
         dashboard._apply_widget_states = lambda: None
+        dashboard._repo_ignore_options_changed = lambda changed="": RiriDashboard._repo_ignore_options_changed(dashboard, changed)
         dashboard._render_repo_detection = lambda: None
         dashboard._log = lambda _message: None
 
