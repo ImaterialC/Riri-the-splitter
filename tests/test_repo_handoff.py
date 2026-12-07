@@ -861,7 +861,7 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
     def test_repository_clean_dry_run_emits_plan_without_deleting_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             _root, handoff = self._make_generated_handoff(Path(folder))
-            before = repo_handoff.sha256_file(handoff / "handoff-manifest.json")
+            before = hashlib.sha256((handoff / "handoff-manifest.json").read_bytes()).hexdigest()
             code, output = self._run("clean", handoff, "--dry-run")
             self.assertEqual(code, 0, output)
             plan = self._clean_plan(output)
@@ -872,7 +872,7 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
             self.assertTrue(plan["will_remove_subfolder"])
             self.assertTrue(handoff.is_dir())
             self.assertEqual(
-                repo_handoff.sha256_file(handoff / "handoff-manifest.json"),
+                hashlib.sha256((handoff / "handoff-manifest.json").read_bytes()).hexdigest(),
                 before,
             )
 

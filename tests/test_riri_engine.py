@@ -987,7 +987,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
             self.assertEqual(riri_engine.main(["clean", str(output), "--yes"]), 0)
             self.assertFalse(part_dir.exists())
-            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertFalse((output / ".ai-code-splitter-root.json").exists())
 
     def test_v3_primary_index_edits_are_detected_by_verify_join_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

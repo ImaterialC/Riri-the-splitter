@@ -5020,8 +5020,12 @@ def _build_normal_clean_plan(
                 try:
                     info = os.lstat(candidate)
                 except OSError as exc:
-                    _clean_record(plan, root, candidate, f"Could not inspect directory: {exc}")
-                    continue
+                    plan.update(
+                        status="unsafe",
+                        failure_code=1,
+                        message=f"Clean could not completely inspect directory {candidate}: {exc}",
+                    )
+                    return plan, []
                 if repo_publish._is_reparse(candidate, info) or not stat.S_ISDIR(info.st_mode):
                     _clean_record(plan, root, candidate, "Directory is a symlink, junction, reparse point, or non-directory.")
                     continue
@@ -5045,7 +5049,14 @@ def _build_normal_clean_plan(
                                 eligible_part_dirs.append(candidate)
                         # A recognized part pack is an ownership boundary. Never
                         # classify its internal generated files as root artifacts.
-                    except (OSError, ValueError, RuntimeError) as exc:
+                    except OSError as exc:
+                        plan.update(
+                            status="unsafe",
+                            failure_code=1,
+                            message=f"Clean could not complete the ownership scan for {candidate}: {exc}",
+                        )
+                        return plan, []
+                    except (ValueError, RuntimeError) as exc:
                         _clean_record(plan, root, candidate, f"Part ownership verification failed: {exc}")
                     continue
                 if parent == root and name.casefold() == "subpart":
@@ -5059,8 +5070,12 @@ def _build_normal_clean_plan(
                 try:
                     info = os.lstat(path)
                 except OSError as exc:
-                    _clean_record(plan, root, path, f"Could not inspect file: {exc}")
-                    continue
+                    plan.update(
+                        status="unsafe",
+                        failure_code=1,
+                        message=f"Clean could not completely inspect file {path}: {exc}",
+                    )
+                    return plan, []
                 if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
                     _clean_record(plan, root, path, "Entry is a reparse point or special filesystem object.")
                     continue
@@ -5101,6 +5116,7 @@ def _build_normal_clean_plan(
         if walk_errors:
             plan.update(
                 status="unsafe",
+                failure_code=1,
                 message=f"Clean preflight could not completely inspect {len(walk_errors)} directory/directories.",
             )
             for item in walk_errors[:20]:
@@ -5128,7 +5144,12 @@ def _build_normal_clean_plan(
                     else:
                         actions.append((subpart, "directory"))
             except OSError as exc:
-                _clean_record(plan, root, subpart, f"Could not verify subpart contents: {exc}")
+                plan.update(
+                    status="unsafe",
+                    failure_code=1,
+                    message=f"Clean could not completely inspect subpart: {exc}",
+                )
+                return plan, []
 
         # If output-base explicitly authorizes the direct-child container and
         # every item below it is Riri-owned, treat the entire folder as one item.
@@ -5340,7 +5361,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         if plan["status"] == "nothing_to_clean":
             return 0
         if plan["status"] in {"unsafe", "unowned_or_corrupt"}:
-            return 2
+            return int(plan.get("failure_code", 2))
         if plan["status"] == "modified_or_extra":
             return 3
         if plan["status"] != "ready":
@@ -5404,7 +5425,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 _emit(f"{'Moved to Recycle Bin' if recycle_bin else 'Removed'}: {_clean_relative(root, path)}", "REMOVED")
             except (OSError, RuntimeError, ValueError) as exc:
                 _emit(f"Clean stopped safely at {_clean_relative(root, path)}: {exc}", "ERROR")
-                return 2
+                return 1 if isinstance(exc, OSError) else 2
         if marker_action is not None:
             # The marker is last and only when a fresh scan finds no other
             # remaining files/directories beyond the marker itself.
@@ -5526,7 +5547,7 @@ def build_parser() -> argparse.ArgumentParser:
     delete_mode.add_argument("--recycle-bin", action="store_true", help="Move eligible items to OS Recycle Bin/Trash; fail closed if unavailable")
     delete_mode.add_argument("--permanent-delete", action="store_true", help="Explicitly request permanent deletion (the CLI default)")
     cp.add_argument("--dry-run", action="store_true", help="Emit a structured CleanPlan without removing anything")
-    cp.add_argument("--output-base", default=None, help="Authorize removal of the direct-child Use subfolder only when it is 100% Riri-owned")
+    cp.add_argument("--output-base", default=None, help="Authorize removal of the direct-child Use subfolder only when it is 100%% Riri-owned")
     cp.set_defaults(func=cmd_clean)
     return parser
 

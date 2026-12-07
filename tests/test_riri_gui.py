@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -722,13 +723,13 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                 output_base="C:/Reference",
             ),
             [
-                "clean", "C:/Reference/Splitter", "--recycle-bin",
-                "--output-base", "C:/Reference", "--dry-run",
+                "clean", os.path.normpath("C:/Reference/Splitter"), "--recycle-bin",
+                "--output-base", os.path.normpath("C:/Reference"), "--dry-run",
             ],
         )
         self.assertEqual(
             build_clean_engine_args("C:/Reference/Splitter", recycle_bin=False, yes=True),
-            ["clean", "C:/Reference/Splitter", "--permanent-delete", "--yes"],
+            ["clean", os.path.normpath("C:/Reference/Splitter"), "--permanent-delete", "--yes"],
         )
         with self.assertRaises(ValueError):
             build_clean_engine_args(" ", recycle_bin=True)

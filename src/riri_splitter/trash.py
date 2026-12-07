@@ -186,7 +186,8 @@ def _windows_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> P
     _windows_preflight(target, entries)
 
     class SHFILEOPSTRUCTW(ctypes.Structure):
-        _pack_ = 1 if ctypes.sizeof(ctypes.c_void_p) == 4 else 0
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1
         _fields_ = [
             ("hwnd", ctypes.c_void_p),
             ("wFunc", ctypes.c_uint),

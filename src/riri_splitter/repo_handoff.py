@@ -1242,7 +1242,7 @@ def plan_repository_handoff_clean(
         "message": "The Repository Mode handoff does not exist; nothing was removed.",
     }
     try:
-        repo_publish._assert_no_reparse_points(folder.parent, require_exists=True)
+        repo_publish._assert_no_reparse_points(folder.parent, require_exists=False)
         if not os.path.lexists(folder):
             return plan
         repo_publish._assert_no_reparse_points(folder, require_exists=True)
@@ -1294,7 +1294,7 @@ def clean_repository_handoff(
     folder = Path(handoff_root).expanduser()
     if not os.path.lexists(folder):
         try:
-            repo_publish._assert_no_reparse_points(folder.parent, require_exists=True)
+            repo_publish._assert_no_reparse_points(folder.parent, require_exists=False)
             print("[OK] Repository handoff is already absent; nothing to clean.")
             return 0
         except (OSError, repo_publish.PublishError) as exc:
