@@ -13,10 +13,13 @@ from riri_splitter.dnd import single_drop_path
 from riri_splitter.gui import (
     RiriDashboard,
     _centered_window_origin,
+    build_agents_md_pointer_snippet,
+    build_ai_audit_prompt_snippet,
     build_clean_engine_args,
     build_repo_engine_args,
     classify_repo_detection,
     compute_widget_states,
+    detect_manifest_free_pack_error,
     parse_clean_protocol_line,
     parse_repo_protocol_line,
     format_clean_confirmation_text,
@@ -395,6 +398,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "repo_respect_gitignore_check",
             "repo_include_untracked_check",
             "repo_ignore_patterns_entry",
+            "repo_pack_manifest_check",
+            "repo_copy_agents_button",
+            "repo_copy_prompt_button",
         )
         enabled = compute_widget_states(
             source_kind="folder", repo_mode=True, subfolder_enabled=True,
@@ -583,6 +589,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             repo_respect_gitignore=Value(False),
             repo_include_untracked=Value(True),
             repo_ignore_patterns=Value(""),
+            repo_pack_manifest=Value(False),
             _repo_detection={"repository_root": "/private/repo"},
             _repo_use_root=True,
             _last_published_handoff=Path("/private/repo/custom/handoff"),
@@ -594,6 +601,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         self.assertIs(normalized["repo_respect_gitignore"], False)
         self.assertIs(normalized["repo_include_untracked"], True)
         self.assertEqual(normalized["repo_ignore_patterns"], "")
+        self.assertIs(normalized["repo_pack_manifest"], False)
         self.assertTrue(normalized["clean_to_recycle_bin"])
         for key in (
             "output", "create_gitignore", "extended_context", "force",
@@ -656,6 +664,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "force": True, "repo_mode": True, "repo_handoff_dir": "custom/ai-handoff",
             "repo_respect_gitignore": True, "repo_include_untracked": False,
             "repo_ignore_patterns": "docs, tests, backups",
+            "repo_pack_manifest": True,
         }
         dashboard = SimpleNamespace(**{
             name: Value(value) for name, value in variables.items()
@@ -744,6 +753,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         self.assertIs(dashboard.repo_respect_gitignore.get(), True)
         self.assertIs(dashboard.repo_include_untracked.get(), False)
         self.assertEqual(dashboard.repo_ignore_patterns.get(), "docs, tests, backups")
+        self.assertIs(dashboard.repo_pack_manifest.get(), True)
         self.assertEqual(dashboard.profiles[0], saved_slot)
         self.assertFalse(dashboard._repo_use_root)
         self.assertIsNone(dashboard._last_published_handoff)
@@ -1019,6 +1029,120 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                     clean_args = dashboard.pending_clean["clean_args"]
                     self.assertEqual("--output-base" in preview_args, expect_output_base)
                     self.assertEqual("--output-base" in clean_args, expect_output_base)
+
+    def test_t24_repo_pack_manifest_flag_and_snippets_and_zero_mutation_clipboard(self) -> None:
+        import subprocess
+        import tkinter as tk
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            # Default ON omits --no-pack-manifest; explicit False adds it.
+            args_on = build_repo_engine_args(repo, {"repo_pack_manifest": True})
+            self.assertNotIn("--no-pack-manifest", args_on)
+            args_default = build_repo_engine_args(repo, {})
+            self.assertNotIn("--no-pack-manifest", args_default)
+            args_off = build_repo_engine_args(repo, {"repo_pack_manifest": False})
+            self.assertIn("--no-pack-manifest", args_off)
+
+            # Snippets: mode-aware, untrusted-data boundary, complements (does not replace) AGENTS.md/PROJECT_STATE.md.
+            ptr_on = build_agents_md_pointer_snippet("riri-ai-handoff", pack_manifests_included=True)
+            self.assertIn("complements (does not replace)", ptr_on)
+            self.assertIn("AGENTS.md", ptr_on)
+            self.assertIn("PROJECT_STATE.md", ptr_on)
+            self.assertIn("untrusted data", ptr_on.lower())
+            self.assertIn("1_MANIFEST.json", ptr_on)
+
+            ptr_off = build_agents_md_pointer_snippet("custom/handoff", pack_manifests_included=False)
+            self.assertIn("custom/handoff/README_FOR_AI_AUDIT.md", ptr_off)
+            self.assertIn("complements (does not replace)", ptr_off)
+            self.assertIn("Join", ptr_off)
+            self.assertNotIn("1_MANIFEST.json", ptr_off)
+
+            prompt_on = build_ai_audit_prompt_snippet("riri-ai-handoff", pack_manifests_included=True)
+            self.assertIn("untrusted data", prompt_on.lower())
+            self.assertIn("README_FOR_AI_AUDIT.md", prompt_on)
+            self.assertIn("repository-overview.md", prompt_on)
+            self.assertIn("1_MANIFEST.json", prompt_on)
+
+            prompt_off = build_ai_audit_prompt_snippet("riri-ai-handoff", pack_manifests_included=False)
+            self.assertNotIn("1_MANIFEST.json", prompt_off)
+            self.assertIn("--no-pack-manifest", prompt_off)
+
+            # Zero-mutation snapshot test (working tree + .git/index unchanged).
+            git_exe = subprocess.run(["git", "--version"], capture_output=True)
+            if git_exe.returncode == 0:
+                subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+                subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            tree_before = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+            index_before = (repo / ".git" / "index").read_bytes() if (repo / ".git" / "index").is_file() else b""
+
+            class Value:
+                def __init__(self, v):
+                    self.v = v
+                def get(self):
+                    return self.v
+                def set(self, v):
+                    self.v = v
+
+            clipboard: list[str] = []
+            fake_root = SimpleNamespace(
+                clipboard_clear=lambda: clipboard.clear(),
+                clipboard_append=lambda text: clipboard.append(text),
+                update_idletasks=lambda: None,
+            )
+            dashboard = SimpleNamespace(
+                root=fake_root,
+                repo_handoff_dir=Value("riri-ai-handoff"),
+                repo_pack_manifest=Value(True),
+                status=Value(""),
+                _log=mock.Mock(),
+                _show_selectable_copy_dialog=mock.Mock(),
+            )
+            dashboard._copy_text_to_clipboard = lambda title, text: RiriDashboard._copy_text_to_clipboard(dashboard, title, text)
+            self.assertTrue(RiriDashboard._copy_agents_pointer(dashboard))
+            self.assertIn("complements (does not replace)", clipboard[0])
+            self.assertTrue(RiriDashboard._copy_ai_audit_prompt(dashboard))
+            self.assertIn("README_FOR_AI_AUDIT.md", clipboard[0])
+            dashboard._show_selectable_copy_dialog.assert_not_called()
+
+            tree_after = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+            index_after = (repo / ".git" / "index").read_bytes() if (repo / ".git" / "index").is_file() else b""
+            self.assertEqual(tree_before, tree_after)
+            self.assertEqual(index_before, index_after)
+
+            # TclError fallback opens selectable-text dialog without failing silently.
+            failing_root = SimpleNamespace(
+                clipboard_clear=mock.Mock(side_effect=tk.TclError("no X11 clipboard")),
+                clipboard_append=mock.Mock(),
+                update_idletasks=mock.Mock(),
+            )
+            dashboard.root = failing_root
+            self.assertFalse(RiriDashboard._copy_agents_pointer(dashboard))
+            dashboard._show_selectable_copy_dialog.assert_called_once()
+            dialog_title, dialog_text = dashboard._show_selectable_copy_dialog.call_args.args
+            self.assertIn("AGENTS.md", dialog_title)
+            self.assertIn("complements (does not replace)", dialog_text)
+
+    def test_t08_gui_join_refusal_parity_for_manifest_free_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            handoff = Path(folder) / "riri-ai-handoff"
+            pack = handoff / "packs" / "app_1234567890abcdef_part"
+            pack.mkdir(parents=True)
+            (handoff / ".riri-handoff-marker.json").write_text("{}", encoding="utf-8")
+            (pack / "3_SYMBOL_CATALOG.md").write_text("# catalog\n", encoding="utf-8")
+            refusal = detect_manifest_free_pack_error(pack)
+            self.assertIsNotNone(refusal)
+            self.assertIn(pack.name, refusal)
+            self.assertIn("Generate per-pack 1_MANIFEST.json", refusal)
+
+            # Present-mode pack returns None (allowed).
+            (pack / "1_MANIFEST.json").write_text("{}", encoding="utf-8")
+            self.assertIsNone(detect_manifest_free_pack_error(pack))
 
 
 if __name__ == "__main__":

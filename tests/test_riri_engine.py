@@ -561,14 +561,15 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertNotIn(riri_engine.sha256_bytes(source_bytes), extended_index)
             catalog_path = part_dirs[0] / riri_engine.SYMBOL_CATALOG
             catalog_text = catalog_path.read_text(encoding="utf-8")
-            self.assertIn(f"[{riri_engine.SYMBOL_CATALOG}]({riri_engine.SYMBOL_CATALOG})", extended_index)
+            self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", extended_index)
             self.assertNotIn("## Symbols", extended_index)
             self.assertNotIn("item_0", extended_index)
             self.assertIn("## Symbols", catalog_text)
-            self.assertIn("item&#95;0", catalog_text)
+            self.assertIn("`item_0`", catalog_text)
+            self.assertNotIn("&#95;", catalog_text)
             self.assertNotIn("  - Source:", extended_index)
             extended_readme = (part_dirs[0] / riri_engine.README_AI).read_text(encoding="utf-8")
-            self.assertIn(f"Open {extended_manifest['index_filename']} first, then search", extended_readme)
+            self.assertIn(f"Open `{extended_manifest['index_filename']}` first, then search", extended_readme)
             self.assertIn("machine-only integrity data", extended_readme)
 
             self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
@@ -720,9 +721,10 @@ class EngineWorkflowTests(unittest.TestCase):
             catalog = (part_dir / riri_engine.SYMBOL_CATALOG).read_text(encoding="utf-8")
             readme = (part_dir / riri_engine.README_AI).read_text(encoding="utf-8")
             manifest = riri_engine.load_part_manifest(part_dir)
-            self.assertIn(f"[{riri_engine.SYMBOL_CATALOG}]({riri_engine.SYMBOL_CATALOG})", index)
+            self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", index)
             self.assertNotIn("long_work", index)
-            self.assertIn("long&#95;work", catalog)
+            self.assertIn("`long_work`", catalog)
+            self.assertNotIn("&#95;", catalog)
             self.assertIn("## Cross-part symbols", catalog)
             self.assertIn("import math", readme)
             self.assertTrue(any(symbol["qualified_name"] == "long_work" for symbol in manifest["symbols"]))
@@ -956,12 +958,13 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertLess(ordered_names.index(index_path.name), ordered_names.index(min(item["filename"] for item in manifest["parts"])))
             self.assertFalse(manifest["extended_output"])
             self.assertNotIn(riri_engine.sha256_bytes(original), index)
-            self.assertIn(f"[{riri_engine.SYMBOL_CATALOG}]({riri_engine.SYMBOL_CATALOG})", index)
+            self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", index)
             self.assertNotIn("item_0", index)
             self.assertNotIn(riri_engine.COMPACT_MANIFEST_START, index)
             self.assertNotIn('"symbols":', index)
             catalog = (part_dir / riri_engine.SYMBOL_CATALOG).read_text(encoding="utf-8")
-            self.assertIn("item&#95;0", catalog)
+            self.assertIn("`item_0`", catalog)
+            self.assertNotIn("&#95;", catalog)
             machine_manifest = (part_dir / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
             self.assertIn(riri_engine.sha256_bytes(original), machine_manifest)
             for item in manifest["parts"]:
@@ -1128,8 +1131,9 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertTrue((part_dir / riri_engine.SYMBOL_CATALOG).is_file())
                 index_text = self._source_index_file(part_dir).read_text(encoding="utf-8")
                 catalog_text = (part_dir / riri_engine.SYMBOL_CATALOG).read_text(encoding="utf-8")
-                self.assertIn(f"[{riri_engine.SYMBOL_CATALOG}]({riri_engine.SYMBOL_CATALOG})", index_text)
-                self.assertIn("operation&#95;0", catalog_text)
+                self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", index_text)
+                self.assertIn("`operation_0`", catalog_text)
+                self.assertNotIn("&#95;", catalog_text)
                 if extended:
                     self.assertTrue((part_dir / riri_engine.README_AI).is_file())
                     self.assertTrue(all((part_dir / item["context_filename"]).is_file() for item in manifest["parts"]))
@@ -1243,7 +1247,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(context_names)
             self.assertTrue(all(name.endswith(".md.context.md") for name in context_names))
             for name in context_names:
-                self.assertIn(f"[{name}]({name})", index_text)
+                self.assertIn(f"[`{name}`]({name})", index_text)
                 self.assertTrue((part_dir / name).is_file())
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
 
@@ -1279,10 +1283,11 @@ class EngineWorkflowTests(unittest.TestCase):
             manifest = riri_engine.load_part_manifest(part_dir)
             self.assertGreaterEqual(len(manifest["symbols"]), 200)
             self.assertGreaterEqual(len(manifest["parts"]), 20)
-            self.assertNotIn("symbol&#95;0", index_text)
-            self.assertNotIn("symbol&#95;239", index_text)
-            self.assertIn("symbol&#95;0", catalog_text)
-            self.assertIn("symbol&#95;239", catalog_text)
+            self.assertNotIn("symbol_0", index_text)
+            self.assertNotIn("symbol_239", index_text)
+            self.assertIn("`symbol_0`", catalog_text)
+            self.assertIn("`symbol_239`", catalog_text)
+            self.assertNotIn("&#95;", catalog_text)
             self.assertLess(len(index_text), 20000)
             self.assertLess(len(index_text), len(catalog_text))
             self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
@@ -1312,7 +1317,70 @@ class EngineWorkflowTests(unittest.TestCase):
     def test_markdown_table_cells_escape_user_controlled_names(self) -> None:
         self.assertEqual(
             riri_engine._markdown_cell("folder\\name|part`x\nnext"),
-            "folder&#92;name&#124;part&#96;x&#92;x0anext",
+            "folder\\name\\|part&#96;x\\x0anext",
+        )
+        self.assertNotIn("&#95;", riri_engine._markdown_cell("on_replace_all"))
+        self.assertEqual(riri_engine._markdown_cell("on_replace_all"), "on_replace_all")
+
+    def test_t21_shared_markdown_code_span_and_sanitizer_golden_vectors(self) -> None:
+        self.assertEqual(riri_engine.format_markdown_code_span("a_b_c.py", table_cell=True), "`a_b_c.py`")
+        self.assertEqual(riri_engine.format_markdown_code_span("a|b.py", table_cell=True), "`a\\|b.py`")
+        self.assertEqual(riri_engine.format_markdown_code_span("a`b.py", table_cell=True), "``a`b.py``")
+        self.assertEqual(riri_engine.format_markdown_code_span("`lead`", table_cell=True), "`` `lead` ``")
+        self.assertEqual(riri_engine.format_markdown_code_span(" padded ", table_cell=True), "`  padded  `")
+        self.assertEqual(riri_engine.format_markdown_code_span("<b>.py", table_cell=True), "`<b>.py`")
+        self.assertEqual(riri_engine.format_markdown_code_span("a&b.py", table_cell=True), "`a&b.py`")
+        # Bidi overrides stripped, newlines neutralized, zero double-escaping, zero &#95;.
+        bidi_name = "safe_\u202eevil\u2066_\u200f\u061c.py"
+        rendered_bidi = riri_engine.format_markdown_code_span(bidi_name, table_cell=True)
+        self.assertEqual(rendered_bidi, "`safe_evil_.py`")
+        for ch in ("\u202e", "\u2066", "\u200f", "\u061c"):
+            self.assertNotIn(ch, rendered_bidi)
+        nl_rendered = riri_engine.format_markdown_code_span("line1\r\nline2", table_cell=True)
+        self.assertEqual(nl_rendered, "`line1\\x0d\\x0aline2`")
+        self.assertNotIn("\n", nl_rendered)
+        self.assertNotIn("\r", nl_rendered)
+        self.assertNotIn("&#95;", nl_rendered)
+        self.assertNotIn("&amp;#95;", nl_rendered)
+
+    def test_t17_make_atoms_crlf_cut_guard_never_splits_inside_crlf(self) -> None:
+        # Line of length 11 ending with \r\n: "012345678\r\n". With max_bytes=10,
+        # naive cut at index 10 would split between '\r' (index 9) and '\n' (index 10).
+        line = "012345678\r\n"
+        atoms = riri_engine.make_atoms(line, "utf-8", b"", max_bytes=10, max_tokens=100)
+        self.assertEqual(b"".join(atom.data for atom in atoms), line.encode("utf-8"))
+        for atom in atoms[:-1]:
+            self.assertFalse(atom.data.endswith(b"\r"), f"Cut landed inside CRLF: {atom.data!r}")
+        self.assertEqual(atoms[0].text, "012345678")
+        self.assertEqual(atoms[1].text, "\r\n")
+
+    def test_t22_t18_contiguous_vs_sparse_symbol_spans_and_over_99_parts_ordering(self) -> None:
+        # Contiguous run P02..P05 collapses to [P02](...)–[P05](...) with both endpoints linked;
+        # sparse P02 and P05 NEVER collapse; >99 parts sort numerically P099 before P100.
+        parts = [
+            {"number": n, "filename": f"P{n:03d}L{n}-{n}_mod.py", "start_line": n, "end_line": n}
+            for n in range(1, 105)
+        ]
+        # Pass unsorted parts to prove numeric ordering is strictly enforced.
+        shuffled_parts = list(reversed(parts))
+        contiguous_links = riri_engine._format_contiguous_part_links(shuffled_parts[1:5], part_width=3)
+        self.assertEqual(
+            contiguous_links,
+            "[P100](P100L100-100_mod.py)–[P103](P103L103-103_mod.py)",
+        )
+        sparse_links = riri_engine._format_contiguous_part_links([parts[1], parts[4]], part_width=3)
+        self.assertEqual(
+            sparse_links,
+            "[P002](P002L2-2_mod.py), [P005](P005L5-5_mod.py)",
+        )
+        self.assertNotIn("–", sparse_links)
+        mixed_links = riri_engine._format_contiguous_part_links(
+            [parts[99], parts[98], parts[100], parts[1]],
+            part_width=3,
+        )
+        self.assertEqual(
+            mixed_links,
+            "[P002](P002L2-2_mod.py), [P099](P099L99-99_mod.py)–[P101](P101L101-101_mod.py)",
         )
     def test_clean_preserves_manual_edits_and_extra_files_in_both_modes(self) -> None:
         for extended in (False, True):
@@ -1379,7 +1447,7 @@ class EngineWorkflowTests(unittest.TestCase):
                     self.assertTrue(source_index_path.is_file())
                     self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
                     source_index = source_index_path.read_text(encoding="utf-8")
-                    self.assertIn(f"[{riri_engine.SYMBOL_CATALOG}]({riri_engine.SYMBOL_CATALOG})", source_index)
+                    self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", source_index)
                     self.assertTrue((part_dir / riri_engine.SYMBOL_CATALOG).is_file())
                     manifest = riri_engine.load_part_manifest(part_dir)
                     self.assertEqual(manifest["index_format"], 3)
