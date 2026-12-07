@@ -469,7 +469,12 @@ def build_ai_audit_prompt_snippet(
 
 
 def detect_manifest_free_pack_error(pack_dir: Path) -> Optional[str]:
-    """Return an actionable refusal message if pack_dir is a manifest-free Repository Mode pack."""
+    """Return an actionable pre-flight refusal message if a Repository Mode pack lacks 1_MANIFEST.json.
+
+    Inspects the parent handoff-manifest.json safely (bounded, non-reparse, no-follow).
+    Reports --no-pack-manifest ONLY when pack_manifests_included is explicitly False;
+    otherwise reports that required per-pack 1_MANIFEST.json is missing.
+    """
     try:
         if not pack_dir.is_dir() or pack_dir.is_symlink():
             return None
@@ -478,24 +483,52 @@ def detect_manifest_free_pack_error(pack_dir: Path) -> Optional[str]:
                 return None
         if pack_dir.parent.name.casefold() != "packs" or not pack_dir.name.casefold().endswith("_part"):
             return None
+        import stat
+        from . import repo_publish
+
+        if repo_publish._is_reparse(pack_dir):
+            return None
         handoff_root = pack_dir.parent.parent
-        has_handoff = (
-            os.path.lexists(handoff_root / ".riri-handoff-marker.json")
-            or os.path.lexists(handoff_root / "handoff-manifest.json")
+        marker_path = handoff_root / ".riri-handoff-marker.json"
+        manifest_path = handoff_root / "handoff-manifest.json"
+        marker_ok = (
+            os.path.lexists(marker_path)
+            and not repo_publish._is_reparse(marker_path)
+            and stat.S_ISREG(os.lstat(marker_path).st_mode)
+        )
+        manifest_ok = (
+            os.path.lexists(manifest_path)
+            and not repo_publish._is_reparse(manifest_path)
+            and stat.S_ISREG(os.lstat(manifest_path).st_mode)
         )
         has_pack_nav = (
             os.path.lexists(pack_dir / "3_SYMBOL_CATALOG.md")
             or any(pack_dir.glob("0_INDEX_*.md"))
         )
-        if has_handoff and has_pack_nav:
-            return (
-                f"Cannot join manifest-free Repository Mode pack '{pack_dir.name}': "
-                "per-pack 1_MANIFEST.json was omitted (--no-pack-manifest). "
-                "Regenerate the handoff with 'Generate per-pack 1_MANIFEST.json' enabled (default ON) to use Join."
-            )
+        if not ((marker_ok or manifest_ok) and has_pack_nav):
+            return None
+        if manifest_ok:
+            try:
+                raw_manifest = repo_publish._read_raw_bounded(
+                    manifest_path,
+                    repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+                )
+                parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+                if parent_manifest.get("pack_manifests_included") is False:
+                    return (
+                        f"Cannot join manifest-free Repository Mode pack '{pack_dir.name}': "
+                        "per-pack 1_MANIFEST.json was omitted (--no-pack-manifest). "
+                        "Regenerate the handoff with 'Generate per-pack 1_MANIFEST.json' enabled (default ON) to use Join."
+                    )
+            except (OSError, repo_publish.PublishError):
+                pass
+        return (
+            f"Cannot join Repository Mode pack '{pack_dir.name}': "
+            "required per-pack 1_MANIFEST.json is missing. "
+            "Verify the parent handoff root or regenerate the handoff."
+        )
     except OSError:
         return None
-    return None
 
 
 def compute_widget_states(

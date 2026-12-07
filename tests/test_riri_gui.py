@@ -1031,6 +1031,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                     self.assertEqual("--output-base" in clean_args, expect_output_base)
 
     def test_t24_repo_pack_manifest_flag_and_snippets_and_zero_mutation_clipboard(self) -> None:
+        import shutil
         import subprocess
         import tkinter as tk
 
@@ -1071,8 +1072,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertIn("--no-pack-manifest", prompt_off)
 
             # Zero-mutation snapshot test (working tree + .git/index unchanged).
-            git_exe = subprocess.run(["git", "--version"], capture_output=True)
-            if git_exe.returncode == 0:
+            if shutil.which("git") is not None:
                 subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
                 subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
                 subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
@@ -1135,12 +1135,35 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             pack.mkdir(parents=True)
             (handoff / ".riri-handoff-marker.json").write_text("{}", encoding="utf-8")
             (pack / "3_SYMBOL_CATALOG.md").write_text("# catalog\n", encoding="utf-8")
-            refusal = detect_manifest_free_pack_error(pack)
-            self.assertIsNotNone(refusal)
-            self.assertIn(pack.name, refusal)
-            self.assertIn("Generate per-pack 1_MANIFEST.json", refusal)
 
-            # Present-mode pack returns None (allowed).
+            # Omitted mode (pack_manifests_included=False) reports --no-pack-manifest + remedy.
+            (handoff / "handoff-manifest.json").write_text(
+                json.dumps({"pack_manifests_included": False}), encoding="utf-8",
+            )
+            refusal_omitted = detect_manifest_free_pack_error(pack)
+            self.assertIsNotNone(refusal_omitted)
+            self.assertIn(pack.name, refusal_omitted)
+            self.assertIn("--no-pack-manifest", refusal_omitted)
+            self.assertIn("Generate per-pack 1_MANIFEST.json", refusal_omitted)
+
+            # Present mode with deleted 1_MANIFEST.json fails closed WITHOUT claiming --no-pack-manifest.
+            (handoff / "handoff-manifest.json").write_text(
+                json.dumps({"pack_manifests_included": True}), encoding="utf-8",
+            )
+            refusal_missing = detect_manifest_free_pack_error(pack)
+            self.assertIsNotNone(refusal_missing)
+            self.assertIn(pack.name, refusal_missing)
+            self.assertIn("required per-pack 1_MANIFEST.json is missing", refusal_missing)
+            self.assertNotIn("--no-pack-manifest", refusal_missing)
+
+            # Unreadable/corrupt parent manifest also fails closed WITHOUT claiming --no-pack-manifest.
+            (handoff / "handoff-manifest.json").write_text("{corrupt", encoding="utf-8")
+            refusal_corrupt = detect_manifest_free_pack_error(pack)
+            self.assertIsNotNone(refusal_corrupt)
+            self.assertIn("required per-pack 1_MANIFEST.json is missing", refusal_corrupt)
+            self.assertNotIn("--no-pack-manifest", refusal_corrupt)
+
+            # Present-mode pack with 1_MANIFEST.json intact returns None (allowed).
             (pack / "1_MANIFEST.json").write_text("{}", encoding="utf-8")
             self.assertIsNone(detect_manifest_free_pack_error(pack))
 

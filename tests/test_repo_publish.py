@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -32,7 +33,7 @@ from riri_splitter.repo_publish import (
     reclaim_orphaned_handoff_dirs,
     write_handoff_manifest,
 )
-from riri_splitter.repo_scope import manual_repository_scope
+from riri_splitter.repo_scope import ScopePathError, manual_repository_scope
 
 
 RUN_A = "20261206T100000Z-aaaaaaaaaaaa"
@@ -632,7 +633,15 @@ class RepositoryPublishTests(unittest.TestCase):
         except (OSError, NotImplementedError):
             pass
         else:
-            result = inspect_handoff_destination(_scope(self.root))
+            with self.assertRaises(ScopePathError):
+                _scope(self.root)
+            raw_scope = SimpleNamespace(
+                repository_root=self.root,
+                scan_scope=self.root,
+                handoff_root=dest,
+                is_git_repo=False,
+            )
+            result = inspect_handoff_destination(raw_scope)
             self.assertEqual((result.status, result.exit_code), ("unsafe_reparse_or_unreadable", 2))
 
     def test_t12_duplicate_json_keys_and_nan_infinity_refused(self):

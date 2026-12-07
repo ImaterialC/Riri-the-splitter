@@ -1202,8 +1202,37 @@ class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
             ov_code, ov_out = self._run("verify", pack_dir)
             self.assertEqual(ov_code, 2, ov_out)
             self.assertIn(pack_dir.name, ov_out)
+            self.assertIn("--no-pack-manifest", ov_out)
             self.assertIn("parent Repository Mode handoff root", ov_out)
             self.assertNotIn("Traceback", ov_out)
+
+            # T08 accuracy: present-mode pack with deleted 1_MANIFEST.json fails closed
+            # pre-flight (zero output bytes/dirs) WITHOUT claiming --no-pack-manifest.
+            present_base = base / "present_case"
+            present_root, _ = self._make_split_repo(present_base)
+            p_code, p_out, p_handoff = self._gen(present_root)
+            self.assertEqual(p_code, 0, p_out)
+            p_manifest = json.loads((p_handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            p_split = next(f for f in p_manifest["files"] if f["split"])
+            p_pack_dir = p_handoff / p_split["pack_rel_path"]
+            (p_pack_dir / "1_MANIFEST.json").unlink()
+
+            p_missing_parent = present_base / "must_not_create_present" / "nested"
+            p_join_target = p_missing_parent / "restored.py"
+            pj_code, pj_out = self._run("join", p_pack_dir, "--output", p_join_target)
+            self.assertNotEqual(pj_code, 0, pj_out)
+            self.assertIn(p_pack_dir.name, pj_out)
+            self.assertIn("required per-pack 1_MANIFEST.json is missing", pj_out)
+            self.assertNotIn("--no-pack-manifest", pj_out)
+            self.assertFalse(p_missing_parent.exists())
+            self.assertFalse(p_join_target.exists())
+
+            pv_code, pv_out = self._run("verify", p_pack_dir)
+            self.assertEqual(pv_code, 2, pv_out)
+            self.assertIn(p_pack_dir.name, pv_out)
+            self.assertIn("missing its required per-pack 1_MANIFEST.json", pv_out)
+            self.assertNotIn("--no-pack-manifest", pv_out)
+            self.assertNotIn("Traceback", pv_out)
 
             # T15: Verify is pure read-only (zero writes under handoff or repo).
             def _snapshot(directory: Path) -> list[tuple[str, int, int]]:

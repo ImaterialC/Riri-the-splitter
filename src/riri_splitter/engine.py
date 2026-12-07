@@ -4764,8 +4764,14 @@ def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
 
 
 
-def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[Path]:
-    """Return the parent handoff root if part_dir is a manifest-free Repository Mode pack."""
+def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[tuple[Path, str]]:
+    """Classify a Repository Mode pack missing 1_MANIFEST.json as 'omitted' or 'missing_required'.
+
+    Inspects the parent handoff-manifest.json safely (bounded, non-reparse, no-follow).
+    Returns (handoff_root, 'omitted') ONLY when pack_manifests_included is explicitly False;
+    otherwise returns (handoff_root, 'missing_required') when the pack belongs to a Repository
+    Mode handoff (present mode or unreadable/missing parent manifest).
+    """
     if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
         return None
     for candidate_name in (SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, COMPACT_METADATA):
@@ -4795,9 +4801,20 @@ def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[Path]:
         os.path.lexists(part_dir / SYMBOL_CATALOG)
         or any(part_dir.glob("0_INDEX_*.md"))
     )
-    if has_pack_nav:
-        return handoff_root
-    return None
+    if not has_pack_nav:
+        return None
+    if manifest_ok:
+        try:
+            raw_manifest = repo_publish._read_raw_bounded(
+                manifest_path,
+                repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+            )
+            parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+            if parent_manifest.get("pack_manifests_included") is False:
+                return handoff_root, "omitted"
+        except (OSError, repo_publish.PublishError):
+            pass
+    return handoff_root, "missing_required"
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -4820,14 +4837,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 check_stale=bool(getattr(args, "check_stale", False)),
                 engine_module=sys.modules[__name__],
             )
-        parent_handoff = _detect_manifest_free_repo_pack(part_dir)
-        if parent_handoff is not None:
-            print(
-                f"[ERROR] Pack '{part_dir.name}' was generated without a per-pack {SOURCE_MANIFEST} "
-                f"(--no-pack-manifest). Verify the parent Repository Mode handoff root instead "
-                f"({parent_handoff}), or regenerate the handoff with per-pack {SOURCE_MANIFEST} "
-                f"enabled (default ON)."
-            )
+        repo_pack_state = _detect_manifest_free_repo_pack(part_dir)
+        if repo_pack_state is not None:
+            parent_handoff, missing_mode = repo_pack_state
+            if missing_mode == "omitted":
+                print(
+                    f"[ERROR] Pack '{part_dir.name}' was generated without a per-pack {SOURCE_MANIFEST} "
+                    f"(--no-pack-manifest). Verify the parent Repository Mode handoff root instead "
+                    f"({parent_handoff}), or regenerate the handoff with per-pack {SOURCE_MANIFEST} "
+                    f"enabled (default ON)."
+                )
+            else:
+                print(
+                    f"[ERROR] Pack '{part_dir.name}' under Repository Mode handoff ({parent_handoff}) "
+                    f"is missing its required per-pack {SOURCE_MANIFEST}. Verify the parent handoff root "
+                    f"or regenerate the handoff."
+                )
             return 2
         manifest = load_part_manifest(part_dir)
         artifacts = _expected_part_artifacts(part_dir, manifest)
@@ -4948,12 +4973,18 @@ def cmd_join(args: argparse.Namespace) -> int:
             raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
         if output.exists() and not args.overwrite:
             raise FileExistsError(f"Output already exists: {output}; use --overwrite.")
-        parent_handoff = _detect_manifest_free_repo_pack(part_dir)
-        if parent_handoff is not None:
+        repo_pack_state = _detect_manifest_free_repo_pack(part_dir)
+        if repo_pack_state is not None:
+            parent_handoff, missing_mode = repo_pack_state
+            if missing_mode == "omitted":
+                raise RuntimeError(
+                    f"Cannot join manifest-free Repository Mode pack '{part_dir.name}': per-pack {SOURCE_MANIFEST} "
+                    f"was omitted (--no-pack-manifest). Regenerate the handoff with per-pack {SOURCE_MANIFEST} "
+                    f"enabled (default ON) to use Join."
+                )
             raise RuntimeError(
-                f"Cannot join manifest-free Repository Mode pack '{part_dir.name}': per-pack {SOURCE_MANIFEST} "
-                f"was omitted (--no-pack-manifest). Regenerate the handoff with per-pack {SOURCE_MANIFEST} "
-                f"enabled (default ON) to use Join."
+                f"Cannot join Repository Mode pack '{part_dir.name}': required per-pack {SOURCE_MANIFEST} "
+                f"is missing. Verify the parent handoff root ({parent_handoff}) or regenerate the handoff."
             )
         manifest = load_part_manifest(part_dir)
         artifacts = _expected_part_artifacts(part_dir, manifest)
