@@ -40,7 +40,7 @@ Do not routinely load machine-only `1_MANIFEST.json` into an AI prompt. It exist
 
 - **Verify Parts** checks generated parts and integrity metadata.
 - **Join Parts** reconstructs the original source file from its ordered parts.
-- **Clean Output** removes only unchanged Riri-owned generated results. Edited parts, extra user files, and unowned folders are preserved.
+- **Clean Output** first shows the complete ownership-verified cleanup plan. By default, eligible items are moved to the OS Recycle Bin; if that operation is unavailable or unsafe, Clean refuses instead of silently deleting permanently. Edited parts, extra user files, and unowned folders are preserved.
 
 The five project profiles keep independent source paths, output locations, budgets, and scan options. Use **Save Profile** to persist the active profile immediately. Profiles are stored in your user configuration directory, not inside the project being split.
 
@@ -56,11 +56,13 @@ Use **Use repository root** only when you intend to scan the whole repository. T
 
 While Repository Mode is enabled, the normal Output destination, Use subfolder, Create optional .gitignore, Extended AI context, Group multi-file results, and Force refresh controls are locked. Their profile values are retained; switching modes does not silently rewrite those settings. The handoff folder can be changed to another safe repository-relative path. Invalid or unsafe paths are reported instead of silently replaced.
 
+The Repository tab also contains **Respect .gitignore** (on by default), **Include untracked files** (off by default), and **Ignore folders** (default: docs, tests, backups). The ignore-folder list fully excludes matching folders/files from the handoff and can be cleared. Turning off Respect .gitignore automatically checks Include untracked files and warns that ignored/untracked local content may be scanned. The CLI requires both `--no-gitignore` and `--include-untracked` to bypass source ignore rules. Handoff visibility and Riri safety exclusions continue to apply even in bypass mode.
+
 Run **Estimate** to execute the same read-only Repository Mode inventory planner used by Split. Review untracked-file/global-exclude uncertainty, secret-pattern warnings, truncation, and broad-run confirmation details. When Split Now requires untracked acknowledgement, broad-run confirmation, or orphan recovery, the GUI presents a separate explicit retry prompt and repeats the preflight. A handoff containing modified or extra files is a read-only refusal: Riri does not offer the legacy Purge or Check Integrity actions for it.
 
 **Verify Parts** verifies the whole published handoff and optionally checks whether source files have changed. **Join Parts** asks you to select one individual `*_part` directory inside the handoff's `packs/` folder. **Clean Output** asks for confirmation before deleting the entire verified handoff; it refuses with exit code 3 if it finds modified or extra files. **Open Folder** opens the last published handoff, or the resolved handoff location when it exists.
 
-After Split succeeds, manually review the handoff and inspect `git status`. Use Git yourself to stage and commit only the files you intend to share. Riri never stages or commits files automatically. Repository Mode and its handoff folder setting are saved with the active Project 1–5 profile. **6 · Default** resets Repository Mode to off and the handoff folder to `riri-ai-handoff` for the current working session; it does not overwrite saved Project 1–5 profiles unless you explicitly save.
+After Split succeeds, manually review the handoff and inspect `git status`. Use Git yourself to stage and commit only the files you intend to share. Riri never stages or commits files automatically. Repository Mode and its ignore preferences are saved with the active Project 1–5 profile. **6 · Default** resets Repository Mode to off, the handoff folder to `riri-ai-handoff`, and ignore preferences to their safe defaults for the current working session; it does not overwrite saved Project 1–5 profiles unless you explicitly save.
 
 ## Command-line examples
 

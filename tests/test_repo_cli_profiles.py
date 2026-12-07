@@ -37,6 +37,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
         self.assertIs(args.repo_mode, False)
         self.assertIsNone(args.repo_handoff_dir)
         self.assertIs(args.include_untracked, False)
+        self.assertIs(args.no_gitignore, False)
         self.assertIs(args.use_repo_root, False)
         self.assertIs(args.manual_repo_root, False)
         self.assertIs(args.confirm_broad_run, False)
@@ -52,6 +53,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
                 ("repo-mode + output", ("--repo-mode", "--output", str(root / "external"), "--dry-run")),
                 ("handoff-dir without repo-mode", ("--repo-handoff-dir", "handoff")),
                 ("include-untracked without repo-mode", ("--include-untracked",)),
+                ("no-gitignore without repo-mode", ("--no-gitignore",)),
                 ("use-repo-root without repo-mode", ("--use-repo-root",)),
                 ("manual-repo-root without repo-mode", ("--manual-repo-root",)),
                 ("confirm-broad-run without repo-mode", ("--confirm-broad-run",)),
@@ -459,6 +461,25 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(code, 2, output)
             self.assertIn("max_total_parts", output)
             self.assertEqual(self._snapshot(root), before)
+
+
+    def test_no_gitignore_requires_repository_mode_and_untracked_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            for flags in (
+                ("--repo-mode", "--no-gitignore", "--dry-run"),
+                ("--repo-mode", "--no-gitignore"),
+            ):
+                with self.subTest(flags=flags):
+                    code, output = self._run("split", root, *flags)
+                    self.assertEqual(code, 2, output)
+                    self.assertIn("--include-untracked", output)
+
+            code, output = self._run(
+                "split", root, "--repo-mode", "--ignore", "!keep.py", "--dry-run",
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("! negation", output)
 
 
 if __name__ == "__main__":

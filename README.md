@@ -23,7 +23,7 @@ The **Default** action applies the built-in baseline to the current session with
 2. Run **Estimate** to review approximate file, part, size, token, and time projections.
 3. Optionally use **Dry Run** from the command line to preview file selection and destination without writing output; it is not required for normal use. Then choose **Split Now**.
 4. Use the rightmost **Open Folder** action to open the folder containing the first navigation index. Start with `0_INDEX_<project>.md` for a multi-file scan, or `0_INDEX_<source>.md` for a single source file. Follow its links to `P…L…_<source>` part files.
-5. Use **Clean Output** to remove unchanged Riri-generated results that are still owned by the selected output root.
+5. Use **Clean Output** to review the complete ownership-verified cleanup preview, then move eligible Riri-owned results to the OS Recycle Bin by default.
 
 Compact output is the default. Each source folder contains a small navigation index, a separate symbol catalog, and machine-only 1_MANIFEST.json. Extended context adds 2_README_AI.md and exact per-part context links; do not load the manifest into an AI prompt.
 
@@ -34,6 +34,10 @@ Repository Mode creates a repository-relative AI handoff at `riri-ai-handoff/` (
 Repository Mode locks the ordinary output destination and incompatible output overrides without changing their saved profile values. Estimate and Split use the same read-only inventory planner. The preflight may require explicit acknowledgement for unknown Git tracking/global excludes, a broad run, or interrupted handoff recovery. A modified or extra handoff is never automatically purged or overwritten. Verify checks the handoff; Join selects one part pack under `packs/`; Clean removes the entire verified handoff only when its contents remain intact.
 
 After publication, inspect the generated files and `git status` yourself. Stage and commit only the handoff files you intentionally reviewed. Riri never runs Git commit or staging commands. The **6 · Default** preset turns Repository Mode off for the working session and restores the `riri-ai-handoff` default without changing saved Project 1–5 profiles.
+
+Repository Mode respects source .gitignore rules by default and excludes the user-configured **Ignore folders** (default: docs, tests, backups) from the handoff. Clearing that field removes these additional exclusions. **Include untracked files** is off by default. Turning off **Respect .gitignore** automatically opts in to untracked files and displays a warning because ignored local files may enter the handoff. The CLI equivalent is `--no-gitignore --include-untracked`; the pair is mandatory. Riri still enforces handoff visibility, built-in safety exclusions, sensitive-path filtering, and user ignore patterns.
+
+**Clean Output** previews all eligible Riri-owned targets before confirmation. The default cleanup destination is the OS Recycle Bin; if the operation is unavailable or unsafe, cleanup fails closed rather than silently falling back to permanent deletion.
 
 ## Documentation
 
