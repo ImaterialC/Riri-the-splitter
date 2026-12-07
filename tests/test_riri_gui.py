@@ -830,5 +830,103 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             for node in ast.walk(states)
         ))
 
+    def test_clean_preview_displays_refusal_plan_details_for_nonzero_exit_codes(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        cases = (
+            (
+                3,
+                "modified_or_extra",
+                "showwarning",
+                "subpart/core/user.txt",
+                "User-modified file was preserved",
+            ),
+            (
+                2,
+                "unowned_or_corrupt",
+                "showerror",
+                "legacy-index.md",
+                "Legacy index hash is missing",
+            ),
+        )
+        for code, status, modal, preserved_path, reason in cases:
+            plan = {
+                "schema_version": 1,
+                "mode": "normal",
+                "status": status,
+                "delete_mode": "recycle_bin",
+                "target_root": "C:/Reference/Splitter",
+                "will_remove_subfolder": False,
+                "targets": ["subpart/core/alpha_part/"],
+                "preserved": [{"path": preserved_path, "reason": reason}],
+                "message": f"{status} refusal details",
+            }
+            dashboard = SimpleNamespace(
+                pending_clean={"token": 4, "raw": "src", "repo_mode": False},
+                source=Value("src"),
+                _source_probe_token=4,
+                repo_mode=Value(False),
+                status=Value(""),
+            )
+            with self.subTest(status=status):
+                with mock.patch(f"riri_splitter.gui.messagebox.{modal}") as show:
+                    RiriDashboard._show_clean_preview(
+                        dashboard, "clean_preview", code, plan,
+                    )
+                show.assert_called_once()
+                details = show.call_args.args[1]
+                self.assertIn(preserved_path, details)
+                self.assertIn(reason, details)
+                self.assertIn("subpart/core/alpha_part/", details)
+
+    def test_clean_passes_output_base_only_for_a_direct_child_use_subfolder(self) -> None:
+        class Value:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            cases = (
+                (base / "Splitter", "Splitter", True),
+                (base / "a" / "b", "a/b", False),
+                (base, "", False),
+            )
+            for effective_folder, subfolder_text, expect_output_base in cases:
+                with self.subTest(folder=effective_folder):
+                    dashboard = SimpleNamespace(
+                        _select_main_tab=mock.Mock(),
+                        clean_to_recycle_bin=Value(True),
+                        repo_mode=Value(False),
+                        output=Value(str(base)),
+                        output_subfolder_enabled=Value(True),
+                        output_subfolder=Value(subfolder_text),
+                        source=Value("source"),
+                        _source_probe_token=4,
+                        status=Value(""),
+                        _log=mock.Mock(),
+                        _run_engine=mock.Mock(),
+                    )
+                    with mock.patch(
+                        "riri_splitter.gui.resolve_output_path",
+                        return_value=effective_folder,
+                    ):
+                        RiriDashboard._clean(dashboard)
+                    preview_args = dashboard._run_engine.call_args.args[0]
+                    clean_args = dashboard.pending_clean["clean_args"]
+                    self.assertEqual("--output-base" in preview_args, expect_output_base)
+                    self.assertEqual("--output-base" in clean_args, expect_output_base)
+
+
 if __name__ == "__main__":
     unittest.main()

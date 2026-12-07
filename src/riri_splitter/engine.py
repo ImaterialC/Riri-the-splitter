@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from html.parser import HTMLParser
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .version import VERSION
 from .log import timestamp_now
@@ -4923,6 +4923,47 @@ def _clean_gitignore_matches(root: Path, record: Any) -> tuple[bool, str]:
     return False, reason if reason != "missing" else "Existing .gitignore is user-authored and is preserved."
 
 
+def _clean_legacy_project_index(
+    root: Path,
+    name: str,
+    marker: Mapping[str, Any],
+) -> tuple[bool, str]:
+    """Verify a pre-Gate-7A v1 project index using its existing raw-byte hash."""
+    if marker.get("marker_version") != 1:
+        return False, "Root index is not recorded as a legacy v1 project index."
+    record = marker.get("project_index")
+    if not isinstance(record, Mapping):
+        return False, "Legacy root index has no recorded ownership hash; preserved."
+    filename = record.get("filename")
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or Path(filename).name != filename
+        or filename != name
+        or not (filename == INDEX_MD or filename == LEGACY_INDEX_MD or filename.startswith("0_INDEX_"))
+    ):
+        return False, "Legacy project-index ownership record does not identify this exact root index."
+    digest = record.get("sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+        return False, "Legacy root index has no valid 64-hex SHA-256 ownership hash; preserved."
+    path = root / filename
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False, "Legacy root index is missing."
+    except OSError as exc:
+        return False, f"Could not inspect legacy root index: {exc}"
+    if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        return False, "Legacy root index is a reparse point or non-regular file."
+    try:
+        actual = sha256_file(path)
+    except OSError as exc:
+        return False, f"Could not hash legacy root index: {exc}"
+    if actual.lower() != digest.lower():
+        return False, "Legacy root index was modified after Riri generated it; preserved."
+    return True, ""
+
+
 def _clean_validate_output_base(root: Path, output_base: str | Path | None) -> bool:
     if output_base is None:
         return False
@@ -4966,11 +5007,10 @@ def _build_normal_clean_plan(
         "preserved": [],
         "message": "The selected output root is absent; nothing was removed.",
     }
-    actions: list[tuple[Path, str]] = []
     try:
         _assert_no_reparse_points_in_path(root, "output root")
         if not os.path.lexists(root):
-            return plan, actions
+            return plan, []
         base_authorized = _clean_validate_output_base(root, output_base)
         root_info = os.lstat(root)
         if repo_publish._is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
@@ -4978,15 +5018,20 @@ def _build_normal_clean_plan(
                 status="unsafe",
                 message="The selected output root is a reparse point or is not a directory.",
             )
-            return plan, actions
+            return plan, []
+
         marker_path = root / ROOT_MARKER
         try:
             marker_info = os.lstat(marker_path)
         except FileNotFoundError:
             marker_info = None
         except OSError as exc:
-            plan.update(status="unsafe", message=f"Could not inspect the output ownership marker: {exc}")
-            return plan, actions
+            plan.update(
+                status="unsafe",
+                failure_code=1,
+                message=f"Could not inspect the output ownership marker: {exc}",
+            )
+            return plan, []
         if (
             marker_info is None
             or repo_publish._is_reparse(marker_path, marker_info)
@@ -4995,223 +5040,278 @@ def _build_normal_clean_plan(
         ):
             plan.update(
                 status="unowned_or_corrupt",
-                preserved=[{"path": ROOT_MARKER, "reason": "A valid Riri output ownership marker is missing or invalid."}],
+                preserved=[{
+                    "path": ROOT_MARKER,
+                    "reason": "A valid Riri output ownership marker is missing or invalid.",
+                }],
                 message="The selected output root is not verifiably Riri-owned; nothing will be removed.",
             )
-            return plan, actions
+            return plan, []
         marker = _load_json(marker_path)
         if marker is None:
-            plan.update(status="unowned_or_corrupt", message="The Riri output ownership marker is unreadable.")
-            return plan, actions
+            plan.update(
+                status="unowned_or_corrupt",
+                preserved=[{"path": ROOT_MARKER, "reason": "The Riri output ownership marker is unreadable."}],
+                message="The Riri output ownership marker is unreadable.",
+            )
+            return plan, []
+
         artifact_records = marker.get("owned_root_artifacts", {})
         if not isinstance(artifact_records, dict):
             artifact_records = {}
-            _clean_record(plan, root, marker_path, "The owned_root_artifacts record is malformed.")
+            _clean_record(
+                plan, root, marker_path,
+                "The owned_root_artifacts record is malformed.",
+            )
 
         eligible_part_dirs: list[Path] = []
-        candidate_paths: set[str] = set()
-        walk_errors: list[str] = []
+        eligible_intermediate_dirs: list[Path] = []
+        root_file_actions: list[tuple[Path, str]] = []
 
-        def on_walk_error(exc: OSError) -> None:
-            walk_errors.append(f"{getattr(exc, 'filename', None) or root}: {exc}")
+        def preserve(path: Path, reason: str) -> None:
+            relative = _clean_relative(root, path)
+            if not any(item.get("path") == relative for item in plan["preserved"]):
+                _clean_record(plan, root, path, reason)
 
-        for current, directories, filenames in os.walk(
-            root, topdown=True, followlinks=False, onerror=on_walk_error
-        ):
-            parent = Path(current)
-            keep_directories: list[str] = []
-            for name in list(directories):
-                candidate = parent / name
+        def inspect_part_directory(candidate: Path) -> bool:
+            """Return true only for a completely verified, unchanged owned part directory."""
+            if _contains_reparse_point(candidate):
+                preserve(candidate, "Part directory contains a symlink, junction, or reparse point.")
+                return False
+            if not _owned_part_dir(candidate):
+                preserve(candidate, "Part directory is not verifiably owned by Riri.")
+                return False
+            try:
+                manifest = load_part_manifest(candidate)
+                _expected_part_artifacts(candidate, manifest)
+                changed, details = _owned_directory_has_manual_changes(candidate)
+            except OSError:
+                raise
+            except (ValueError, RuntimeError) as exc:
+                preserve(candidate, f"Part ownership verification failed: {exc}")
+                return False
+            if changed and not delete_modified:
+                preserve(
+                    candidate,
+                    "Modified or extra files were found: " + ", ".join(details[:8]),
+                )
+                return False
+            eligible_part_dirs.append(candidate)
+            return True
+
+        def contains_repository_handoff_marker(directory: Path) -> bool:
+            # Legacy Clean must never enter a Repository Mode handoff, even if
+            # that handoff lives below a normal output root.
+            return os.path.lexists(directory / repo_inventory.HANDOFF_MARKER_FILENAME)
+
+        def scan_intermediate_directory(directory: Path) -> tuple[int, bool]:
+            """Scan recursively and classify a mirrored directory bottom-up.
+
+            A directory is removable only when it contains at least one eligible
+            Riri part descendant and every entry below it is itself verified:
+            eligible part directories or eligible intermediate directories.
+            Empty/user directories and every unknown file are preserved.
+            """
+            try:
+                directory_info = os.lstat(directory)
+            except OSError as exc:
+                raise OSError(f"Could not re-verify mirrored output directory {directory}: {exc}") from exc
+            if repo_publish._is_reparse(directory, directory_info) or not stat.S_ISDIR(directory_info.st_mode):
+                preserve(directory, "Directory became a symlink, junction, reparse point, or non-directory.")
+                return 0, False
+            if contains_repository_handoff_marker(directory):
+                preserve(
+                    directory,
+                    "Repository Mode handoff boundary detected; legacy Clean will not descend into it.",
+                )
+                return 0, False
+            try:
+                children = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+            except OSError as exc:
+                raise OSError(f"Could not completely inspect mirrored output directory {directory}: {exc}") from exc
+
+            if not children:
+                preserve(directory, "Empty directory is not identified as a Riri-owned output container.")
+                return 0, False
+
+            part_descendants = 0
+            subtree_is_fully_owned = True
+
+            for child in children:
                 try:
-                    info = os.lstat(candidate)
+                    info = os.lstat(child)
                 except OSError as exc:
-                    plan.update(
-                        status="unsafe",
-                        failure_code=1,
-                        message=f"Clean could not completely inspect directory {candidate}: {exc}",
-                    )
-                    return plan, []
-                if repo_publish._is_reparse(candidate, info) or not stat.S_ISDIR(info.st_mode):
-                    _clean_record(plan, root, candidate, "Directory is a symlink, junction, reparse point, or non-directory.")
+                    raise OSError(f"Could not inspect mirrored output entry {child}: {exc}") from exc
+
+                if repo_publish._is_reparse(child, info):
+                    preserve(child, "Symlink, junction, or reparse entry is preserved.")
+                    subtree_is_fully_owned = False
                     continue
-                if _clean_candidate_name(name):
-                    candidate_paths.add(os.path.normcase(os.path.abspath(os.fspath(candidate))))
-                    try:
-                        if _contains_reparse_point(candidate):
-                            _clean_record(plan, root, candidate, "Part directory contains a symlink or reparse point.")
-                        elif not _owned_part_dir(candidate):
-                            _clean_record(plan, root, candidate, "Part directory is not verifiably owned by Riri.")
-                        else:
-                            manifest = load_part_manifest(candidate)
-                            _expected_part_artifacts(candidate, manifest)
-                            changed, details = _owned_directory_has_manual_changes(candidate)
-                            if changed and not delete_modified:
-                                _clean_record(
-                                    plan, root, candidate,
-                                    "Modified or extra files were found: " + ", ".join(details[:8]),
-                                )
-                            else:
-                                eligible_part_dirs.append(candidate)
-                        # A recognized part pack is an ownership boundary. Never
-                        # classify its internal generated files as root artifacts.
-                    except OSError as exc:
-                        plan.update(
-                            status="unsafe",
-                            failure_code=1,
-                            message=f"Clean could not complete the ownership scan for {candidate}: {exc}",
+
+                if stat.S_ISDIR(info.st_mode):
+                    if contains_repository_handoff_marker(child):
+                        preserve(
+                            child,
+                            "Repository Mode handoff boundary detected; legacy Clean will not descend into it.",
                         )
-                        return plan, []
-                    except (ValueError, RuntimeError) as exc:
-                        _clean_record(plan, root, candidate, f"Part ownership verification failed: {exc}")
-                    continue
-                if parent == root and name.casefold() == "subpart":
-                    keep_directories.append(name)
-                    continue
-                _clean_record(plan, root, candidate, "Unrecognized directory; preserved as user content.")
-            directories[:] = keep_directories
+                        subtree_is_fully_owned = False
+                        continue
 
-            for name in filenames:
-                path = parent / name
+                    if _clean_candidate_name(child.name):
+                        if inspect_part_directory(child):
+                            part_descendants += 1
+                        else:
+                            subtree_is_fully_owned = False
+                        # Part directories are ownership boundaries. Never
+                        # reinterpret their internal files as mirrored output.
+                        continue
+
+                    child_parts, child_is_fully_owned = scan_intermediate_directory(child)
+                    part_descendants += child_parts
+                    if not child_is_fully_owned:
+                        subtree_is_fully_owned = False
+                    continue
+
+                if stat.S_ISREG(info.st_mode):
+                    preserve(child, "Unrecognized file in mirrored output directory; preserved as user content.")
+                else:
+                    preserve(child, "Special filesystem entry in mirrored output directory; preserved.")
+                subtree_is_fully_owned = False
+
+            removable = part_descendants > 0 and subtree_is_fully_owned
+            if removable:
+                eligible_intermediate_dirs.append(directory)
+            return part_descendants, removable
+
+        # Inspect only direct root files as root artifacts. Descend recursively
+        # through ordinary directories to find mirrored per-source *_part packs.
+        try:
+            root_children = sorted(root.iterdir(), key=lambda item: item.name.casefold())
+            for child in root_children:
                 try:
-                    info = os.lstat(path)
+                    info = os.lstat(child)
                 except OSError as exc:
-                    plan.update(
-                        status="unsafe",
-                        failure_code=1,
-                        message=f"Clean could not completely inspect file {path}: {exc}",
+                    raise OSError(f"Could not inspect output-root entry {child}: {exc}") from exc
+
+                if child == marker_path:
+                    continue
+                if repo_publish._is_reparse(child, info):
+                    preserve(child, "Symlink, junction, or reparse point at output root; preserved.")
+                    continue
+
+                if stat.S_ISDIR(info.st_mode):
+                    if contains_repository_handoff_marker(child):
+                        preserve(
+                            child,
+                            "Repository Mode handoff boundary detected; legacy Clean will not descend into it.",
+                        )
+                        continue
+                    if _clean_candidate_name(child.name):
+                        inspect_part_directory(child)
+                        continue
+                    scan_intermediate_directory(child)
+                    continue
+
+                if not stat.S_ISREG(info.st_mode):
+                    preserve(child, "Special filesystem object at output root; preserved.")
+                    continue
+
+                name = child.name
+                if name == ".gitignore":
+                    valid, reason = _clean_gitignore_matches(
+                        root, artifact_records.get(".gitignore")
                     )
-                    return plan, []
-                if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
-                    _clean_record(plan, root, path, "Entry is a reparse point or special filesystem object.")
-                    continue
-                if path == marker_path:
-                    continue
-                if parent == root and name == ".gitignore":
-                    valid, reason = _clean_gitignore_matches(root, artifact_records.get(".gitignore"))
                     if valid:
-                        actions.append((path, "file"))
+                        root_file_actions.append((child, "file"))
                     else:
-                        _clean_record(plan, root, path, reason)
+                        preserve(child, reason)
                     continue
+
                 if (
-                    parent == root
-                    and name in artifact_records
-                    and name != ".gitignore"
+                    name in artifact_records
                     and (name == INDEX_MD or name == LEGACY_INDEX_MD or name.startswith("0_INDEX_"))
                 ):
-                    valid, reason = _clean_owned_root_file(root, name, artifact_records.get(name))
-                    if valid:
-                        actions.append((path, "file"))
-                    else:
-                        _clean_record(plan, root, path, reason)
-                    continue
-                if parent == root and (
-                    name in {INDEX_MD, LEGACY_INDEX_MD}
-                    or name.startswith("0_INDEX_")
-                ):
-                    reason = (
-                        "Legacy root index has no recorded raw-byte ownership hash; preserved."
-                        if marker.get("marker_version") == 1 and not artifact_records
-                        else "Root index is not recorded as a Riri-owned artifact; preserved."
+                    valid, reason = _clean_owned_root_file(
+                        root, name, artifact_records.get(name)
                     )
-                    _clean_record(plan, root, path, reason)
+                    if valid:
+                        root_file_actions.append((child, "file"))
+                    else:
+                        preserve(child, reason)
                     continue
-                _clean_record(plan, root, path, "Unrecognized file; preserved as user content.")
 
-        if walk_errors:
+                if name in {INDEX_MD, LEGACY_INDEX_MD} or name.startswith("0_INDEX_"):
+                    valid, reason = _clean_legacy_project_index(root, name, marker)
+                    if valid:
+                        root_file_actions.append((child, "file"))
+                    else:
+                        preserve(child, reason)
+                    continue
+
+                preserve(child, "Unrecognized file at output root; preserved as user content.")
+
+        except OSError as exc:
             plan.update(
                 status="unsafe",
                 failure_code=1,
-                message=f"Clean preflight could not completely inspect {len(walk_errors)} directory/directories.",
+                targets=[],
+                message=f"Clean could not completely inspect the output tree: {exc}",
             )
-            for item in walk_errors[:20]:
-                plan["preserved"].append({"path": ".", "reason": item})
             return plan, []
 
-        # A subpart directory is removable only when every child is one of the
-        # eligible Riri packs scheduled above and no unknown content remains.
-        subpart = root / "subpart"
-        if os.path.lexists(subpart):
-            try:
-                subpart_info = os.lstat(subpart)
-                if repo_publish._is_reparse(subpart, subpart_info) or not stat.S_ISDIR(subpart_info.st_mode):
-                    _clean_record(plan, root, subpart, "subpart is not a safe ordinary directory.")
-                else:
-                    retained: list[Path] = []
-                    for child in subpart.iterdir():
-                        key = os.path.normcase(os.path.abspath(os.fspath(child)))
-                        if key not in candidate_paths or child not in eligible_part_dirs:
-                            retained.append(child)
-                    if retained:
-                        for child in retained:
-                            if not any(item["path"] == _clean_relative(root, child) for item in plan["preserved"]):
-                                _clean_record(plan, root, child, "subpart contains unknown or preserved content.")
-                    else:
-                        actions.append((subpart, "directory"))
-            except OSError as exc:
-                plan.update(
-                    status="unsafe",
-                    failure_code=1,
-                    message=f"Clean could not completely inspect subpart: {exc}",
-                )
-                return plan, []
-
-        # If output-base explicitly authorizes the direct-child container and
-        # every item below it is Riri-owned, treat the entire folder as one item.
         all_owned = not plan["preserved"]
+        part_actions = [
+            (path, "part")
+            for path in sorted(
+                eligible_part_dirs,
+                key=lambda item: (len(item.parts), os.fspath(item).casefold()),
+                reverse=True,
+            )
+        ]
+        intermediate_actions = [
+            (path, "directory")
+            for path in sorted(
+                eligible_intermediate_dirs,
+                key=lambda item: (len(item.parts), os.fspath(item).casefold()),
+                reverse=True,
+            )
+        ]
+        marker_actions = [(marker_path, "marker")] if all_owned else []
+        ordered_actions = part_actions + root_file_actions + intermediate_actions + marker_actions
+
+        # The direct-child output-base guard is the only authorization to
+        # remove the output folder itself. For Trash, that verified folder is
+        # moved as one item; permanent removal uses the exact bottom-up order.
         if base_authorized and all_owned:
-            plan["will_remove_subfolder"] = True
-            plan["targets"] = [root.name + "/"]
-            plan["message"] = "Every item in this direct-child output folder is verified Riri-owned."
-            plan["status"] = "ready"
-            internal_actions = [
-                *((path, "part") for path in sorted(
-                    eligible_part_dirs, key=lambda item: len(item.parts), reverse=True
-                )),
-                *((path, kind) for path, kind in actions if kind == "file"),
-                *((path, "directory") for path, kind in actions if path == subpart),
-                (marker_path, "marker"),
-                (root, "remove_root"),
-            ]
+            plan.update(
+                status="ready",
+                will_remove_subfolder=True,
+                targets=[root.name + "/"],
+                message="Every item in this direct-child output folder is verified Riri-owned.",
+            )
             if recycle_bin:
                 return plan, [(root, "whole_root")]
-            return plan, internal_actions
+            return plan, ordered_actions
 
-        if not plan["preserved"]:
-            actions.append((marker_path, "marker"))
-        # Stable deletion ordering: packs first, generated files next, empty
-        # subpart after its children, and marker strictly last.
-        part_actions = sorted(
-            ((path, kind) for path, kind in actions if kind == "part"),
-            key=lambda item: len(item[0].parts),
-            reverse=True,
-        )
-        known_actions = [
-            (path, kind) for path, kind in actions
-            if kind not in {"part", "marker"} and path != subpart
-        ]
-        if not eligible_part_dirs:
-            # The walk intentionally recognizes packs before file traversal.
-            # Add their removal actions after the complete verification pass.
-            pass
-        part_actions = [(path, "part") for path in sorted(
-            eligible_part_dirs, key=lambda item: len(item.parts), reverse=True
-        )]
-        subpart_actions = [(path, kind) for path, kind in actions if path == subpart]
-        marker_actions = [(marker_path, "marker")] if not plan["preserved"] else []
-        actions = part_actions + known_actions + subpart_actions + marker_actions
-
-        if actions:
-            plan["targets"] = [_clean_relative(root, path) + ("/" if kind in {"part", "directory"} else "") for path, kind in actions]
-            plan["status"] = "ready"
-            plan["message"] = "Verified Riri-owned output items are eligible for cleanup."
+        if ordered_actions:
+            plan.update(
+                status="ready",
+                targets=[
+                    _clean_relative(root, path) + ("/" if kind in {"part", "directory"} else "")
+                    for path, kind in ordered_actions
+                ],
+                message="Verified Riri-owned output items are eligible for cleanup.",
+            )
         else:
-            plan["status"] = "nothing_to_clean"
-            plan["message"] = "No unchanged Riri-owned output items are eligible for cleanup."
-        return plan, actions
+            plan.update(
+                status="nothing_to_clean",
+                message="No unchanged Riri-owned output items are eligible for cleanup.",
+            )
+        return plan, ordered_actions
     except (OSError, RuntimeError, ValueError) as exc:
         plan.update(
             status="unsafe",
+            failure_code=1 if isinstance(exc, OSError) else 2,
             targets=[],
             message=f"Clean preflight failed closed: {exc}",
         )
@@ -5227,32 +5327,41 @@ def _clean_remove_one(
     delete_modified: bool = False,
 ) -> None:
     if kind == "part":
-        if (
-            not _owned_part_dir(path)
-            or _contains_reparse_point(path)
-            or (_owned_directory_has_manual_changes(path)[0] and not delete_modified)
-        ):
-            raise RuntimeError(f"Part directory changed or is no longer clean: {path}")
+        if not _owned_part_dir(path) or _contains_reparse_point(path):
+            raise RuntimeError(f"Part directory changed or is no longer safely owned: {path}")
+        if _owned_directory_has_manual_changes(path)[0] and not delete_modified:
+            raise RuntimeError(f"Part directory contains modified or extra files: {path}")
     elif kind == "file":
         info = os.lstat(path)
         if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
             raise RuntimeError(f"Root artifact became unsafe: {path}")
+        loaded_marker = _load_json(root / ROOT_MARKER)
+        marker = loaded_marker if isinstance(loaded_marker, Mapping) else {}
+        root_artifacts = marker.get("owned_root_artifacts", {})
+        if not isinstance(root_artifacts, Mapping):
+            root_artifacts = {}
         if path.name == ".gitignore":
-            marker = _load_json(root / ROOT_MARKER) or {}
-            valid, reason = _clean_gitignore_matches(root, marker.get("owned_root_artifacts", {}).get(".gitignore"))
-        else:
-            marker = _load_json(root / ROOT_MARKER) or {}
-            valid, reason = _clean_owned_root_file(
-                root, path.name, marker.get("owned_root_artifacts", {}).get(path.name)
+            valid, reason = _clean_gitignore_matches(
+                root, root_artifacts.get(".gitignore")
             )
+        elif path.name in root_artifacts:
+            valid, reason = _clean_owned_root_file(
+                root, path.name, root_artifacts.get(path.name)
+            )
+        else:
+            valid, reason = _clean_legacy_project_index(root, path.name, marker)
         if not valid:
             raise RuntimeError(f"Root artifact changed before cleanup: {path}: {reason}")
     elif kind == "directory":
         info = os.lstat(path)
-        if repo_publish._is_reparse(path, info) or not stat.S_ISDIR(info.st_mode) or any(path.iterdir()):
-            raise RuntimeError(f"subpart is no longer an empty ordinary directory: {path}")
+        if repo_publish._is_reparse(path, info) or not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError(f"Mirrored output directory became unsafe: {path}")
+        try:
+            if any(path.iterdir()):
+                raise RuntimeError(f"Mirrored output directory is no longer empty: {path}")
+        except OSError as exc:
+            raise RuntimeError(f"Could not verify mirrored output directory {path}: {exc}") from exc
     elif kind == "marker":
-        # The caller performs the final empty-root verification before this action.
         info = os.lstat(path)
         if (
             repo_publish._is_reparse(path, info)
@@ -5263,21 +5372,28 @@ def _clean_remove_one(
             raise RuntimeError("Riri output ownership marker changed before final removal.")
         if any(child != path for child in root.iterdir()):
             raise RuntimeError("Ownership marker cannot be removed while any other root item remains.")
+
     if recycle_bin:
         from . import trash
         try:
             trash.move_to_trash(path)
         except trash.TrashError as exc:
-            raise RuntimeError(f"Recycle Bin unavailable; no permanent deletion fallback was attempted: {exc}") from exc
+            raise RuntimeError(
+                f"Recycle Bin unavailable; no permanent deletion fallback was attempted: {exc}"
+            ) from exc
         return
-    if kind in {"part"}:
-        if not _contains_reparse_point(path):
-            _rmtree_writable(path)
-            return
-    elif kind == "directory":
+
+    if kind == "part":
+        # Never silently skip a reparse-containing tree: doing so would allow
+        # later parent-directory removal to proceed on a false ownership plan.
+        if _contains_reparse_point(path):
+            raise RuntimeError(f"Part directory acquired a symlink or reparse point before removal: {path}")
+        _rmtree_writable(path)
+        return
+    if kind == "directory":
         path.rmdir()
         return
-    elif kind in {"file", "marker"}:
+    if kind in {"file", "marker"}:
         try:
             path.unlink()
         except PermissionError:
@@ -5350,11 +5466,19 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 return 3
             if plan["status"] != "ready":
                 return 2
-            return repo_handoff.clean_repository_handoff(
+            clean_code = repo_handoff.clean_repository_handoff(
                 root,
                 yes=bool(getattr(args, "yes", False)),
                 recycle_bin=recycle_bin,
             )
+            if clean_code == 3:
+                _emit_repo_decision(
+                    "modified_or_extra",
+                    None,
+                    handoff_rel=root.name,
+                    operation="clean",
+                )
+            return clean_code
 
         plan, actions = _build_normal_clean_plan(
             root,

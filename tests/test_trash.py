@@ -314,5 +314,28 @@ class TrashTests(unittest.TestCase):
             self.assertEqual(list(elsewhere.iterdir()), [])
 
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Ancestor symlink test is Linux-specific")
+    def test_move_to_trash_rejects_symlinked_target_ancestor_before_tree_walk(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            real_parent = base / "real-parent"
+            real_parent.mkdir()
+            target = real_parent / "safe.txt"
+            target.write_text("keep", encoding="utf-8")
+            linked_parent = base / "linked-parent"
+            try:
+                linked_parent.symlink_to(real_parent, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks are unavailable: {exc}")
+
+            alias_target = linked_parent / "safe.txt"
+            with mock.patch.object(trash, "_walk_verified") as walk:
+                with self.assertRaises(trash.TrashUnavailableError):
+                    trash.move_to_trash(alias_target)
+            walk.assert_not_called()
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
 if __name__ == "__main__":
     unittest.main()

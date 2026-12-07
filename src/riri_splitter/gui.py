@@ -2608,6 +2608,35 @@ class RiriDashboard:
             )
             self.status.set("Clean preview expired; run Clean again.")
             return
+        if not isinstance(plan, Mapping):
+            if code != 0:
+                meanings = {
+                    1: "Clean could not completely inspect or process the selected output.",
+                    2: "Clean refused an unsafe, unowned, corrupt, or unavailable Recycle Bin target.",
+                    3: "Clean refused because the target changed or contains modified/extra repository handoff content.",
+                }
+                messagebox.showerror(
+                    "Clean Preflight Failed",
+                    f"{meanings.get(code, 'Clean preflight failed.')}\n\n"
+                    "No permanent-delete fallback was attempted. Review the activity log.",
+                )
+                self.status.set(f"Clean preflight failed with exit code {code}.")
+            else:
+                messagebox.showerror(
+                    "Clean Preview Unavailable",
+                    "The engine did not return a valid, schema-checked CleanPlan. Nothing was removed.",
+                )
+                self.status.set("Clean preview unavailable; no files were removed.")
+            return
+        status = plan.get("status")
+        if status in {"modified_or_extra", "unowned_or_corrupt", "unsafe"}:
+            details = format_clean_confirmation_text(plan)
+            if status == "modified_or_extra":
+                messagebox.showwarning("Clean Refused — Modified Content", details)
+            else:
+                messagebox.showerror("Clean Refused — Ownership Not Verified", details)
+            self.status.set(f"Clean refused ({status}); no files were removed.")
+            return
         if code != 0:
             meanings = {
                 1: "Clean could not completely inspect or process the selected output.",
@@ -2621,14 +2650,6 @@ class RiriDashboard:
             )
             self.status.set(f"Clean preflight failed with exit code {code}.")
             return
-        if not isinstance(plan, Mapping):
-            messagebox.showerror(
-                "Clean Preview Unavailable",
-                "The engine did not return a valid, schema-checked CleanPlan. Nothing was removed.",
-            )
-            self.status.set("Clean preview unavailable; no files were removed.")
-            return
-        status = plan.get("status")
         if status == "nothing_to_clean" or not plan.get("targets"):
             messagebox.showinfo(
                 "Nothing to Clean",
@@ -2675,11 +2696,19 @@ class RiriDashboard:
                 bool(self.output_subfolder_enabled.get()),
                 self.output_subfolder.get(),
             ).expanduser()
-            output_base = (
-                self.output.get().strip()
-                if bool(self.output_subfolder_enabled.get()) and self.output.get().strip()
-                else None
-            )
+            output_base = None
+            output_text = self.output.get().strip()
+            if bool(self.output_subfolder_enabled.get()) and output_text:
+                base_path = Path(normalize_path_text(output_text)).expanduser().absolute()
+                def clean_path_key(path: Path) -> str:
+                    return os.path.normcase(
+                        os.path.normpath(os.path.abspath(os.fspath(path)))
+                    )
+                folder_key = clean_path_key(folder)
+                base_key = clean_path_key(base_path)
+                parent_key = clean_path_key(folder.parent)
+                if folder_key != base_key and parent_key == base_key:
+                    output_base = os.fspath(base_path)
             preview_args = build_clean_engine_args(
                 folder,
                 recycle_bin=recycle_bin,

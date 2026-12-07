@@ -355,6 +355,7 @@ def _macos_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
 def move_to_trash(path: str | os.PathLike[str]) -> Path:
     """Move one existing file or directory to OS Trash, or fail closed."""
     target = Path(path).expanduser().absolute()
+    _assert_existing_components_nonreparse(target)
     entries = _walk_verified(target)
     if os.name == "nt":
         return _windows_move(target, entries)
