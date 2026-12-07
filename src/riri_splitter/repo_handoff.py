@@ -869,13 +869,34 @@ def _build_stage(
                 part_dir_override=pack_dir,
             )
             _check_deadline(deadline)
-            if not isinstance(result, Mapping) or result.get("status") != "split":
+            if isinstance(result, Mapping) and result.get("status") == "kept":
+                if pack_dir.is_symlink():
+                    raise repo_publish.PublishSafetyError(
+                        "Native pack generation left an unsafe directory for a kept source."
+                    )
+                if pack_dir.exists():
+                    repo_publish._assert_no_reparse_points(pack_dir, require_exists=True)
+                    if not pack_dir.is_dir():
+                        raise repo_publish.PublishSafetyError(
+                            "Native pack generation left a non-directory artifact for a kept source."
+                        )
+                    try:
+                        next(pack_dir.iterdir())
+                    except StopIteration:
+                        pack_dir.rmdir()
+                    else:
+                        raise repo_publish.PublishSafetyError(
+                            "Native pack generation left files for a source it kept whole."
+                        )
+                record["split"] = False
+            elif not isinstance(result, Mapping) or result.get("status") != "split":
                 reason = result.get("reason", result.get("status", "unknown")) if isinstance(result, Mapping) else "invalid result"
                 raise repo_publish.PublishSafetyError(
                     "Native pack generation did not split the selected source: " + _scrub_host_text(reason, root)
                 )
-            pack_rel = f"packs/{pack_dir.name}"
-            _pack_file_record(pack_dir, pack_rel, record, engine_module)
+            else:
+                pack_rel = f"packs/{pack_dir.name}"
+                _pack_file_record(pack_dir, pack_rel, record, engine_module)
         else:
             if mapped_hashed_bytes + int(item["byte_size"]) <= MAX_MAPPED_HASH_BYTES:
                 raw_hash, lf_hash, size, lf_applicable = hash_source_dual(source, encoding=encoding)
@@ -898,6 +919,17 @@ def _build_stage(
                 })
                 snapshots.append(_stat_snapshot(source, before))
         files.append(record)
+
+    if packs_dir.is_symlink():
+        raise repo_publish.PublishSafetyError("The staged packs path became a reparse point.")
+    if packs_dir.exists():
+        repo_publish._assert_no_reparse_points(packs_dir, require_exists=True)
+        if not packs_dir.is_dir():
+            raise repo_publish.PublishSafetyError("The staged packs path is not a directory.")
+        try:
+            next(packs_dir.iterdir())
+        except StopIteration:
+            packs_dir.rmdir()
 
     _check_deadline(deadline)
     git_head_sha, git_head_status = _read_git_head(scope)
