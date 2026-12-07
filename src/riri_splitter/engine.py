@@ -4932,11 +4932,16 @@ def _clean_validate_output_base(root: Path, output_base: str | Path | None) -> b
     base_resolved = base.resolve(strict=True)
     if not base_resolved.is_dir():
         raise RuntimeError("The --output-base path is not an existing directory.")
-    root_key = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(root))))
+    # Windows temp roots can be entered through an 8.3 alias (RUNNER~1)
+    # while resolve() returns the long spelling. Canonicalize both existing
+    # paths before comparing; do not compare a resolved parent to an alias.
+    root_resolved = root.resolve(strict=True)
+    root_key = os.path.normcase(os.path.normpath(os.fspath(root_resolved)))
     base_key = os.path.normcase(os.path.normpath(os.fspath(base_resolved)))
     if root_key == base_key:
         raise RuntimeError("--output-base must not be the effective output root.")
-    parent_key = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(root.parent))))
+    parent_resolved = root.parent.resolve(strict=True)
+    parent_key = os.path.normcase(os.path.normpath(os.fspath(parent_resolved)))
     if parent_key != base_key:
         raise RuntimeError("--output-base must be the direct parent of the effective output root.")
     return True

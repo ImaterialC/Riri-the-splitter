@@ -911,7 +911,12 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
                             "clean", handoff, "--yes", "--recycle-bin",
                         )
             self.assertEqual(code, 0, output)
-            mover.assert_called_once_with(handoff)
+            mover.assert_called_once()
+            moved_path = Path(mover.call_args.args[0])
+            self.assertEqual(
+                os.path.normcase(os.path.normpath(os.fspath(moved_path))),
+                os.path.normcase(os.path.normpath(os.fspath(handoff.resolve()))),
+            )
             self.assertGreaterEqual(state["inspected_under_lock"], 2)
             self.assertTrue(handoff.is_dir(), "The mocked Trash move must not mutate the test fixture.")
 
