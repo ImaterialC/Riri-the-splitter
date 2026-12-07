@@ -1116,8 +1116,17 @@ def _check_fallback_handoff_visibility(
 
 
 def _user_ignore(path_rel: str, filename: str, patterns: list[str]) -> bool:
+    def matches(value: str, pattern: str) -> bool:
+        normalized_value = str(value).replace("\\", "/").rstrip("/")
+        normalized_pattern = str(pattern).replace("\\", "/").rstrip("/")
+        if not normalized_pattern:
+            return False
+        return fnmatch.fnmatchcase(
+            normalized_value.casefold(), normalized_pattern.casefold()
+        )
+
     return any(
-        fnmatch.fnmatch(filename, pattern) or fnmatch.fnmatch(path_rel, pattern)
+        matches(filename, pattern) or matches(path_rel, pattern)
         for pattern in patterns
         if pattern
     )
@@ -1332,6 +1341,11 @@ def _walk_inventory(
             except RepositoryInventoryError:
                 inventory_complete = False
                 add_rollup(child, "invalid_utf8_path")
+                continue
+
+            child_rel_to_scan = child.relative_to(scan_scope).as_posix()
+            if _user_ignore(child_rel_to_scan, dirname, user_patterns):
+                add_rollup(child, "user_ignore_directory")
                 continue
 
             child_depth = depth + 1
@@ -1823,12 +1837,14 @@ def _estimate_parts(
             math.ceil(byte_size / max_bytes),
             math.ceil(tokens / max_tokens),
         )
-        # Reaching any configured split threshold makes the file a split
-        # target even when its aggregate loads would fit in one part.
-        parts = max(2, minimum)
+        if minimum < 2:
+            return False, 0, 0, False
+        parts = minimum
         infeasible = False
     else:
         requested = max(2, int(target_parts))
+        if line_count < 2:
+            return False, 0, 0, False
         minimum = max(
             1,
             math.ceil(line_count / max_lines),

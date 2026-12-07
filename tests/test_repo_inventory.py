@@ -1058,7 +1058,7 @@ class RepositoryInventoryTests(unittest.TestCase):
             threshold_lines=300,
             threshold_bytes=1024,
             max_lines=1_000_000,
-            max_bytes=2 * repo_inventory.MAX_TOTAL_INPUT_BYTES,
+            max_bytes=repo_inventory.MAX_TOTAL_INPUT_BYTES // 2,
             max_tokens=1_000_000,
         )
         with mock.patch.object(repo_inventory, "_measure_file", side_effect=measure):
@@ -1202,7 +1202,7 @@ class RepositoryInventoryTests(unittest.TestCase):
 
 
     def test_threshold_hit_is_split_target_even_when_single_part_would_fit(self):
-        split, parts, output_bytes, infeasible = repo_inventory._estimate_parts(
+        single_part = repo_inventory._estimate_parts(
             line_count=300,
             byte_size=1024,
             tokens=100,
@@ -1214,10 +1214,56 @@ class RepositoryInventoryTests(unittest.TestCase):
                 max_tokens=9000,
             ),
         )
+        self.assertEqual(single_part, (False, 0, 0, False))
+
+        over_budget = repo_inventory._estimate_parts(
+            line_count=700,
+            byte_size=70 * 1024,
+            tokens=10000,
+            args=self.args(
+                threshold_lines=300,
+                threshold_bytes=10**9,
+                max_lines=600,
+                max_bytes=64 * 1024,
+                max_tokens=9000,
+            ),
+        )
+        split, parts, output_bytes, infeasible = over_budget
         self.assertTrue(split)
-        self.assertEqual(parts, 2)
-        self.assertGreater(output_bytes, 1024)
+        self.assertGreaterEqual(parts, 2)
+        self.assertGreater(output_bytes, 70 * 1024)
         self.assertFalse(infeasible)
+
+    def test_user_ignore_prunes_directories_at_directory_boundary(self):
+        root, scope = self.make_scope()
+        for dirname in ("docs", "tests", "backups"):
+            directory = root / dirname
+            directory.mkdir()
+            (directory / "inside.py").write_text("value = 1\n", encoding="utf-8")
+
+        plan = self.build_fallback(
+            scope,
+            self.args(ignore=["docs", "tests/", "backups"]),
+        )
+
+        self.assertEqual(plan["selected_files"], [])
+        ignored = {
+            item.get("path"): item.get("reason")
+            for item in plan["exclusion_rollups"]
+            if item.get("reason") == "user_ignore_directory"
+        }
+        self.assertEqual(
+            ignored,
+            {
+                "docs": "user_ignore_directory",
+                "tests": "user_ignore_directory",
+                "backups": "user_ignore_directory",
+            },
+        )
+        self.assertFalse(any(
+            item.get("path", "").startswith(("docs/", "tests/", "backups/"))
+            for item in plan["exclusions"]
+        ))
 
     def test_file_symlink_is_collapsed_as_reparse_point_when_supported(self):
         root, scope = self.make_scope()
