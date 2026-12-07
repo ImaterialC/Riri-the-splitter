@@ -2013,7 +2013,10 @@ def build_repository_plan(
             ignored_files = {}
             ignored_directories = {}
             invalid_git_paths = 0
-            ignore_mode = "fallback_subset_global_unknown"
+            ignore_mode = (
+                "fallback_gitignore_bypassed"
+                if no_gitignore else "fallback_subset_global_unknown"
+            )
     else:
         walk = None
 
