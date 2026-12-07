@@ -350,6 +350,95 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             self.assertIn("<host-identity>", scrubbed)
             self.assertNotIn("/in/", scrubbed)
 
+    def test_threshold_fit_file_maps_and_only_over_budget_file_is_packed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            mapped_source = root / "within-budget.py"
+            mapped_source.write_text(
+                "".join(f"value_{index:04d} = {index}\\n" for index in range(350)),
+                encoding="utf-8",
+            )
+            split_source = root / "over-budget.py"
+            split_source.write_text(
+                "".join(
+                    f"def function_{index:04d}():\\n    return {index}\\n"
+                    for index in range(450)
+                ),
+                encoding="utf-8",
+            )
+
+            code, output, handoff = self._generate(
+                root,
+                extra_args=(
+                    "--threshold-lines", "300",
+                    "--threshold-bytes", str(1024 * 1024),
+                    "--max-lines", "600",
+                    "--max-bytes", str(64 * 1024),
+                    "--max-tokens", "9000",
+                ),
+            )
+
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            records = {
+                item["canonical_path"]: item
+                for item in manifest["files"]
+            }
+            self.assertFalse(records["within-budget.py"]["split"])
+            self.assertTrue(records["over-budget.py"]["split"])
+            self.assertTrue((handoff / records["over-budget.py"]["pack_rel_path"]).is_dir())
+            self.assertEqual(
+                len(list((handoff / "packs").iterdir())),
+                1,
+            )
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+
+    def test_kept_native_split_result_downgrades_to_mapped_and_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "large.py"
+            source.write_text(
+                "".join(
+                    f"def function_{index:04d}():\\n    return {index}\\n"
+                    for index in range(80)
+                ),
+                encoding="utf-8",
+            )
+
+            def keep_with_empty_pack_dir(*args, **kwargs):
+                part_dir = Path(kwargs["part_dir_override"])
+                part_dir.mkdir()
+                return {
+                    "status": "kept",
+                    "reason": "Fits configured part budgets; source remains whole.",
+                }
+
+            with mock.patch.object(engine, "split_one", side_effect=keep_with_empty_pack_dir):
+                code, output, handoff = self._generate(
+                    root,
+                    extra_args=(
+                        "--threshold-lines", "2",
+                        "--threshold-bytes", "32",
+                        "--max-lines", "12",
+                    ),
+                )
+
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            record = next(
+                item for item in manifest["files"]
+                if item["canonical_path"] == "large.py"
+            )
+            self.assertFalse(record["split"])
+            self.assertIsNotNone(record["source_sha256_raw"])
+            self.assertIsNotNone(record["source_sha256_lf"])
+            self.assertTrue(record["lf_hash_applicable"])
+            self.assertFalse((handoff / "packs").exists())
+
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+
     def test_split_source_with_path_examples_and_common_username_generates_successfully(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = self._make_repo(Path(folder) / "repo")
