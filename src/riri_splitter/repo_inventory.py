@@ -2131,7 +2131,7 @@ def build_repository_plan(
                     })
                     continue
                 tracking_status = "untracked"
-        elif ignore_mode == "fallback_subset_global_unknown":
+        elif ignore_mode in {"fallback_subset_global_unknown", "fallback_gitignore_bypassed"}:
             tracking_status = "tracked_unknown"
         else:
             tracking_status = "manual_non_git"
