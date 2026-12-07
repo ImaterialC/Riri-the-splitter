@@ -355,13 +355,13 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             root = self._make_repo(Path(folder) / "repo")
             mapped_source = root / "within-budget.py"
             mapped_source.write_text(
-                "".join(f"value_{index:04d} = {index}\\n" for index in range(350)),
+                "".join(f"value_{index:04d} = {index}\n" for index in range(350)),
                 encoding="utf-8",
             )
             split_source = root / "over-budget.py"
             split_source.write_text(
                 "".join(
-                    f"def function_{index:04d}():\\n    return {index}\\n"
+                    f"def function_{index:04d}():\n    return {index}\n"
                     for index in range(450)
                 ),
                 encoding="utf-8",
@@ -400,7 +400,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
             source = root / "large.py"
             source.write_text(
                 "".join(
-                    f"def function_{index:04d}():\\n    return {index}\\n"
+                    f"def function_{index:04d}():\n    return {index}\n"
                     for index in range(80)
                 ),
                 encoding="utf-8",
