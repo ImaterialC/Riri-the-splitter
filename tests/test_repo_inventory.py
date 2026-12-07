@@ -1239,7 +1239,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         for dirname in ("docs", "tests", "backups"):
             directory = root / dirname
             directory.mkdir()
-            (directory / "inside.py").write_text("value = 1\\n", encoding="utf-8")
+            (directory / "inside.py").write_text("value = 1\n", encoding="utf-8")
 
         plan = self.build_fallback(
             scope,
