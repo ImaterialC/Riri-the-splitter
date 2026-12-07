@@ -1473,6 +1473,22 @@ class RepositoryInventoryTests(unittest.TestCase):
         )
         self.assertEqual(plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
         self.assertIs(plan["gitignore_bypassed"], True)
+
+        manual_root, manual_scope = self.make_scope(git=False)
+        (manual_root / ".gitignore").write_text("generated/manual.py\n", encoding="utf-8")
+        (manual_root / "generated").mkdir()
+        (manual_root / "generated" / "manual.py").write_text("manual = True\n", encoding="utf-8")
+        manual_plan = repo_inventory.build_repository_plan(
+            manual_scope,
+            self.args(no_gitignore=True, include_untracked=True),
+            engine_module=engine,
+        )
+        self.assertEqual(manual_plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
+        self.assertIs(manual_plan["gitignore_bypassed"], True)
+        self.assertIn(
+            "generated/manual.py",
+            {item["canonical_path"] for item in manual_plan["selected_files"]},
+        )
         selected = {
             item["canonical_path"]: item["tracking_status"]
             for item in plan["selected_files"]

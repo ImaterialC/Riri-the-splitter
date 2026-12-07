@@ -1931,9 +1931,13 @@ def build_repository_plan(
         raise RepositoryInventoryError(f"Unsafe Repository Mode scope: {exc}", 2) from exc
 
     ignore_mode = (
-        "manual_non_git"
-        if not getattr(scope, "is_git_repo", False)
-        else ("fallback_gitignore_bypassed" if no_gitignore else "fallback_subset_global_unknown")
+        "fallback_gitignore_bypassed"
+        if no_gitignore
+        else (
+            "manual_non_git"
+            if not getattr(scope, "is_git_repo", False)
+            else "fallback_subset_global_unknown"
+        )
     )
     git_context: Optional[_GitContext] = None
     validated_git_dir: Optional[Path] = None
