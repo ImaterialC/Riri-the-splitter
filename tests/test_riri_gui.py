@@ -3,12 +3,14 @@ from __future__ import annotations
 import ast
 import json
 import os
+import queue
 import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
+import riri_splitter.gui as riri_gui
 from riri_splitter.dnd import single_drop_path
 from riri_splitter.gui import (
     RiriDashboard,
@@ -1229,6 +1231,276 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         kind, payload = parsed
         self.assertEqual(kind, "RepoDecision")
         self.assertEqual(repo_exit3_route(payload), "collision_detected")
+
+
+class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
+    @staticmethod
+    def _build_headless_dashboard(startup_message: str | None = None):
+        class FakeVar:
+            def __init__(self, value=None):
+                self._value = value
+
+            def get(self):
+                return self._value
+
+            def set(self, value):
+                self._value = value
+
+        class FakeWidget:
+            def __init__(self, parent=None, **kwargs):
+                self.parent = parent
+                self.kwargs = kwargs
+                self.config_calls: list[dict] = []
+
+            def pack(self, **_kwargs):
+                return self
+
+            def grid(self, **_kwargs):
+                return self
+
+            def columnconfigure(self, *_args, **_kwargs):
+                pass
+
+            def rowconfigure(self, *_args, **_kwargs):
+                pass
+
+            def add(self, *_args, **_kwargs):
+                pass
+
+            def select(self, *_args, **_kwargs):
+                pass
+
+            def configure(self, **kwargs):
+                self.config_calls.append(kwargs)
+
+            def destroy(self):
+                pass
+
+        class FakeStyle:
+            def theme_use(self, _name):
+                pass
+
+            def configure(self, *_args, **_kwargs):
+                pass
+
+        class FakeRoot:
+            def __init__(self):
+                self._riri_icon_photo = object()
+                self.after_calls: list[tuple[int, object]] = []
+                self.protocols: dict[str, object] = {}
+
+            def title(self, _value):
+                pass
+
+            def geometry(self, _value):
+                pass
+
+            def minsize(self, _w, _h):
+                pass
+
+            def winfo_children(self):
+                return []
+
+            def protocol(self, name, callback):
+                self.protocols[name] = callback
+
+            def after(self, delay, callback, *_args):
+                self.after_calls.append((delay, callback))
+
+        fake_tk = SimpleNamespace(
+            StringVar=lambda value="": FakeVar(value),
+            BooleanVar=lambda value=False: FakeVar(value),
+            TclError=Exception,
+            PhotoImage=mock.Mock(),
+        )
+        fake_ttk = SimpleNamespace(
+            Style=FakeStyle,
+            Frame=FakeWidget,
+            Notebook=FakeWidget,
+            Label=FakeWidget,
+            Button=FakeWidget,
+            Separator=FakeWidget,
+        )
+        fake_history = SimpleNamespace(
+            close=mock.Mock(),
+            read_new=mock.Mock(return_value=[]),
+        )
+        fake_root = FakeRoot()
+        with (
+            mock.patch.object(riri_gui, "tk", fake_tk),
+            mock.patch.object(riri_gui, "ttk", fake_ttk),
+            mock.patch.object(riri_gui, "ToolTip", lambda widget, msg: SimpleNamespace(widget=widget, msg=msg)),
+            mock.patch.object(riri_gui, "SessionLog", return_value=fake_history),
+        ):
+            dashboard = RiriDashboard(fake_root, startup_message=startup_message)
+        return dashboard, fake_root
+
+    def test_dashboard_preserves_normalized_startup_message_during_workspace_build(self) -> None:
+        dashboard, fake_root = self._build_headless_dashboard("  Riri greets Quria...  ")
+
+        self.assertEqual(dashboard.startup_message, "Riri greets Quria...")
+        self.assertEqual(dashboard.status.get(), "Riri greets Quria...")
+        self.assertEqual(dashboard.project_placeholder.kwargs.get("text"), "Riri greets Quria...")
+        self.assertEqual(len(fake_root.after_calls), 1)
+        self.assertEqual(fake_root.after_calls[0][0], 10)
+        self.assertEqual(fake_root.after_calls[0][1], dashboard._build_project_basics)
+
+    def test_dashboard_falls_back_when_startup_message_is_missing_or_blank(self) -> None:
+        for raw_value in (None, "", "   \t\n "):
+            with self.subTest(startup_message=raw_value):
+                dashboard, _fake_root = self._build_headless_dashboard(raw_value)
+                self.assertEqual(dashboard.startup_message, "")
+                self.assertEqual(dashboard.status.get(), "Preparing workspace…")
+                self.assertEqual(
+                    dashboard.project_placeholder.kwargs.get("text"),
+                    "Preparing project controls…",
+                )
+
+    @staticmethod
+    def _sample_repo_plan() -> dict[str, object]:
+        return {
+            "mode": "repository_inventory_plan",
+            "selected_file_count": 2,
+            "split_file_count": 1,
+            "projected_parts": 3,
+            "projected_output_bytes": 1024 * 1024,
+            "inventory_complete": True,
+            "ignore_evaluation_mode": "git_check_ignore",
+            "requires_untracked_opt_in": False,
+            "confirmation_reasons": [],
+            "truncation_reasons": [],
+            "secret_warnings": [],
+            "monolith_over_limit_candidates": [],
+            "selected_files": [
+                {"canonical_path": "src/app.py", "tracking_status": "tracked"},
+                {"canonical_path": "src/helper.py", "tracking_status": "untracked"},
+            ],
+        }
+
+    def test_show_repo_estimate_populates_view_and_selects_estimate_tab(self) -> None:
+        class FakeVar:
+            def __init__(self, value=""):
+                self._value = value
+
+            def get(self):
+                return self._value
+
+            def set(self, value):
+                self._value = value
+
+        inserted: list[tuple[str, tuple]] = []
+        deleted: list[str] = []
+
+        class FakeTree:
+            def get_children(self, _parent=""):
+                return ("old-row",)
+
+            def delete(self, item):
+                deleted.append(item)
+
+            def insert(self, _parent, _index, *, text="", values=(), tags=()):
+                inserted.append((text, values))
+
+        events: list[str] = []
+        dashboard = SimpleNamespace(
+            metrics={
+                key: FakeVar("—")
+                for key in ("files", "split", "parts", "tokens", "output", "time")
+            },
+            estimate_note=FakeVar(""),
+            estimate_tree=FakeTree(),
+            status=FakeVar(""),
+            _log=lambda msg: events.append(f"log:{msg}"),
+            _select_main_tab=lambda tab: events.append(f"tab:{tab}"),
+        )
+
+        RiriDashboard._show_repo_estimate(dashboard, self._sample_repo_plan())
+
+        self.assertEqual(dashboard.metrics["files"].get(), "2")
+        self.assertEqual(dashboard.metrics["split"].get(), "1")
+        self.assertEqual(dashboard.metrics["parts"].get(), "~3")
+        self.assertEqual(dashboard.metrics["output"].get(), "~1.00 MB")
+        self.assertEqual(deleted, ["old-row"])
+        self.assertEqual(len(inserted), 2)
+        self.assertEqual(inserted[0][0], "src/app.py")
+        self.assertEqual(inserted[1][0], "src/helper.py")
+        self.assertIn("Repository Estimate complete", dashboard.status.get())
+        self.assertEqual(events[-1], "tab:estimate")
+
+    def test_repo_estimate_switches_to_log_while_running_and_estimate_only_on_valid_success(self) -> None:
+        class FakeVar:
+            def __init__(self, value=""):
+                self._value = value
+
+            def get(self):
+                return self._value
+
+            def set(self, value):
+                self._value = value
+
+        def make_drain_dashboard() -> SimpleNamespace:
+            selected_tabs: list[str] = []
+            dash = SimpleNamespace(
+                messages=queue.Queue(),
+                history=SimpleNamespace(read_new=lambda limit=500: []),
+                _history_error_reported=False,
+                busy=False,
+                status=FakeVar(""),
+                metrics={
+                    key: FakeVar("—")
+                    for key in ("files", "split", "parts", "tokens", "output", "time")
+                },
+                estimate_note=FakeVar(""),
+                estimate_tree=None,
+                repo_mode=FakeVar(True),
+                pending_split_args=None,
+                pending_existing_outputs=None,
+                pending_clean=None,
+                root=SimpleNamespace(after=mock.Mock()),
+                _set_busy=mock.Mock(),
+                _log=mock.Mock(),
+                _append_log_records=mock.Mock(),
+                _drain_messages=mock.Mock(),
+                _python_executable=lambda: Path("python"),
+                _selected_tabs=selected_tabs,
+            )
+            dash._select_main_tab = lambda tab: selected_tabs.append(tab)
+            dash._show_repo_estimate = lambda plan: RiriDashboard._show_repo_estimate(dash, plan)
+            return dash
+
+        # Running repo_estimate switches to Log while the background worker runs.
+        running_dash = make_drain_dashboard()
+        with mock.patch.object(riri_gui.threading, "Thread") as thread_cls:
+            RiriDashboard._run_engine(running_dash, ["split", "repo", "--repo-mode", "--dry-run"], "repo_estimate")
+        self.assertEqual(running_dash._selected_tabs, ["log"])
+        thread_cls.assert_called_once()
+
+        # Successful repo_estimate with a valid dict plan switches to Estimate.
+        success_dash = make_drain_dashboard()
+        success_dash._select_main_tab("log")
+        success_dash.messages.put(("process_done", ("repo_estimate", 0, None, self._sample_repo_plan(), None, None)))
+        with mock.patch.object(riri_gui.messagebox, "showwarning") as warn_mock:
+            RiriDashboard._drain_messages(success_dash)
+        self.assertEqual(success_dash._selected_tabs, ["log", "estimate"])
+        warn_mock.assert_not_called()
+
+        # Non-zero exit code or missing/invalid RepositoryPlan remains on Log.
+        failure_cases = [
+            (1, self._sample_repo_plan()),
+            (2, None),
+            (0, None),
+            (0, "not-a-dict"),
+        ]
+        for exit_code, plan in failure_cases:
+            with self.subTest(exit_code=exit_code, plan=type(plan).__name__):
+                fail_dash = make_drain_dashboard()
+                fail_dash._select_main_tab("log")
+                fail_dash.messages.put(("process_done", ("repo_estimate", exit_code, None, plan, None, None)))
+                with mock.patch.object(riri_gui.messagebox, "showwarning") as warn_mock:
+                    RiriDashboard._drain_messages(fail_dash)
+                self.assertEqual(fail_dash._selected_tabs, ["log"])
+                self.assertEqual(fail_dash.status.get(), f"Repository Estimate returned exit code {exit_code}.")
+                warn_mock.assert_called_once()
 
 
 if __name__ == "__main__":

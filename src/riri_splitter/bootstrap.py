@@ -72,18 +72,24 @@ def main() -> None:
         pass
 
     startup_paths = sys.argv[1:]
+    startup_message = choose_startup_message()
     root.title("Riri Splitter")
     root.geometry("760x510")
     root.minsize(700, 480)
     splash = ttk.Frame(root, padding=24)
     splash.pack(fill="both", expand=True)
     ttk.Label(splash, text="Riri Splitter", font=("Segoe UI", 14, "bold")).pack(pady=(120, 8))
-    ttk.Label(splash, text=choose_startup_message()).pack()
+    ttk.Label(splash, text=startup_message).pack()
 
     def mount_dashboard() -> None:
         try:
             from .gui import RiriDashboard
-            root._riri_dashboard = RiriDashboard(root, startup_paths, startup_started=started)  # type: ignore[attr-defined]
+            root._riri_dashboard = RiriDashboard(  # type: ignore[attr-defined]
+                root,
+                startup_paths,
+                startup_started=started,
+                startup_message=startup_message,
+            )
         except Exception as exc:
             try:
                 messagebox.showerror("Riri Splitter startup error", str(exc))
