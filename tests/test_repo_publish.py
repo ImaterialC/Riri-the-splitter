@@ -735,5 +735,106 @@ class RepositoryPublishTests(unittest.TestCase):
         self.assertEqual(unlinked[-1], repo_publish.HANDOFF_MARKER_FILENAME)
 
 
+class RepositoryModeV2CollisionTests(unittest.TestCase):
+    @staticmethod
+    def _run(*args: object) -> tuple[int, str]:
+        import io
+        from riri_splitter import engine
+
+        buf = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(buf):
+            code = engine.main([str(a) for a in args])
+        return code, buf.getvalue()
+
+    def test_v2_t15_t16_t17_collision_fail_sibling_reuse_overflow_and_isolated_clean(self) -> None:
+        """V2-T15..T17: Collision fail (exit 3), sibling allocation/reuse/overflow, isolated Clean."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Unowned ai-audit/ and README_riri.md trigger exit 3 collision_detected by default (--on-collision=fail).
+            unowned_dir = repo / "ai-audit"
+            unowned_dir.mkdir()
+            (unowned_dir / "keep.txt").write_text("user notes\n", encoding="utf-8")
+            unowned_ptr = repo / "README_riri.md"
+            unowned_ptr.write_text("# User README\n", encoding="utf-8")
+
+            c_fail, out_fail = self._run("split", repo, "--repo-mode", "--include-untracked")
+            self.assertEqual(c_fail, 3, out_fail)
+            self.assertIn("collision_detected", out_fail)
+            self.assertIn("--on-collision=sibling", out_fail)
+            self.assertEqual((unowned_dir / "keep.txt").read_text(encoding="utf-8"), "user notes\n")
+            self.assertEqual(unowned_ptr.read_text(encoding="utf-8"), "# User README\n")
+
+            # Sibling allocation -> ai-audit-2/ + README_riri_2.md linked together.
+            c_sib, out_sib = self._run(
+                "split", repo, "--repo-mode", "--include-untracked", "--on-collision=sibling",
+            )
+            self.assertEqual(c_sib, 0, out_sib)
+            sib_dir = repo / "ai-audit-2"
+            sib_ptr = repo / "README_riri_2.md"
+            self.assertTrue((sib_dir / "README.md").is_file())
+            self.assertTrue(sib_ptr.is_file())
+            ptr_text = sib_ptr.read_text(encoding="utf-8")
+            self.assertIn("ai-audit-2/README.md", ptr_text)
+            self.assertIn("ai-audit-2/MAP.md", ptr_text)
+            self.assertFalse((repo / "ai-audit-3").exists())
+
+            # Reuse-before-allocate: re-running with --on-collision=sibling updates ai-audit-2 & README_riri_2.md.
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            c_reuse, out_reuse = self._run(
+                "split", repo, "--repo-mode", "--include-untracked", "--on-collision=sibling",
+            )
+            self.assertEqual(c_reuse, 0, out_reuse)
+            self.assertFalse((repo / "ai-audit-3").exists())
+            self.assertIn("x = 2", (repo / "app.py").read_text(encoding="utf-8"))
+
+            # Exact-path Clean on sibling removes ONLY ai-audit-2/ and README_riri_2.md; unowned files untouched!
+            c_clean, out_clean = self._run("clean", sib_dir, "--yes")
+            self.assertEqual(c_clean, 0, out_clean)
+            self.assertFalse(sib_dir.exists())
+            self.assertFalse(sib_ptr.exists())
+            self.assertTrue((unowned_dir / "keep.txt").is_file())
+            self.assertTrue(unowned_ptr.is_file())
+
+            # Collision also catches regular file at ai-audit & case-variants.
+            file_repo = base / "file_collide"
+            file_repo.mkdir()
+            (file_repo / ".git").mkdir()
+            (file_repo / "main.py").write_text("y = 1\n", encoding="utf-8")
+            (file_repo / "ai-audit").write_text("regular file\n", encoding="utf-8")
+            cf, of = self._run("split", file_repo, "--repo-mode", "--include-untracked")
+            self.assertEqual(cf, 3, of)
+            self.assertIn("collision_detected", of)
+
+            if os.name == "nt":
+                case_repo = base / "case_collide"
+                case_repo.mkdir()
+                (case_repo / ".git").mkdir()
+                (case_repo / "main.py").write_text("z = 1\n", encoding="utf-8")
+                (case_repo / "AI-AUDIT").mkdir()
+                cc, oc = self._run("split", case_repo, "--repo-mode", "--include-untracked")
+                self.assertEqual(cc, 3, oc)
+                self.assertIn("collision_detected", oc)
+
+            # Bounded overflow beyond 9 slots fails closed (exit 3).
+            full_repo = base / "full_slots"
+            full_repo.mkdir()
+            (full_repo / ".git").mkdir()
+            (full_repo / "app.py").write_text("a = 1\n", encoding="utf-8")
+            (full_repo / "ai-audit").mkdir()
+            for slot in range(2, 10):
+                (full_repo / f"ai-audit-{slot}").mkdir()
+            co, oo = self._run(
+                "split", full_repo, "--repo-mode", "--include-untracked", "--on-collision=sibling",
+            )
+            self.assertEqual(co, 3, oo)
+            self.assertIn("occupied", oo.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

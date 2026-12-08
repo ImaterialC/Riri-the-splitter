@@ -81,6 +81,9 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "repo_include_untracked": False,
     "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
     "repo_pack_manifest": True,
+    "repo_full_integrity": False,
+    "repo_emit_root_pointer": True,
+    "repo_map_hashes": False,
     "clean_to_recycle_bin": True,
 }
 
@@ -111,6 +114,9 @@ def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str,
             "repo_include_untracked": False,
             "repo_ignore_patterns": DEFAULT_REPO_IGNORE_PATTERNS,
             "repo_pack_manifest": True,
+            "repo_full_integrity": False,
+            "repo_emit_root_pointer": True,
+            "repo_map_hashes": False,
         },
         1,
     )
@@ -163,6 +169,11 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     profile["repo_pack_manifest"] = (
         False if profile.get("repo_pack_manifest") is False else True
     )
+    profile["repo_full_integrity"] = profile.get("repo_full_integrity") is True
+    profile["repo_emit_root_pointer"] = (
+        False if profile.get("repo_emit_root_pointer") is False else True
+    )
+    profile["repo_map_hashes"] = profile.get("repo_map_hashes") is True
     if isinstance(value, dict) and "repo_ignore_patterns" in value:
         raw_repo_ignore_patterns = value["repo_ignore_patterns"]
         profile["repo_ignore_patterns"] = (
@@ -173,11 +184,11 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     else:
         profile["repo_ignore_patterns"] = DEFAULT_REPO_IGNORE_PATTERNS
     handoff_dir = profile.get("repo_handoff_dir")
-    profile["repo_handoff_dir"] = (
-        handoff_dir.strip()
-        if isinstance(handoff_dir, str) and handoff_dir.strip()
-        else DEFAULT_HANDOFF_REL
-    )
+    stripped_handoff = handoff_dir.strip() if isinstance(handoff_dir, str) else ""
+    if not stripped_handoff or stripped_handoff == "riri-ai-handoff":
+        profile["repo_handoff_dir"] = DEFAULT_HANDOFF_REL
+    else:
+        profile["repo_handoff_dir"] = stripped_handoff
     for key in ("source", "output"):
         profile[key] = normalize_path_text(profile[key])
     for key in ("encoding", "extensions", "ignore_patterns", "output_subfolder"):

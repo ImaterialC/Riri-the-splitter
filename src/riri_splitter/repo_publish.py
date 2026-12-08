@@ -27,8 +27,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
+from . import repo_ledger
 from .repo_inventory import HANDOFF_MANIFEST_FILENAME, HANDOFF_MARKER_FILENAME
-from .repo_scope import find_case_insensitive_collision, resolve_handoff_root
+from .repo_scope import (
+    ROOT_POINTER_FILENAME,
+    find_case_insensitive_collision,
+    resolve_handoff_root,
+    validate_handoff_parent_and_syntax,
+)
 
 MAX_HANDOFF_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_MARKER_BYTES = 64 * 1024
@@ -97,6 +103,20 @@ class OrphansPendingRecovery(PublishError):
     def __init__(self, message: str = "Interrupted publication directories require recovery.") -> None:
         super().__init__(message, 3)
         self.status = "orphans_pending_recovery"
+
+
+class PublishCollisionError(PublishError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        colliding_paths: tuple[str, ...] = (),
+        handoff_rel: str = "",
+    ) -> None:
+        super().__init__(message, 3)
+        self.status = "collision_detected"
+        self.colliding_paths = tuple(colliding_paths)
+        self.handoff_rel = handoff_rel
 
 
 @dataclass(frozen=True)
@@ -661,9 +681,13 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
         manifest = _json_object(manifest_raw, "Handoff manifest")
         if "schema_version" in manifest and (
             type(manifest.get("schema_version")) is not int
-            or manifest.get("schema_version") != 1
+            or manifest.get("schema_version") not in {1, 2}
         ):
             return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version is unsupported.")
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") != 2:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2.")
+        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") == 2:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2.")
         artifacts = manifest.get("owned_artifacts")
         if (
             manifest.get("tool_id") != "riri_splitter"
@@ -769,9 +793,9 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
 
 
 def inspect_handoff_destination(scope: Any) -> HandoffInspection:
-    """Verify the marker, raw manifest binding, and all owned descendants."""
+    """Verify the marker, raw manifest binding (or external ledger for AI-Only), and all owned descendants."""
     try:
-        _root, destination, _relative = _root_and_destination(scope)
+        root, destination, relative = _root_and_destination(scope)
         _assert_no_reparse_points(destination)
         try:
             info = os.lstat(destination)
@@ -783,6 +807,22 @@ def inspect_handoff_destination(scope: Any) -> HandoffInspection:
             return HandoffInspection("unsafe_reparse_or_unreadable", destination, message="handoff_root is a reparse point.")
         if not stat.S_ISDIR(info.st_mode):
             return HandoffInspection("unowned_or_corrupt", destination, message="handoff_root is not a directory.")
+        if not os.path.lexists(destination / HANDOFF_MARKER_FILENAME):
+            try:
+                ledger_entry = repo_ledger.load_ledger_entry(root, relative)
+            except repo_ledger.LedgerError as exc:
+                return HandoffInspection("unsafe_reparse_or_unreadable", destination, message=str(exc))
+            if ledger_entry is not None:
+                ledger_insp = repo_ledger.inspect_handoff_against_ledger(
+                    root, relative, ledger_entry, include_pointer=True,
+                )
+                return HandoffInspection(
+                    ledger_insp.status,
+                    destination,
+                    run_id=ledger_entry.get("run_id"),
+                    message=ledger_insp.message,
+                    owned_artifacts=ledger_insp.owned_artifacts,
+                )
         return _inspect_folder(destination)
     except PublishError as exc:
         return HandoffInspection("unsafe_reparse_or_unreadable", Path(getattr(scope, "handoff_root", ".")), message=str(exc))
@@ -1384,12 +1424,754 @@ def publish_handoff(
             raise
 
 
+def _check_v2_dir_collision(root: Path, rel: str) -> bool:
+    """Return True if rel (or a Windows case-variant) exists on disk."""
+    if find_case_insensitive_collision(root, rel) is not None:
+        return True
+    target = root.joinpath(*rel.split("/"))
+    return os.path.lexists(target)
+
+
+def _check_v2_pointer_collision(root: Path, rel: str) -> bool:
+    if find_case_insensitive_collision(root, rel) is not None:
+        return True
+    return os.path.lexists(root / rel)
+
+
+def _is_v2_full_integrity_dir(path: Path) -> tuple[bool, Optional[HandoffInspection]]:
+    """Return (is_v2_full_integrity, inspection) if path carries a v2.0 marker+manifest."""
+    if not os.path.isdir(path) or _is_reparse(path):
+        return False, None
+    marker_path = path / HANDOFF_MARKER_FILENAME
+    manifest_path = path / HANDOFF_MANIFEST_FILENAME
+    if not (os.path.lexists(marker_path) and os.path.lexists(manifest_path)):
+        return False, None
+    try:
+        raw = _read_raw_bounded(manifest_path, MAX_HANDOFF_MANIFEST_BYTES)
+        manifest = _json_object(raw, "Handoff manifest")
+    except (OSError, PublishError):
+        return False, None
+    if manifest.get("schema_version") == 2 and manifest.get("layout_version") == 2:
+        return True, _inspect_folder(path)
+    return False, None
+
+
+@dataclass(frozen=True)
+class ResolvedV2Target:
+    requested_handoff_rel: str
+    allocated_handoff_rel: str
+    allocated_pointer_rel: Optional[str]
+    existing_entry: Optional[dict[str, Any]]
+    needs_dir_alloc: bool
+    needs_ptr_alloc: bool
+
+
+def resolve_v2_target(
+    repository_root: Path,
+    requested_handoff_rel: str,
+    *,
+    emit_root_pointer: bool = True,
+    on_collision: str = "fail",
+    full_integrity: bool = False,
+    ledger_dir: Optional[Path] = None,
+) -> ResolvedV2Target:
+    """Resolve destination handoff and pointer paths with collision safety & ledger reuse."""
+    try:
+        root, norm_req, req_path = validate_handoff_parent_and_syntax(repository_root, requested_handoff_rel)
+    except Exception as exc:
+        raise PublishSafetyError(f"Repository Mode rejected unsafe scope: {exc}", 2) from exc
+
+    if on_collision not in {"fail", "sibling"}:
+        raise PublishSafetyError(f"Unsupported --on-collision policy: {on_collision!r}", 2)
+
+    existing = repo_ledger.load_ledger_entry(root, norm_req, ledger_dir=ledger_dir)
+    if existing is not None:
+        if existing.get("pending_publish") is not None:
+            raise OrphansPendingRecovery("Interrupted v2 handoff publication requires recovery (--recover-orphans).")
+        inspection = repo_ledger.inspect_handoff_against_ledger(root, norm_req, existing, include_pointer=True)
+        if inspection.status == "modified_or_extra":
+            raise PublishSafetyError(inspection.message or "Existing handoff has modified or extra files.", 3)
+        if inspection.status not in {"owned_clean", "absent"}:
+            raise PublishSafetyError(inspection.message or "Existing handoff is not safely owned.", 2)
+        ptr_rel: Optional[str] = None
+        needs_ptr_alloc = False
+        if emit_root_pointer:
+            if existing.get("root_pointer"):
+                ptr_rel = existing["root_pointer"]["rel_path"]
+            else:
+                if _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                    if on_collision == "fail":
+                        raise PublishCollisionError(
+                            f"Collision detected at '{ROOT_POINTER_FILENAME}'. Remove it, pass --no-root-pointer, or use --on-collision=sibling.",
+                            colliding_paths=(ROOT_POINTER_FILENAME,),
+                            handoff_rel=norm_req,
+                        )
+                    ptr_rel = _pick_free_pointer_slot(root)
+                    needs_ptr_alloc = True
+                else:
+                    ptr_rel = ROOT_POINTER_FILENAME
+        return ResolvedV2Target(norm_req, norm_req, ptr_rel, existing, False, needs_ptr_alloc)
+
+    if on_collision == "sibling":
+        reusable = repo_ledger.find_reusable_sibling_entry(root, norm_req, ledger_dir=ledger_dir)
+        if reusable is not None:
+            if reusable.get("pending_publish") is not None:
+                raise OrphansPendingRecovery("Interrupted v2 handoff publication requires recovery (--recover-orphans).")
+            reused_rel = reusable["handoff_rel"]
+            inspection = repo_ledger.inspect_handoff_against_ledger(root, reused_rel, reusable, include_pointer=True)
+            if inspection.status == "modified_or_extra":
+                raise PublishSafetyError(inspection.message or "Existing sibling handoff has modified or extra files.", 3)
+            if inspection.status not in {"owned_clean", "absent"}:
+                raise PublishSafetyError(inspection.message or "Existing sibling handoff is not safely owned.", 2)
+            ptr_rel = None
+            needs_ptr_alloc = False
+            if emit_root_pointer:
+                if reusable.get("root_pointer"):
+                    ptr_rel = reusable["root_pointer"]["rel_path"]
+                elif _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                    ptr_rel = _pick_free_pointer_slot(root)
+                    needs_ptr_alloc = True
+                else:
+                    ptr_rel = ROOT_POINTER_FILENAME
+            return ResolvedV2Target(norm_req, reused_rel, ptr_rel, reusable, False, needs_ptr_alloc)
+
+    # Check if Full Integrity handoff (or corrupt Full Integrity marker) exists on disk without local ledger.
+    if full_integrity and find_case_insensitive_collision(root, norm_req) is None and os.path.lexists(req_path):
+        has_fi_files = (
+            os.path.isdir(req_path)
+            and not _is_reparse(req_path)
+            and (
+                os.path.lexists(req_path / HANDOFF_MARKER_FILENAME)
+                or os.path.lexists(req_path / HANDOFF_MANIFEST_FILENAME)
+            )
+        )
+        if has_fi_files:
+            fi_insp = _inspect_folder(req_path)
+            if fi_insp.status == "modified_or_extra":
+                raise PublishSafetyError(fi_insp.message or "Existing handoff has modified or extra files.", 3)
+            if fi_insp.status in {"unowned_or_corrupt", "unsafe_reparse_or_unreadable"}:
+                raise PublishSafetyError(fi_insp.message or "Existing Full Integrity handoff is corrupt or unowned.", 2)
+            if fi_insp.status == "owned_clean":
+                ptr_rel = None
+                needs_ptr_alloc = False
+                if emit_root_pointer:
+                    if _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                        if on_collision == "fail":
+                            raise PublishCollisionError(
+                                f"Collision detected at '{ROOT_POINTER_FILENAME}'. Remove it, pass --no-root-pointer, or use --on-collision=sibling.",
+                                colliding_paths=(ROOT_POINTER_FILENAME,),
+                                handoff_rel=norm_req,
+                            )
+                        ptr_rel = _pick_free_pointer_slot(root)
+                        needs_ptr_alloc = True
+                    else:
+                        ptr_rel = ROOT_POINTER_FILENAME
+                return ResolvedV2Target(norm_req, norm_req, ptr_rel, None, False, needs_ptr_alloc)
+
+    dir_collides = _check_v2_dir_collision(root, norm_req)
+    ptr_collides = emit_root_pointer and _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME)
+    if dir_collides or ptr_collides:
+        colliding: list[str] = []
+        if dir_collides:
+            case_hit = find_case_insensitive_collision(root, norm_req)
+            colliding.append(case_hit.relative_to(root).as_posix() if case_hit is not None else norm_req)
+        if ptr_collides:
+            case_hit = find_case_insensitive_collision(root, ROOT_POINTER_FILENAME)
+            colliding.append(case_hit.name if case_hit is not None else ROOT_POINTER_FILENAME)
+        if on_collision == "fail":
+            joined = ", ".join(f"'{p}'" for p in colliding)
+            raise PublishCollisionError(
+                f"Collision with existing unowned path(s) {joined}. "
+                "Use --repo-handoff-dir to pick a different folder, remove the conflicting file(s) manually, "
+                "or pass --on-collision=sibling.",
+                colliding_paths=tuple(colliding),
+                handoff_rel=norm_req,
+            )
+        alloc_rel = _pick_free_handoff_slot(root, norm_req) if dir_collides else norm_req
+        alloc_ptr: Optional[str] = None
+        if emit_root_pointer:
+            alloc_ptr = _pick_free_pointer_slot(root) if ptr_collides else ROOT_POINTER_FILENAME
+        return ResolvedV2Target(norm_req, alloc_rel, alloc_ptr, None, dir_collides, bool(emit_root_pointer and ptr_collides))
+
+    return ResolvedV2Target(
+        norm_req,
+        norm_req,
+        ROOT_POINTER_FILENAME if emit_root_pointer else None,
+        None,
+        False,
+        False,
+    )
+
+
+def _pick_free_handoff_slot(root: Path, base_rel: str) -> str:
+    for slot in range(2, 10):
+        candidate = f"{base_rel}-{slot}"
+        if not _check_v2_dir_collision(root, candidate):
+            return candidate
+    raise PublishSafetyError(
+        f"All sibling handoff slots '{base_rel}-2'..'9' are occupied; remove unused directories or choose --repo-handoff-dir.",
+        3,
+    )
+
+
+def _pick_free_pointer_slot(root: Path) -> str:
+    for slot in range(2, 10):
+        candidate = f"README_riri_{slot}.md"
+        if not _check_v2_pointer_collision(root, candidate):
+            return candidate
+    raise PublishSafetyError(
+        "All sibling pointer slots 'README_riri_2.md'..'9.md' are occupied; remove unused files or pass --no-root-pointer.",
+        3,
+    )
+
+
+def _atomic_reserve_sibling_dir(root: Path, base_rel: str, initial_rel: str) -> tuple[str, Path]:
+    """Reserve a free sibling handoff directory atomically via os.mkdir(exist_ok=False)."""
+    candidates = [initial_rel] + [
+        f"{base_rel}-{slot}" for slot in range(2, 10) if f"{base_rel}-{slot}" != initial_rel
+    ]
+    for rel in candidates:
+        if find_case_insensitive_collision(root, rel) is not None:
+            continue
+        target = root.joinpath(*rel.split("/"))
+        parent_rel = Path(rel).parent.as_posix()
+        if parent_rel not in {"", "."}:
+            _ensure_nested_parents(root, parent_rel)
+        try:
+            os.mkdir(target)
+            return rel, target
+        except FileExistsError:
+            continue
+    raise PublishSafetyError(
+        f"All sibling handoff slots '{base_rel}-2'..'9' are occupied.",
+        3,
+    )
+
+
+def _atomic_reserve_sibling_pointer(root: Path, initial_rel: str) -> tuple[str, Path]:
+    """Reserve a free sibling root pointer atomically via os.open(O_CREAT|O_EXCL)."""
+    candidates = [initial_rel] + [
+        f"README_riri_{slot}.md" for slot in range(2, 10) if f"README_riri_{slot}.md" != initial_rel
+    ]
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for rel in candidates:
+        if find_case_insensitive_collision(root, rel) is not None:
+            continue
+        target = root / rel
+        try:
+            fd = os.open(os.fspath(target), flags, 0o600)
+            os.close(fd)
+            return rel, target
+        except FileExistsError:
+            continue
+    raise PublishSafetyError(
+        "All sibling root pointer slots 'README_riri_2.md'..'9.md' are occupied.",
+        3,
+    )
+
+
+def _remove_unverified_stage_tree(path: Path) -> None:
+    """Safely remove a Riri-created stage/prev directory (AI-Only or Full Integrity)."""
+    if not os.path.lexists(path):
+        return
+    _assert_no_reparse_points(path, require_exists=True)
+    _remove_owned_tree(path, verify_clean=False)
+
+
+def _write_pointer_atomic(root: Path, pointer_rel: str, payload: bytes, run_id: str) -> dict[str, Any]:
+    target = root / pointer_rel
+    _assert_no_reparse_points(root, require_exists=True)
+    tmp = root / f".{pointer_rel}.{run_id}.tmp"
+    _write_new_file(tmp, payload)
+    try:
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return {
+        "rel_path": pointer_rel,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "byte_size": len(payload),
+    }
+
+
+def _verify_dir_matches_pending(destination: Path, pending: Mapping[str, Any]) -> bool:
+    if not os.path.lexists(destination):
+        return False
+    try:
+        _assert_no_reparse_points(destination, require_exists=True)
+        info = os.lstat(destination)
+        if _is_reparse(destination, info) or not stat.S_ISDIR(info.st_mode):
+            return False
+        actual_files: dict[str, dict[str, Any]] = {}
+        actual_dirs: set[str] = set()
+        for current, dirnames, filenames in os.walk(destination, topdown=True, followlinks=False):
+            cur = Path(current)
+            for d in dirnames:
+                child = cur / d
+                cinfo = os.lstat(child)
+                if _is_reparse(child, cinfo) or not stat.S_ISDIR(cinfo.st_mode):
+                    return False
+                actual_dirs.add(child.relative_to(destination).as_posix())
+            for f in filenames:
+                child = cur / f
+                cinfo = os.lstat(child)
+                if _is_reparse(child, cinfo) or not stat.S_ISREG(cinfo.st_mode) or getattr(cinfo, "st_nlink", 1) > 1:
+                    return False
+                rel = child.relative_to(destination).as_posix()
+                digest, size = hash_source_raw(child)
+                actual_files[rel] = {"sha256": digest, "byte_size": size}
+        return (
+            actual_files == dict(pending.get("owned_artifacts", {}))
+            and actual_dirs == set(pending.get("owned_dirs", []))
+        )
+    except (OSError, PublishError):
+        return False
+
+
+def _verify_pointer_matches_record(root: Path, ptr_rec: Optional[Mapping[str, Any]]) -> bool:
+    if ptr_rec is None:
+        return True
+    ptr_path = root / str(ptr_rec["rel_path"])
+    if not os.path.lexists(ptr_path):
+        return False
+    try:
+        _assert_no_reparse_points(ptr_path, require_exists=True)
+        info = os.lstat(ptr_path)
+        if _is_reparse(ptr_path, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+            return False
+        digest, size = hash_source_raw(ptr_path)
+        return digest == ptr_rec["sha256"] and size == ptr_rec["byte_size"]
+    except (OSError, PublishError):
+        return False
+
+
+def inspect_v2_orphans_for_repo(
+    repository_root: Path,
+    *,
+    ledger_dir: Optional[Path] = None,
+) -> OrphanInspection:
+    """Check both root stage/prev dirs and external ledger pending_publish states."""
+    root = Path(os.path.realpath(os.fspath(repository_root)))
+    orphans = _orphan_names(root)
+    pending_entries = [
+        entry for entry in repo_ledger.list_entries_for_repo(root, ledger_dir=ledger_dir)
+        if entry.get("pending_publish") is not None
+    ]
+    if not orphans and not pending_entries:
+        return OrphanInspection("clean", (), "absent")
+    entries = tuple(
+        OrphanEntry(path, kind, suffix, suffix, "owned_partial_stage", "Interrupted publication artifact.")
+        for path, kind, suffix in orphans
+    )
+    return OrphanInspection("orphans_pending_recovery", entries, "absent", "Pending publication recovery required.")
+
+
+def reclaim_v2_orphans(
+    repository_root: Path,
+    *,
+    ledger_dir: Optional[Path] = None,
+    lock_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+) -> OrphanInspection:
+    """Recover interrupted v2 two-phase publications cleanly with zero torn ledgers."""
+    root = Path(os.path.realpath(os.fspath(repository_root)))
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        all_entries = repo_ledger.list_entries_for_repo(root, ledger_dir=ledger_dir)
+        handled_dirs: set[Path] = set()
+        recovered_any = False
+
+        for entry in all_entries:
+            pending = entry.get("pending_publish")
+            if not isinstance(pending, Mapping):
+                continue
+            handoff_rel = str(pending.get("handoff_rel") or entry["handoff_rel"])
+            with repo_ledger.ledger_lock(root, handoff_rel, ledger_dir=ledger_dir, timeout=lock_timeout):
+                fresh = repo_ledger.load_ledger_entry(root, handoff_rel, ledger_dir=ledger_dir)
+                if fresh is None or fresh.get("pending_publish") is None:
+                    continue
+                pending = fresh["pending_publish"]
+                destination = root.joinpath(*handoff_rel.split("/"))
+                stage_name = str(pending.get("stage_dir_name") or "")
+                prev_name = str(pending.get("prev_dir_name") or "")
+                stage_dir = (root / stage_name) if stage_name.startswith(_STAGE_PREFIX) else None
+                prev_dir = (root / prev_name) if prev_name.startswith(_PREV_PREFIX) else None
+
+                new_dir_live = _verify_dir_matches_pending(destination, pending)
+                new_ptr_live = _verify_pointer_matches_record(root, pending.get("root_pointer"))
+
+                if new_dir_live and new_ptr_live:
+                    # Crash happened after swap & pointer write, before ledger promote: roll forward cleanly!
+                    promoted = dict(fresh)
+                    promoted["run_id"] = pending["run_id"]
+                    promoted["updated_at_utc"] = pending.get("updated_at_utc", fresh.get("updated_at_utc"))
+                    promoted["owned_dirs"] = list(pending["owned_dirs"])
+                    promoted["owned_artifacts"] = dict(pending["owned_artifacts"])
+                    promoted["split_sources"] = list(pending.get("split_sources", []))
+                    promoted["mapped_sources"] = list(pending.get("mapped_sources", []))
+                    promoted["root_pointer"] = pending.get("root_pointer")
+                    for key in ("full_integrity", "pack_manifests_included", "map_hashes", "git_head_sha", "git_ref", "git_dirty"):
+                        if key in pending:
+                            promoted[key] = pending[key]
+                    promoted["pending_publish"] = None
+                    promoted["pending_clean"] = False
+                    # If pointer was disabled in pending_publish while old pointer existed, remove old pointer if intact.
+                    prev_ptr = pending.get("previous_root_pointer")
+                    if pending.get("root_pointer") is None and isinstance(prev_ptr, Mapping):
+                        old_ptr_path = root / str(prev_ptr["rel_path"])
+                        if os.path.lexists(old_ptr_path) and _verify_pointer_matches_record(root, prev_ptr):
+                            os.unlink(old_ptr_path)
+                    repo_ledger.save_ledger_entry(root, handoff_rel, promoted, ledger_dir=ledger_dir)
+                    if prev_dir is not None and os.path.lexists(prev_dir):
+                        _remove_unverified_stage_tree(prev_dir)
+                        handled_dirs.add(prev_dir)
+                    if stage_dir is not None and os.path.lexists(stage_dir):
+                        _remove_unverified_stage_tree(stage_dir)
+                        handled_dirs.add(stage_dir)
+                    recovered_any = True
+                else:
+                    # Crash happened before swap (or mid-swap before pointer update): roll back cleanly!
+                    if new_dir_live and prev_dir is not None and os.path.lexists(prev_dir):
+                        _remove_unverified_stage_tree(destination)
+                    if not os.path.lexists(destination) and prev_dir is not None and os.path.lexists(prev_dir):
+                        _retry_operation(lambda: os.rename(prev_dir, destination))
+                        handled_dirs.add(prev_dir)
+                    if stage_dir is not None and os.path.lexists(stage_dir):
+                        _remove_unverified_stage_tree(stage_dir)
+                        handled_dirs.add(stage_dir)
+                    # Remove newly reserved empty pointer/dir if this was a brand-new allocation.
+                    if fresh.get("run_id") is None:
+                        if pending.get("allocated_new_dir") and os.path.isdir(destination):
+                            try:
+                                if not any(destination.iterdir()):
+                                    os.rmdir(destination)
+                            except OSError:
+                                pass
+                        if pending.get("allocated_new_ptr") and isinstance(pending.get("root_pointer"), Mapping):
+                            p = root / str(pending["root_pointer"]["rel_path"])
+                            try:
+                                if os.path.isfile(p) and os.lstat(p).st_size == 0:
+                                    os.unlink(p)
+                            except OSError:
+                                pass
+                        repo_ledger.delete_ledger_entry(root, handoff_rel, ledger_dir=ledger_dir)
+                    else:
+                        restored = dict(fresh)
+                        restored["pending_publish"] = None
+                        repo_ledger.save_ledger_entry(root, handoff_rel, restored, ledger_dir=ledger_dir)
+                    recovered_any = True
+
+        # Clean up any leftover orphan stage/prev directories on disk that weren't in pending_publish.
+        for orphan_path, kind, suffix in _orphan_names(root):
+            if orphan_path in handled_dirs or not os.path.lexists(orphan_path):
+                continue
+            if not suffix:
+                raise PublishSafetyError(f"Unsafe orphan directory with invalid run_id: {orphan_path.name}")
+            _assert_no_reparse_points(orphan_path, require_exists=True)
+            info = os.lstat(orphan_path)
+            if _is_reparse(orphan_path, info) or not stat.S_ISDIR(info.st_mode):
+                raise PublishSafetyError(f"Unsafe orphan entry: {orphan_path.name}")
+            if (orphan_path / HANDOFF_MARKER_FILENAME).exists():
+                insp = _inspect_folder(orphan_path, allow_provisional_stage=(kind == "stage"))
+                if insp.status in {"owned_clean", "owned_partial_stage"}:
+                    _remove_owned_tree(orphan_path, verify_clean=(insp.status == "owned_clean"))
+                    recovered_any = True
+                    continue
+                raise PublishSafetyError(f"Unsafe or unowned orphan directory: {orphan_path.name}")
+            # AI-Only stage dir without marker: only remove if kind == "stage" and safe non-reparse.
+            if kind == "stage":
+                _remove_unverified_stage_tree(orphan_path)
+                recovered_any = True
+            else:
+                raise PublishSafetyError(f"Orphan backup directory without matching ledger recovery state: {orphan_path.name}")
+
+        return OrphanInspection(
+            "recovered" if recovered_any else "clean",
+            (),
+            "owned_clean" if recovered_any else "absent",
+            "Recovered interrupted v2 publication state." if recovered_any else "No orphans present.",
+        )
+
+
+def publish_v2_handoff(
+    repository_root: Path,
+    requested_handoff_rel: str,
+    run_id: str,
+    build_stage: Callable[[Path, str, str, Optional[str]], dict[str, Any]],
+    *,
+    emit_root_pointer: bool = True,
+    render_pointer: Optional[Callable[[str], bytes]] = None,
+    on_collision: str = "fail",
+    full_integrity: bool = False,
+    source_snapshots: Sequence[HashSnapshot | StatSnapshot] = (),
+    lock_dir: Optional[Path] = None,
+    ledger_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+    fault_hook: Optional[Callable[[str], None]] = None,
+) -> PublishResult:
+    """Two-phase transactional publish for v2.0 Repository Mode (AI-Only or Full Integrity)."""
+    _validate_run_id(run_id)
+    root = Path(os.path.realpath(os.fspath(repository_root)))
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        root_info = os.lstat(root)
+        if _is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
+            raise PublishSafetyError("repository_root changed or became unsafe.")
+
+        orphan_state = inspect_v2_orphans_for_repo(root, ledger_dir=ledger_dir)
+        if orphan_state.status == "orphans_pending_recovery":
+            raise OrphansPendingRecovery()
+
+        resolved = resolve_v2_target(
+            root,
+            requested_handoff_rel,
+            emit_root_pointer=emit_root_pointer,
+            on_collision=on_collision,
+            full_integrity=full_integrity,
+            ledger_dir=ledger_dir,
+        )
+        allocated_rel = resolved.allocated_handoff_rel
+        allocated_ptr = resolved.allocated_pointer_rel
+
+        with repo_ledger.ledger_lock(root, allocated_rel, ledger_dir=ledger_dir, timeout=lock_timeout):
+            reserved_dir_path: Optional[Path] = None
+            reserved_ptr_path: Optional[Path] = None
+            if resolved.needs_dir_alloc:
+                allocated_rel, reserved_dir_path = _atomic_reserve_sibling_dir(root, resolved.requested_handoff_rel, allocated_rel)
+            if resolved.needs_ptr_alloc and allocated_ptr is not None:
+                allocated_ptr, reserved_ptr_path = _atomic_reserve_sibling_pointer(root, allocated_ptr)
+
+            destination = root.joinpath(*allocated_rel.split("/"))
+            stage_dir = root / f"{_STAGE_PREFIX}{run_id}"
+            prev_dir = root / f"{_PREV_PREFIX}{run_id}"
+            if os.path.lexists(stage_dir) or os.path.lexists(prev_dir):
+                raise PublishSafetyError("Run-specific stage or previous-generation path already exists.")
+
+            created_parents: list[Path] = []
+            stage_created = False
+            preserve_stage = False
+            try:
+                os.mkdir(stage_dir)
+                stage_created = True
+                if full_integrity:
+                    _write_new_file(stage_dir / HANDOFF_MARKER_FILENAME, _provisional_marker(run_id))
+
+                stage_meta = build_stage(stage_dir, run_id, allocated_rel, allocated_ptr)
+                ledger_owned_artifacts = dict(stage_meta["owned_artifacts"])
+                if full_integrity:
+                    if not os.path.lexists(stage_dir / HANDOFF_MANIFEST_FILENAME):
+                        raise PublishSafetyError("Full Integrity build_stage did not write handoff-manifest.json.")
+                    _finalize_stage(stage_dir, run_id)
+                    for meta_name in (HANDOFF_MARKER_FILENAME, HANDOFF_MANIFEST_FILENAME):
+                        meta_path = stage_dir / meta_name
+                        m_digest, m_size = hash_source_raw(meta_path)
+                        ledger_owned_artifacts[meta_name] = {
+                            "sha256": m_digest,
+                            "byte_size": m_size,
+                        }
+
+                _revalidate_snapshots(tuple(source_snapshots))
+                _assert_no_reparse_points(stage_dir, require_exists=True)
+                stage_info = os.lstat(stage_dir)
+                if _is_reparse(stage_dir, stage_info) or not stat.S_ISDIR(stage_info.st_mode):
+                    raise PublishSafetyError("Staging directory changed into an unsafe object.")
+
+                parent = destination.parent
+                if os.path.lexists(parent):
+                    _assert_no_reparse_points(parent, require_exists=True)
+                    parent_info = os.lstat(parent)
+                    if _is_reparse(parent, parent_info) or not stat.S_ISDIR(parent_info.st_mode):
+                        raise PublishSafetyError("Handoff parent is not a safe directory.")
+                else:
+                    parent_rel = Path(allocated_rel).parent.as_posix()
+                    created_parents = _ensure_nested_parents(root, "" if parent_rel == "." else parent_rel)
+                    parent_info = os.lstat(parent)
+                if stage_info.st_dev != parent_info.st_dev:
+                    raise PublishSafetyError("Staging directory and handoff parent are not on the same volume.")
+
+                pointer_bytes = b""
+                new_ptr_record: Optional[dict[str, Any]] = None
+                if allocated_ptr is not None:
+                    if render_pointer is None:
+                        raise PublishSafetyError("render_pointer callback is required when allocated_ptr is set.")
+                    pointer_bytes = render_pointer(allocated_rel)
+                    new_ptr_record = {
+                        "rel_path": allocated_ptr,
+                        "sha256": hashlib.sha256(pointer_bytes).hexdigest(),
+                        "byte_size": len(pointer_bytes),
+                    }
+
+                previous_entry = resolved.existing_entry
+                previous_ptr_record = previous_entry.get("root_pointer") if previous_entry else None
+                repo_key = repo_ledger.canonical_repo_key(root)
+                now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                pending_payload: dict[str, Any] = {
+                    "run_id": run_id,
+                    "updated_at_utc": now_utc,
+                    "stage_dir_name": stage_dir.name,
+                    "prev_dir_name": prev_dir.name,
+                    "handoff_rel": allocated_rel,
+                    "requested_handoff_rel": resolved.requested_handoff_rel,
+                    "owned_dirs": list(stage_meta["owned_dirs"]),
+                    "owned_artifacts": ledger_owned_artifacts,
+                    "split_sources": list(stage_meta["split_sources"]),
+                    "mapped_sources": list(stage_meta["mapped_sources"]),
+                    "root_pointer": new_ptr_record,
+                    "previous_root_pointer": previous_ptr_record,
+                    "allocated_new_dir": bool(reserved_dir_path is not None),
+                    "allocated_new_ptr": bool(reserved_ptr_path is not None),
+                    "full_integrity": bool(full_integrity),
+                    "pack_manifests_included": bool(stage_meta.get("pack_manifests_included", False)),
+                    "map_hashes": bool(stage_meta.get("map_hashes", False)),
+                    "git_head_sha": stage_meta.get("git_head_sha"),
+                    "git_ref": stage_meta.get("git_ref"),
+                    "git_dirty": stage_meta.get("git_dirty"),
+                }
+
+                # Phase 1: Persist pending_publish in external ledger while keeping active intact.
+                ledger_record: dict[str, Any] = {
+                    "schema_version": repo_ledger.SCHEMA_VERSION,
+                    "tool_id": "riri_splitter",
+                    "repo_key": repo_key,
+                    "repo_root_canonical": str(root),
+                    "git_common_dir": stage_meta.get("git_common_dir"),
+                    "handoff_rel": allocated_rel,
+                    "requested_handoff_rel": resolved.requested_handoff_rel,
+                    "run_id": previous_entry.get("run_id") if previous_entry else None,
+                    "updated_at_utc": now_utc,
+                    "owned_dirs": list(previous_entry.get("owned_dirs", [])) if previous_entry else [],
+                    "owned_artifacts": dict(previous_entry.get("owned_artifacts", {})) if previous_entry else {},
+                    "split_sources": list(previous_entry.get("split_sources", [])) if previous_entry else [],
+                    "mapped_sources": list(previous_entry.get("mapped_sources", [])) if previous_entry else [],
+                    "root_pointer": previous_ptr_record,
+                    "full_integrity": bool(previous_entry.get("full_integrity", False)) if previous_entry else bool(full_integrity),
+                    "pack_manifests_included": bool(previous_entry.get("pack_manifests_included", False)) if previous_entry else bool(stage_meta.get("pack_manifests_included", False)),
+                    "map_hashes": bool(previous_entry.get("map_hashes", False)) if previous_entry else bool(stage_meta.get("map_hashes", False)),
+                    "pending_clean": False,
+                    "pending_publish": pending_payload,
+                }
+                repo_ledger.save_ledger_entry(root, allocated_rel, ledger_record, ledger_dir=ledger_dir)
+
+                if fault_hook is not None:
+                    fault_hook("before_swap")
+
+                # Phase 2: Atomic swap of handoff directory + pointer file.
+                if reserved_dir_path is not None:
+                    _assert_no_reparse_points(reserved_dir_path, require_exists=True)
+                    rinfo = os.lstat(reserved_dir_path)
+                    if _is_reparse(reserved_dir_path, rinfo) or not stat.S_ISDIR(rinfo.st_mode) or any(reserved_dir_path.iterdir()):
+                        raise PublishSafetyError("Reserved sibling handoff directory changed before promotion.")
+                    os.rmdir(reserved_dir_path)
+                    reserved_dir_path = None
+                elif os.path.lexists(destination):
+                    _assert_no_reparse_points(destination, require_exists=True)
+                    current_info = os.lstat(destination)
+                    if _is_reparse(destination, current_info) or not stat.S_ISDIR(current_info.st_mode):
+                        raise PublishSafetyError("handoff_root became a reparse point or non-directory.")
+                    _retry_operation(lambda: os.rename(destination, prev_dir))
+
+                if os.path.lexists(destination):
+                    preserve_stage = os.path.lexists(prev_dir)
+                    raise PublishSwapError(
+                        "Destination appeared before stage promotion; refusing to overwrite it.",
+                        rolled_back=not preserve_stage,
+                        prev_dir=prev_dir if preserve_stage else None,
+                        stage_dir=stage_dir,
+                    )
+
+                try:
+                    _retry_operation(lambda: os.rename(stage_dir, destination))
+                    stage_created = False
+                    if allocated_ptr is not None:
+                        _write_pointer_atomic(root, allocated_ptr, pointer_bytes, run_id)
+                        reserved_ptr_path = None
+                    elif previous_ptr_record is not None:
+                        old_ptr = root / str(previous_ptr_record["rel_path"])
+                        if os.path.lexists(old_ptr) and _verify_pointer_matches_record(root, previous_ptr_record):
+                            os.unlink(old_ptr)
+                except BaseException as swap_exc:
+                    if os.path.lexists(prev_dir):
+                        try:
+                            if os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                _retry_operation(lambda: os.rename(destination, stage_dir))
+                                stage_created = True
+                            if not os.path.lexists(destination):
+                                _retry_operation(lambda: os.rename(prev_dir, destination))
+                        except OSError:
+                            preserve_stage = True
+                            raise
+                    elif os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                        try:
+                            _retry_operation(lambda: os.rename(destination, stage_dir))
+                            stage_created = True
+                        except OSError:
+                            preserve_stage = True
+                    raise swap_exc
+
+                if fault_hook is not None:
+                    fault_hook("after_swap")
+
+                # Phase 3: Promote pending_publish -> active in external ledger.
+                active_record = dict(ledger_record)
+                active_record["run_id"] = run_id
+                active_record["owned_dirs"] = list(pending_payload["owned_dirs"])
+                active_record["owned_artifacts"] = dict(pending_payload["owned_artifacts"])
+                active_record["split_sources"] = list(pending_payload["split_sources"])
+                active_record["mapped_sources"] = list(pending_payload["mapped_sources"])
+                active_record["root_pointer"] = new_ptr_record
+                active_record["full_integrity"] = bool(full_integrity)
+                active_record["pack_manifests_included"] = bool(pending_payload["pack_manifests_included"])
+                active_record["map_hashes"] = bool(pending_payload["map_hashes"])
+                active_record["git_head_sha"] = stage_meta.get("git_head_sha")
+                active_record["git_ref"] = stage_meta.get("git_ref")
+                active_record["git_dirty"] = stage_meta.get("git_dirty")
+                active_record["pending_publish"] = None
+                active_record["pending_clean"] = False
+                repo_ledger.save_ledger_entry(root, allocated_rel, active_record, ledger_dir=ledger_dir)
+
+                # Phase 4: Remove previous backup directory.
+                warnings: list[str] = []
+                leftover: Optional[Path] = None
+                if os.path.lexists(prev_dir):
+                    try:
+                        _remove_unverified_stage_tree(prev_dir)
+                    except PublishError:
+                        warnings.append("Previous handoff could not be safely deleted; backup preserved")
+                        leftover = prev_dir
+                return PublishResult(destination, run_id, tuple(warnings), leftover, 0)
+            except BaseException:
+                if reserved_dir_path is not None and os.path.isdir(reserved_dir_path):
+                    try:
+                        if not any(reserved_dir_path.iterdir()):
+                            os.rmdir(reserved_dir_path)
+                    except OSError:
+                        pass
+                if reserved_ptr_path is not None and os.path.isfile(reserved_ptr_path):
+                    try:
+                        if os.lstat(reserved_ptr_path).st_size == 0:
+                            os.unlink(reserved_ptr_path)
+                    except OSError:
+                        pass
+                if stage_created and not preserve_stage and os.path.lexists(stage_dir):
+                    try:
+                        _remove_unverified_stage_tree(stage_dir)
+                    except (OSError, PublishError):
+                        pass
+                if not preserve_stage:
+                    _unwind_created_parents(created_parents)
+                raise
+
+
 __all__ = [
     "AmbiguousOrphansError", "FILE_CHUNK_BYTES", "HANDOFF_MANIFEST_FILENAME", "HANDOFF_MARKER_FILENAME",
     "HashSnapshot", "HandoffInspection", "MAX_HANDOFF_MANIFEST_BYTES", "MAX_MARKER_BYTES",
-    "OrphanEntry", "OrphanInspection", "OrphansPendingRecovery", "PublishError", "PublishLockError",
-    "PublishResult", "PublishSafetyError", "PublishSwapError", "RUN_ID_RE", "SourceDriftError",
-    "StatSnapshot", "hash_source_raw", "inspect_handoff_destination", "inspect_orphaned_handoff_dirs",
-    "make_run_id", "marker_identity_sha256", "publish_handoff", "reclaim_orphaned_handoff_dirs",
+    "OrphanEntry", "OrphanInspection", "OrphansPendingRecovery", "PublishCollisionError", "PublishError",
+    "PublishLockError", "PublishResult", "PublishSafetyError", "PublishSwapError", "RUN_ID_RE",
+    "ResolvedV2Target", "SourceDriftError", "StatSnapshot", "hash_source_raw",
+    "inspect_handoff_destination", "inspect_orphaned_handoff_dirs", "inspect_v2_orphans_for_repo",
+    "make_run_id", "marker_identity_sha256", "publish_handoff", "publish_v2_handoff",
+    "reclaim_orphaned_handoff_dirs", "reclaim_v2_orphans", "resolve_v2_target",
     "write_handoff_manifest",
 ]
