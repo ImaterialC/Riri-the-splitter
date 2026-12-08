@@ -1522,7 +1522,7 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
         self.assertIn("ai-code-slices/00_MAP.md", banner)
         self.assertIn("RIRI:SLICE_BANNER", banner)
         self.assertIn("Orig Lines", banner)
-        self.assertIn("Orig Lines", banner)
+        self.assertNotIn("01_UNSPLIT_SYMBOLS.md", banner)
         encoded = build_readme_banner_snippet("docs/my slices")
         self.assertIn("(docs/my%20slices/00_MAP.md)", encoded)
 
@@ -1695,6 +1695,50 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
             msg_kind, msg_payload = dash.messages.get_nowait()
             self.assertEqual(msg_kind, "repo_doc_banner_check_done")
             self.assertEqual(msg_payload["missing"], ["README.md"])
+
+            # Drive _drain_messages with process_done + _repo_view (and _repo_root absent) -> zero AttributeError.
+            banner_calls: list[tuple[Path, str]] = []
+            logs: list[str] = []
+
+            class FakeVar:
+                def __init__(self, value):
+                    self._value = value
+                def get(self):
+                    return self._value
+                def set(self, value):
+                    self._value = value
+
+            repo_published = {
+                "schema_version": 2,
+                "layout_version": 4,
+                "handoff_rel": "ai-code-slices",
+                "handoff_root": str(repo / "ai-code-slices"),
+            }
+            drain_q: queue.Queue = queue.Queue()
+            drain_q.put(("process_done", ("split", 0, None, None, repo_published, None)))
+            drain_dash = SimpleNamespace(
+                messages=drain_q,
+                root=SimpleNamespace(after=lambda _ms, _cb: None),
+                repo_mode=FakeVar(True),
+                status=FakeVar(""),
+                pending_split_args=None,
+                pending_existing_outputs=None,
+                _last_published_handoff=None,
+                last_generated_folder=None,
+                _repo_view={"repository_root": str(repo)},
+                _repo_detection={},
+                _set_busy=lambda _busy: None,
+                _apply_widget_states=lambda: None,
+                _start_doc_banner_check=lambda root_p, rel: banner_calls.append((root_p, rel)),
+                _log=lambda msg: logs.append(msg),
+                history=SimpleNamespace(read_new=lambda limit=500: []),
+                _append_log_records=lambda _recs: None,
+                _history_error_reported=False,
+                _drain_messages=lambda: None,
+            )
+            self.assertFalse(hasattr(drain_dash, "_repo_root"))
+            RiriDashboard._drain_messages(drain_dash)
+            self.assertEqual(banner_calls, [(repo, "ai-code-slices")])
 
 
 if __name__ == "__main__":

@@ -1195,7 +1195,7 @@ def render_v2_2_unsplit_symbols(
 
         try:
             tree = ast.parse(text)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             doc_summaries[canonical] = "—"
             entries.append({
                 "canonical": canonical,

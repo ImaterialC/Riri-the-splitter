@@ -3614,6 +3614,15 @@ def _v2_2_part_span_label(
         last_name = format_markdown_code_span(str(last_s.get("name", "?")), table_cell=True)
         raw_scope = str(part.get("enclosing_scope") or "module")
         scope_short = raw_scope[6:] if raw_scope.startswith("class ") else raw_scope
+        if scope_short == "module":
+            parents = {
+                str(s.get("parent_qualified_name") or "").strip()
+                for s in display_syms
+            }
+            if len(parents) == 1:
+                only_parent = next(iter(parents))
+                if only_parent:
+                    scope_short = only_parent
         scope_clean = sanitize_markdown_display(scope_short).replace("|", "\\|")
         if len(display_syms) == 1:
             span = f"{scope_clean}: {first_name}"

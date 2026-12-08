@@ -425,15 +425,13 @@ def _sanitize_snippet_rel(handoff_rel: str) -> str:
 
 
 def build_readme_banner_snippet(handoff_rel: str = "ai-code-slices") -> str:
-    """Return a ready-to-paste Draft 3 README.md banner linking only to <handoff_rel>/00_MAP.md (zero mutation)."""
+    """Return a concise Draft 3 README.md banner linking only to <handoff_rel>/00_MAP.md (zero mutation)."""
     rel = _sanitize_snippet_rel(handoff_rel)
     href = quote(f"{rel}/00_MAP.md", safe="/-._~")
     return (
         "<!-- RIRI:SLICE_BANNER -->\n"
-        f"> **AI / Code Navigation:** Symbol jump-maps and pre-sliced mirrors live in [`{rel}/00_MAP.md`]({href}). "
-        "Bounded-fetch AIs: `00_MAP.md` -> `<folder>/index.md` -> targeted `.txt` slices; "
-        "range-read/shell AIs: use `index.md` / `01_UNSPLIT_SYMBOLS.md` to read exact `Orig Lines` from canonical files "
-        "(always cite original line numbers)."
+        f"> **AI / Code Navigation:** Symbol jump-maps and pre-sliced mirrors live in [`{rel}/00_MAP.md`]({href}) "
+        "(use `Orig Lines` for citations; canonical source files remain authoritative)."
     )
 
 
@@ -3574,8 +3572,12 @@ class RiriDashboard:
                         self.last_generated_folder = self._last_published_handoff
                         self._apply_widget_states()
                         published_rel = str(repo_published.get("handoff_rel", "") or "ai-code-slices")
-                        if self._repo_root is not None:
-                            self._start_doc_banner_check(self._repo_root, published_rel)
+                        repo_root_text = (
+                            (self._repo_view.get("repository_root") if isinstance(self._repo_view, Mapping) else None)
+                            or (self._repo_detection.get("repository_root") if isinstance(self._repo_detection, Mapping) else None)
+                        )
+                        if isinstance(repo_root_text, str) and repo_root_text.strip():
+                            self._start_doc_banner_check(Path(repo_root_text), published_rel)
                     self.status.set(
                         "Repository handoff published. Review git status and manually stage/commit only the files you intend."
                     )

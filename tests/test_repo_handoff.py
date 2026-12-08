@@ -2181,6 +2181,9 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             self.assertIn("1 deferred", ai_text)
             self.assertIn("`MisoraApp(BaseApp)`", ai_text)
             self.assertIn("| # | Slice | Orig Lines | KB | Span |", ai_text)
+            # Slice opening on class MisoraApp uses MisoraApp scope, not 'module: `title`...'
+            self.assertIn("| MisoraApp: `title`", ai_text)
+            self.assertNotIn("| module: `title`", ai_text)
             self.assertNotIn("Enclosing Scope", ai_text)
             self.assertNotIn("~Tok", ai_text)
             self.assertNotIn("## Cross-part", ai_text)
