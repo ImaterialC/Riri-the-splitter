@@ -218,6 +218,7 @@ class RepositoryInventoryTests(unittest.TestCase):
                 b"riri-ai-handoff/\x00"
                 b"riri-ai-handoff/handoff-manifest.json\x00"
                 b"riri-ai-handoff/00_MAP.md\x00"
+                b"riri-ai-handoff/01_UNSPLIT_SYMBOLS.md\x00"
             ),
         )
 
@@ -1551,6 +1552,12 @@ class RepositoryInventoryTests(unittest.TestCase):
         )
         (legacy / "1_fake.py").write_text("bad = 1\n", encoding="utf-8")
 
+        # AI-Only v2.2 sentinel directory (prefixless folder, no JSON files)
+        sentinel_v22 = root / "cloned-slices-v22"
+        (sentinel_v22 / "src__app").mkdir(parents=True)
+        (sentinel_v22 / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.2\n", encoding="utf-8")
+        (sentinel_v22 / "src__app" / "01_L1-10.py.txt").write_text("bad = 22\n", encoding="utf-8")
+
         # AI-Only v2.1 sentinel directory (no JSON files!)
         sentinel_v21 = root / "cloned-slices"
         (sentinel_v21 / "01_src__app").mkdir(parents=True)
@@ -1564,8 +1571,8 @@ class RepositoryInventoryTests(unittest.TestCase):
         (sentinel / "MAP.md").write_text("# AI Audit Map\n", encoding="utf-8")
         (sentinel / "1" / "1.py").write_text("bad = 2\n", encoding="utf-8")
 
-        # Root pointer files (matching actual v2.1 & legacy v2.0 pointer sentinels)
-        (root / "AI_CODE_SLICES.md").write_text("# AI Code Slices — Riri v2.1\nSee ai-code-slices/00_MAP.md\n", encoding="utf-8")
+        # Root pointer files (matching actual v2.2, v2.1 & legacy v2.0 pointer sentinels)
+        (root / "AI_CODE_SLICES.md").write_text("# AI Code Slices — Riri v2.2\nSee ai-code-slices/00_MAP.md\n", encoding="utf-8")
         (root / "AI_CODE_SLICES_2.md").write_text("# AI Code Slices — Riri v2.1\nSee ai-code-slices-2/00_MAP.md\n", encoding="utf-8")
         (root / "README_riri.md").write_text("# Riri AI Audit Pointer\nSee ai-audit/README.md\n", encoding="utf-8")
         (root / "README_riri_2.md").write_text("# Riri AI Audit Pointer\nSee ai-audit-2/README.md\n", encoding="utf-8")

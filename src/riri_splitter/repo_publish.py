@@ -684,10 +684,10 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
             or manifest.get("schema_version") not in {1, 2}
         ):
             return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version is unsupported.")
-        if manifest.get("schema_version") == 2 and manifest.get("layout_version") not in {2, 3}:
-            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2 or 3.")
-        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") in {2, 3}:
-            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2 or 3.")
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") not in {2, 3, 4}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2, 3, or 4.")
+        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") in {2, 3, 4}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2, 3, or 4.")
         artifacts = manifest.get("owned_artifacts")
         if (
             manifest.get("tool_id") != "riri_splitter"
@@ -1451,7 +1451,7 @@ def _is_v2_full_integrity_dir(path: Path) -> tuple[bool, Optional[HandoffInspect
         manifest = _json_object(raw, "Handoff manifest")
     except (OSError, PublishError):
         return False, None
-    if manifest.get("schema_version") == 2 and manifest.get("layout_version") in {2, 3}:
+    if manifest.get("schema_version") == 2 and manifest.get("layout_version") in {2, 3, 4}:
         return True, _inspect_folder(path)
     return False, None
 

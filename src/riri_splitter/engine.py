@@ -256,6 +256,9 @@ class Symbol:
     called_by: list[str] = field(default_factory=list)
     self_attributes: list[str] = field(default_factory=list)
     is_nested: bool = False
+    parent_qualified_name: str = ""
+    decorator_kind: str = ""
+    class_bases: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -292,6 +295,8 @@ class Analysis:
     imports: list[str]
     headings: list[str]
     warnings: list[str]
+    top_level_imports: list[str] = field(default_factory=list)
+    deferred_import_count: int = 0
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -532,11 +537,57 @@ def _qualified_call_name(node: ast.AST) -> str:
     return ""
 
 
+def _python_decorator_kind(node: ast.AST) -> str:
+    """Detect @property, @<name>.setter, or @<name>.deleter on a Python function."""
+    decorators = getattr(node, "decorator_list", None) or []
+    for dec in decorators:
+        if isinstance(dec, ast.Name) and dec.id == "property":
+            return "property"
+        if isinstance(dec, ast.Attribute):
+            if dec.attr == "property":
+                return "property"
+            if dec.attr == "setter":
+                return "setter"
+            if dec.attr == "deleter":
+                return "deleter"
+    return ""
+
+
+def _python_class_bases(node: ast.ClassDef, *, max_total_chars: int = 120) -> list[str]:
+    """Extract sanitized single-line base-class expressions via stdlib ast.unparse."""
+    if not node.bases:
+        return []
+    bases: list[str] = []
+    total_len = 0
+    for base in node.bases:
+        try:
+            raw = ast.unparse(base)
+        except Exception:
+            raw = getattr(base, "id", "") or type(base).__name__
+        cleaned = " ".join(sanitize_markdown_display(raw).split())
+        if not cleaned:
+            continue
+        sep_len = 2 if bases else 0
+        remaining = max_total_chars - total_len - sep_len
+        if remaining <= 3:
+            break
+        if len(cleaned) > remaining:
+            cleaned = cleaned[: max(1, remaining - 3)].rstrip() + "..."
+            bases.append(cleaned)
+            break
+        bases.append(cleaned)
+        total_len += sep_len + len(cleaned)
+    return bases
+
+
 def analyse_python(text: str) -> Analysis:
     boundaries: dict[int, Boundary] = {1: Boundary(0, "file_start", [])}
     scopes: list[dict[str, Any]] = []
     symbols: list[Symbol] = []
     imports: list[str] = []
+    top_level_imports: list[str] = []
+    seen_top_imports: set[str] = set()
+    deferred_import_count = 0
     warnings: list[str] = []
     try:
         tree = ast.parse(text)
@@ -553,9 +604,16 @@ def analyse_python(text: str) -> Analysis:
                 names = ", ".join(a.name + (f" as {a.asname}" if a.asname else "") for a in node.names)
                 imports.append(f"from {dots}{module} import {names}")
 
+        def _record_top_import(name: str) -> None:
+            cleaned = sanitize_markdown_display(name).strip()
+            if cleaned and cleaned not in seen_top_imports:
+                seen_top_imports.add(cleaned)
+                top_level_imports.append(cleaned)
+
         def visit_body(body: list[ast.stmt], prefix: str = "", scope_stack: Optional[list[tuple[str, int, int]]] = None,
                        boundary_tier: int = 0, boundary_kind: str = "top_level",
                        in_function: bool = False) -> None:
+            nonlocal deferred_import_count
             scope_stack = list(scope_stack or [])
             for idx, node in enumerate(body):
                 start = _node_start(node)
@@ -566,10 +624,38 @@ def analyse_python(text: str) -> Analysis:
                 if idx > 0:
                     _add_boundary(boundaries, start, boundary_tier, boundary_kind,
                                   [qname] if qname else [])
-                if isinstance(node, ast.ClassDef):
+                if isinstance(node, ast.Import):
+                    if in_function:
+                        deferred_import_count += 1
+                    else:
+                        for alias in node.names:
+                            top_mod = alias.name.split(".", 1)[0]
+                            _record_top_import(top_mod)
+                elif isinstance(node, ast.ImportFrom):
+                    if in_function:
+                        deferred_import_count += 1
+                    else:
+                        dots = "." * (node.level or 0)
+                        if node.module:
+                            _record_top_import(dots + node.module.split(".", 1)[0])
+                        elif dots:
+                            _record_top_import(dots)
+                elif isinstance(node, ast.ClassDef):
                     q = qname or node.name
                     scopes.append({"name": q, "kind": "class", "start_line": start, "end_line": end})
-                    symbols.append(Symbol(node.name, q, "class", start, end, signature=f"class {node.name}"))
+                    symbols.append(
+                        Symbol(
+                            node.name,
+                            q,
+                            "class",
+                            start,
+                            end,
+                            signature=f"class {node.name}",
+                            is_nested=in_function,
+                            parent_qualified_name=prefix,
+                            class_bases=_python_class_bases(node),
+                        )
+                    )
                     visit_body(node.body, q, scope_stack + [(q, start, end)], 1, "class_member", in_function)
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     q = qname or node.name
@@ -577,8 +663,17 @@ def analyse_python(text: str) -> Analysis:
                     signature = "\n".join(lines[start - 1:max(start, sig_end)]) if lines else f"{node.name}(...):"
                     scopes.append({"name": q, "kind": "function", "start_line": start, "end_line": end,
                                    "parent": scope_stack[-1][0] if scope_stack else ""})
-                    symbol = Symbol(node.name, q, "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
-                                    start, end, signature=signature.strip(), is_nested=in_function)
+                    symbol = Symbol(
+                        node.name,
+                        q,
+                        "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
+                        start,
+                        end,
+                        signature=signature.strip(),
+                        is_nested=in_function,
+                        parent_qualified_name=prefix,
+                        decorator_kind=_python_decorator_kind(node),
+                    )
                     calls: set[str] = set()
                     attrs: set[str] = set()
                     def walk_current_scope(subnode: ast.AST) -> None:
@@ -693,8 +788,12 @@ def analyse_python(text: str) -> Analysis:
                     reverse[call].add(sym.qualified_name)
         for sym in symbols:
             sym.called_by = sorted(reverse.get(sym.qualified_name, set()))
-        return Analysis("python_ast", parse_status, parse_message, boundaries, scopes, symbols,
-                        sorted(set(imports)), [], warnings)
+        return Analysis(
+            "python_ast", parse_status, parse_message, boundaries, scopes, symbols,
+            sorted(set(imports)), [], warnings,
+            top_level_imports=top_level_imports,
+            deferred_import_count=deferred_import_count,
+        )
     except SyntaxError as exc:
         parse_status = "syntax_error_fallback"
         parse_message = f"{exc.msg} at line {exc.lineno}, column {exc.offset}"
@@ -1623,7 +1722,7 @@ def _expected_part_artifacts(part_dir: Path, manifest: dict[str, Any]) -> dict[s
     compact_filename: str | None = None
     expected = {index_filename}
 
-    if manifest.get("layout_version") == 3:
+    if manifest.get("layout_version") in {3, 4}:
         catalog_filename = None
         manifest_filename = SOURCE_MANIFEST
         expected.add(manifest_filename)
@@ -1735,7 +1834,10 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
 
     try:
         index_name = artifacts["index_filename"]
-        if manifest.get("layout_version") == 3:
+        if manifest.get("layout_version") == 4:
+            expected_index_text = render_v2_2_source_index(manifest)
+            expected_catalog_text = ""
+        elif manifest.get("layout_version") == 3:
             expected_index_text = render_v2_1_source_index(manifest)
             expected_catalog_text = ""
         elif manifest.get("layout_version") == 2:
@@ -2442,7 +2544,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                     re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", part_dir.name) is not None
                     and int(part_dir.name.split("_", 1)[0]) >= 1
                 )
-                if part_dir.parent != output_absolute or not (is_numeric_stage or is_v2_1_dir):
+                is_v2_2_dir = (
+                    bool(part_dir.name)
+                    and not part_dir.name.startswith(".")
+                    and part_dir.name not in {".", ".."}
+                    and re.fullmatch(r"[A-Za-z0-9._-]+", part_dir.name) is not None
+                )
+                if part_dir.parent != output_absolute or not (is_numeric_stage or is_v2_1_dir or is_v2_2_dir):
                     raise RuntimeError("Repository Mode part_dir_override must be one split folder child of output_root.")
             elif part_dir.parent != output_absolute or not part_dir.name.casefold().endswith("_part"):
                 raise RuntimeError("part_dir_override must be one flat *_part child of output_root.")
@@ -2677,6 +2785,9 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                     "end_line": symbol.end_line,
                     **({"self_attributes": symbol.self_attributes[:100]} if symbol.name == "__init__" and symbol.self_attributes else {}),
                     **({"is_nested": True} if repo_v2_layout and symbol.is_nested else {}),
+                    **({"parent_qualified_name": symbol.parent_qualified_name} if repo_v2_layout and symbol.parent_qualified_name else {}),
+                    **({"decorator_kind": symbol.decorator_kind} if repo_v2_layout and symbol.decorator_kind else {}),
+                    **({"class_bases": symbol.class_bases} if repo_v2_layout and symbol.class_bases else {}),
                 }
                 for symbol in analysis.symbols
                 if symbol.kind in {"class", "function", "async_function"}
@@ -2689,9 +2800,12 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         if part_dir_override is not None:
             manifest["repository_handoff_pack"] = True
         if repo_v2_layout:
-            manifest["layout_version"] = 3
+            manifest["layout_version"] = 4
             manifest["git_head_short"] = git_head_short
-            _atomic_write(stage / "index.md", render_v2_1_source_index(manifest).encode("utf-8"))
+            manifest["top_level_imports"] = list(analysis.top_level_imports[:40])
+            manifest["top_level_imports_total"] = len(analysis.top_level_imports)
+            manifest["deferred_import_count"] = int(analysis.deferred_import_count)
+            _atomic_write(stage / "index.md", render_v2_2_source_index(manifest).encode("utf-8"))
             if write_pack_manifest:
                 manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
@@ -3227,6 +3341,495 @@ def render_symbol_catalog(manifest: dict[str, Any]) -> str:
         lines.append("- None")
     lines.append("")
     return "\n".join(lines)
+
+
+V2_2_INDEX_MAX_BYTES = 32 * 1024
+V2_2_CONTEXT_MAX_LINES = 12
+V2_2_CONTEXT_MAX_BYTES = 1024
+
+
+def _format_plain_slice_tag(part_numbers: list[int]) -> str:
+    """Format sorted part numbers as plain text slice tag like [17] or [2-25]."""
+    nums = sorted(set(part_numbers))
+    if not nums:
+        return ""
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for num in nums[1:]:
+        if num == prev + 1:
+            prev = num
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = num
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return "[" + ",".join(ranges) + "]"
+
+
+def _v2_2_symbol_parts(symbol: Mapping[str, Any], ordered_parts: list[dict[str, Any]]) -> list[int]:
+    start = int(symbol.get("start_line", 0))
+    end = int(symbol.get("end_line", start))
+    return [
+        int(part["number"])
+        for part in ordered_parts
+        if not (int(part.get("end_line", 0)) < start or int(part.get("start_line", 0)) > end)
+    ]
+
+
+def _v2_2_kind_tags(symbol: Mapping[str, Any]) -> str:
+    kind = str(symbol.get("kind", ""))
+    dec_kind = str(symbol.get("decorator_kind", ""))
+    tags: list[str] = []
+    if kind == "class":
+        tags.append("cls")
+    elif kind == "async_function":
+        tags.append("async")
+    if dec_kind == "property":
+        tags.append("prop")
+    elif dec_kind == "setter":
+        tags.append("setter")
+    elif dec_kind == "deleter":
+        tags.append("deleter")
+    return " ".join(tags)
+
+
+def _v2_2_build_symbol_tree(
+    all_decl_symbols: list[dict[str, Any]],
+    ordered_parts: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build deterministic scope tree: (module_roots, top_level_class_nodes)."""
+    nodes: list[dict[str, Any]] = []
+    for idx, sym in enumerate(all_decl_symbols):
+        parts = _v2_2_symbol_parts(sym, ordered_parts)
+        if not parts:
+            continue
+        nodes.append({
+            "idx": idx,
+            "name": str(sym.get("name") or sym.get("qualified_name") or "?"),
+            "qualified_name": str(sym.get("qualified_name") or sym.get("name") or "?"),
+            "kind": str(sym.get("kind", "")),
+            "start_line": int(sym.get("start_line", 0)),
+            "end_line": int(sym.get("end_line", sym.get("start_line", 0))),
+            "is_nested": bool(sym.get("is_nested")),
+            "parent_qualified_name": str(sym.get("parent_qualified_name", "")),
+            "decorator_kind": str(sym.get("decorator_kind", "")),
+            "class_bases": list(sym.get("class_bases", []) or []),
+            "parts": parts,
+            "children": [],
+        })
+    nodes.sort(key=lambda n: (n["start_line"], -n["end_line"], n["idx"]))
+
+    by_qname: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for node in nodes:
+        by_qname[node["qualified_name"]].append(node)
+
+    module_roots: list[dict[str, Any]] = []
+    top_classes: list[dict[str, Any]] = []
+
+    for node in nodes:
+        parent_q = node["parent_qualified_name"]
+        if not parent_q and "." in node["qualified_name"]:
+            parent_q = node["qualified_name"].rsplit(".", 1)[0]
+        parent_node: Optional[dict[str, Any]] = None
+        if parent_q:
+            candidates = [
+                cand for cand in by_qname.get(parent_q, [])
+                if cand is not node
+                and cand["start_line"] <= node["start_line"]
+                and cand["end_line"] >= node["end_line"]
+            ]
+            if candidates:
+                # Choose innermost enclosing parent.
+                parent_node = min(candidates, key=lambda c: (c["end_line"] - c["start_line"], -c["start_line"]))
+        if parent_node is not None:
+            parent_node["children"].append(node)
+        elif node["kind"] == "class" and not node["is_nested"]:
+            top_classes.append(node)
+        else:
+            module_roots.append(node)
+
+    def _sort_children(items: list[dict[str, Any]]) -> None:
+        items.sort(key=lambda n: (n["start_line"], n["end_line"], n["name"]))
+        for item in items:
+            _sort_children(item["children"])
+
+    _sort_children(module_roots)
+    _sort_children(top_classes)
+
+    # Merge immediately-adjacent same-class @property + @x.setter/@x.deleter.
+    def _merge_adjacent_properties(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        i = 0
+        while i < len(children):
+            cur = children[i]
+            if cur["decorator_kind"] == "property":
+                j = i + 1
+                combined_end = cur["end_line"]
+                combined_parts = list(cur["parts"])
+                combined_children = list(cur["children"])
+                while (
+                    j < len(children)
+                    and children[j]["name"] == cur["name"]
+                    and children[j]["decorator_kind"] in {"setter", "deleter"}
+                ):
+                    nxt = children[j]
+                    combined_end = max(combined_end, nxt["end_line"])
+                    combined_parts.extend(nxt["parts"])
+                    combined_children.extend(nxt["children"])
+                    j += 1
+                if j > i + 1:
+                    cur = dict(cur)
+                    cur["end_line"] = combined_end
+                    cur["parts"] = sorted(set(combined_parts))
+                    cur["children"] = sorted(combined_children, key=lambda n: (n["start_line"], n["end_line"], n["name"]))
+                merged.append(cur)
+                i = j
+            else:
+                merged.append(cur)
+                i += 1
+        return merged
+
+    for cls_node in top_classes:
+        cls_node["children"] = _merge_adjacent_properties(cls_node["children"])
+        for child in cls_node["children"]:
+            if child["kind"] == "class":
+                child["children"] = _merge_adjacent_properties(child["children"])
+
+    return module_roots, top_classes
+
+
+def _v2_2_render_context_section(
+    manifest: Mapping[str, Any],
+    top_classes: list[dict[str, Any]],
+) -> list[str]:
+    """Render bounded ## Context section (<= 12 lines, <= 1,024 B)."""
+    top_imports = list(manifest.get("top_level_imports", []) or [])
+    total_top_imports = int(manifest.get("top_level_imports_total", len(top_imports)))
+    deferred_count = int(manifest.get("deferred_import_count", 0))
+    if not top_imports and manifest.get("parser") == "python_ast" and manifest.get("imports"):
+        seen: set[str] = set()
+        for raw_imp in manifest.get("imports", []):
+            text_imp = str(raw_imp).strip()
+            if text_imp.startswith("import "):
+                for chunk in text_imp[7:].split(","):
+                    mod = chunk.strip().split(" as ", 1)[0].split(".", 1)[0].strip()
+                    if mod and mod not in seen:
+                        seen.add(mod)
+                        top_imports.append(mod)
+            elif text_imp.startswith("from "):
+                mod_part = text_imp[5:].split(" import ", 1)[0].strip()
+                dots = len(mod_part) - len(mod_part.lstrip("."))
+                rest = mod_part[dots:].split(".", 1)[0].strip()
+                mod = ("." * dots) + rest
+                if mod and mod not in seen:
+                    seen.add(mod)
+                    top_imports.append(mod)
+        total_top_imports = len(top_imports)
+
+    if not top_imports and deferred_count <= 0 and not top_classes:
+        return []
+
+    body_lines: list[str] = []
+    if top_imports or deferred_count > 0:
+        rendered_names: list[str] = []
+        used_chars = 0
+        for name in top_imports[:40]:
+            piece = format_markdown_code_span(str(name))
+            add_len = len(piece) + (2 if rendered_names else 0)
+            if used_chars + add_len > 500:
+                break
+            rendered_names.append(piece)
+            used_chars += add_len
+        extra_count = max(0, total_top_imports - len(rendered_names))
+        imp_summary = ", ".join(rendered_names) if rendered_names else "none"
+        if extra_count > 0:
+            imp_summary += f" (+{extra_count} more)"
+        if deferred_count > 0:
+            imp_summary += f"; {deferred_count} deferred"
+        body_lines.append(f"- **Imports:** {imp_summary}")
+
+    if top_classes:
+        cls_entries: list[str] = []
+        for cls_node in top_classes:
+            bases = [sanitize_markdown_display(str(b)).strip() for b in cls_node["class_bases"] if str(b).strip()]
+            base_str = f"({', '.join(bases)})" if bases else ""
+            if len(base_str) > 122:
+                base_str = base_str[:118].rstrip() + "...)"
+            sig = format_markdown_code_span(f"{cls_node['name']}{base_str}")
+            slice_tag = _format_plain_slice_tag(cls_node["parts"])
+            cls_entries.append(f"{sig} L{cls_node['start_line']}-{cls_node['end_line']} {slice_tag}")
+        max_cls_lines = max(1, V2_2_CONTEXT_MAX_LINES - 3 - len(body_lines))
+        if len(cls_entries) == 1:
+            body_lines.append(f"- **Classes:** {cls_entries[0]}")
+        else:
+            body_lines.append(f"- **Classes ({len(cls_entries)}):**")
+            shown = 0
+            for entry in cls_entries:
+                if shown >= max_cls_lines - 1 and len(cls_entries) - shown > 1:
+                    body_lines.append(f"  - (+{len(cls_entries) - shown} more)")
+                    break
+                body_lines.append(f"  - {entry}")
+                shown += 1
+
+    section = ["", "## Context", *body_lines]
+    # Enforce <= 12 lines and <= 1,024 UTF-8 bytes.
+    while len(section) > V2_2_CONTEXT_MAX_LINES or len("\n".join(section).encode("utf-8")) > V2_2_CONTEXT_MAX_BYTES:
+        if len(section) <= 3:
+            last = section[-1]
+            while len("\n".join(section).encode("utf-8")) > V2_2_CONTEXT_MAX_BYTES and len(last) > 24:
+                last = last[:-12].rstrip() + "..."
+                section[-1] = last
+            break
+        section.pop()
+    return section
+
+
+def _v2_2_part_span_label(
+    part: Mapping[str, Any],
+    all_decl_symbols: list[dict[str, Any]],
+) -> str:
+    p_start = int(part["start_line"])
+    p_end = int(part["end_line"])
+    # Check if a function/method opened before this slice and continues into it.
+    continuing: list[dict[str, Any]] = [
+        s for s in all_decl_symbols
+        if s.get("kind") in {"function", "async_function"}
+        and int(s.get("start_line", 0)) < p_start <= int(s.get("end_line", 0))
+    ]
+    continuing.sort(key=lambda s: (int(s.get("end_line", 0)) - int(s.get("start_line", 0)), -int(s.get("start_line", 0))))
+
+    starting = [
+        s for s in all_decl_symbols
+        if p_start <= int(s.get("start_line", 0)) <= p_end
+        and not bool(s.get("is_nested"))
+    ]
+    starting.sort(key=lambda s: int(s.get("start_line", 0)))
+    # Prefer functions/methods over enclosing class headers if both start in the same slice.
+    starting_non_class = [s for s in starting if s.get("kind") != "class"]
+    display_syms = starting_non_class if starting_non_class else starting
+
+    if display_syms:
+        first_s = display_syms[0]
+        last_s = display_syms[-1]
+        first_name = format_markdown_code_span(str(first_s.get("name", "?")), table_cell=True)
+        last_name = format_markdown_code_span(str(last_s.get("name", "?")), table_cell=True)
+        raw_scope = str(part.get("enclosing_scope") or "module")
+        scope_short = raw_scope[6:] if raw_scope.startswith("class ") else raw_scope
+        if scope_short == "module":
+            parents = {
+                str(s.get("parent_qualified_name") or "").strip()
+                for s in display_syms
+            }
+            if len(parents) == 1:
+                only_parent = next(iter(parents))
+                if only_parent:
+                    scope_short = only_parent
+        scope_clean = sanitize_markdown_display(scope_short).replace("|", "\\|")
+        if len(display_syms) == 1:
+            span = f"{scope_clean}: {first_name}"
+        else:
+            span = f"{scope_clean}: {first_name}..{last_name} ({len(display_syms)})"
+        return span
+    if continuing:
+        cont_name = format_markdown_code_span(str(continuing[0].get("name", "?")), table_cell=True)
+        return f"cont: {cont_name}"
+    return sanitize_markdown_display(str(part.get("enclosing_scope") or "module")).replace("|", "\\|")
+
+
+def render_v2_2_source_index(manifest: dict[str, Any]) -> str:
+    """Render lean v2.2 A2-Scope <folder>/index.md (layout_version == 4, <= 32 KiB, LF-only)."""
+    ordered_parts = sorted(manifest.get("parts", []), key=lambda item: int(item["number"]))
+    kb_total = f"{int(manifest['source_bytes']) / 1024:.1f}"
+    head_short = manifest.get("git_head_short")
+    head_display = (
+        format_markdown_code_span(head_short)
+        if isinstance(head_short, str) and head_short
+        else "unavailable"
+    )
+    raw_sha = str(manifest.get("source_sha256", "") or "")
+    sha12_display = format_markdown_code_span(raw_sha[:12]) if len(raw_sha) >= 12 else "unavailable"
+
+    all_decl_symbols = [
+        item for item in manifest.get("symbols", [])
+        if item.get("kind") in {"class", "function", "async_function"}
+    ]
+    module_roots, top_classes = _v2_2_build_symbol_tree(all_decl_symbols, ordered_parts)
+
+    # Identify cross-slice symbols for compact line-2 summary.
+    cross_items: list[tuple[int, str, list[int]]] = []
+    for sym in all_decl_symbols:
+        sparts = _v2_2_symbol_parts(sym, ordered_parts)
+        if len(sparts) > 1:
+            cross_items.append((int(sym.get("start_line", 0)), str(sym.get("qualified_name") or sym.get("name") or "?"), sparts))
+    cross_items.sort(key=lambda item: (item[0], item[1]))
+    rule_line = "> Cite original lines (`orig_line = slice_start + local_line - 1`)."
+    if cross_items:
+        shown_cross = [
+            f"{format_markdown_code_span(name)} {_format_plain_slice_tag(sparts)}"
+            for _st, name, sparts in cross_items[:6]
+        ]
+        if len(cross_items) > 6:
+            shown_cross.append(f"(+{len(cross_items) - 6} more)")
+        rule_line += " Cross-slice: " + ", ".join(shown_cross)
+
+    header_lines: list[str] = [
+        f"# {format_markdown_code_span(manifest['source_relative_path'])} — "
+        f"{int(manifest['source_lines'])}L | {kb_total} KB | "
+        f"{format_markdown_code_span(manifest['parser'])} ({sanitize_markdown_display(manifest['parse_status'])}) | "
+        f"Base: {head_display} | sha256:{sha12_display}",
+        rule_line,
+    ]
+    header_lines.extend(_v2_2_render_context_section(manifest, top_classes))
+    header_lines.extend([
+        "",
+        "## Slices",
+        "",
+        "| # | Slice | Orig Lines | KB | Span |",
+        "|---:|---|---:|---:|---|",
+    ])
+    for part in ordered_parts:
+        part_num = int(part["number"])
+        part_href = quote(str(part["filename"]), safe="/-._~")
+        part_label = format_markdown_code_span(part["filename"], table_cell=True)
+        orig_range = f"{int(part['start_line'])}-{int(part['end_line'])}"
+        kb_str = f"{int(part['raw_bytes']) / 1024:.1f}"
+        span_str = _v2_2_part_span_label(part, all_decl_symbols)
+        header_lines.append(f"| {part_num} | [{part_label}]({part_href}) | {orig_range} | {kb_str} | {span_str} |")
+
+    warnings = manifest.get("warnings", [])
+    warning_lines: list[str] = []
+    if warnings:
+        warning_lines = ["", "## Warnings", *(f"- {sanitize_markdown_display(w)}" for w in warnings)]
+
+    def _fmt_node_line(node: Mapping[str, Any], depth: int) -> str:
+        indent = "  " * depth
+        tags = _v2_2_kind_tags(node)
+        tag_prefix = f"{tags} " if tags else ""
+        ident = format_markdown_code_span(str(node["name"]))
+        span = f"{node['start_line']}-{node['end_line']}"
+        stag = _format_plain_slice_tag(list(node["parts"]))
+        return f"{indent}- {tag_prefix}{ident} {span} {stag}"
+
+    def _collect_descendant_names(node: Mapping[str, Any]) -> list[str]:
+        out: list[str] = []
+        for ch in node.get("children", []):
+            out.append(str(ch["name"]))
+            out.extend(_collect_descendant_names(ch))
+        return out
+
+    def _render_symbols_body(level: int) -> list[str]:
+        lines_out = ["", "## Symbols"]
+        if not module_roots and not top_classes:
+            lines_out.extend(["", "- No class/function declarations"])
+            return lines_out
+
+        def _emit_children(children: list[dict[str, Any]], depth: int) -> None:
+            if level == 2 and depth == 0:
+                tiny_buf: list[dict[str, Any]] = []
+                def _flush_tiny() -> None:
+                    if not tiny_buf:
+                        return
+                    chunks = [
+                        f"{format_markdown_code_span(t['name'])} L{t['start_line']} {_format_plain_slice_tag(t['parts'])}"
+                        for t in tiny_buf
+                    ]
+                    for off in range(0, len(chunks), 8):
+                        lines_out.append("- tiny: " + ", ".join(chunks[off:off + 8]))
+                    tiny_buf.clear()
+
+                for ch in children:
+                    is_tiny_leaf = (ch["end_line"] - ch["start_line"] + 1 <= 3) and not ch["children"]
+                    if is_tiny_leaf:
+                        tiny_buf.append(ch)
+                    else:
+                        _flush_tiny()
+                        lines_out.append(_fmt_node_line(ch, depth))
+                        if ch["children"]:
+                            _emit_children(ch["children"], depth + 1)
+                _flush_tiny()
+                return
+
+            for ch in children:
+                lines_out.append(_fmt_node_line(ch, depth))
+                if not ch["children"]:
+                    continue
+                if level >= 1 and depth >= 1:
+                    desc_names = _collect_descendant_names(ch)
+                    inline = ", ".join(format_markdown_code_span(n) for n in desc_names)
+                    lines_out.append(f"{'  ' * (depth + 1)}- nested: {inline}")
+                else:
+                    _emit_children(ch["children"], depth + 1)
+
+        if level == 3:
+            # Names-only compact grouping per scope (retains every symbol name).
+            def _all_names_in_order(nodes_list: list[dict[str, Any]]) -> list[str]:
+                acc: list[str] = []
+                for n in nodes_list:
+                    acc.append(f"{format_markdown_code_span(n['name'])} {_format_plain_slice_tag(n['parts'])}")
+                    acc.extend(_all_names_in_order(n["children"]))
+                return acc
+
+            if module_roots:
+                lines_out.extend(["", f"### {format_markdown_code_span('module')}"])
+                mnames = _all_names_in_order(module_roots)
+                for off in range(0, len(mnames), 10):
+                    lines_out.append("- " + ", ".join(mnames[off:off + 10]))
+            for cls_node in top_classes:
+                cls_tag = _format_plain_slice_tag(cls_node["parts"])
+                lines_out.extend([
+                    "",
+                    f"### {format_markdown_code_span('class ' + cls_node['name'])} ({cls_node['start_line']}-{cls_node['end_line']}) {cls_tag}",
+                ])
+                cnames = _all_names_in_order(cls_node["children"])
+                for off in range(0, len(cnames), 10):
+                    lines_out.append("- " + ", ".join(cnames[off:off + 10]))
+            return lines_out
+
+        if module_roots:
+            lines_out.extend(["", f"### {format_markdown_code_span('module')}"])
+            _emit_children(module_roots, 0)
+        for cls_node in top_classes:
+            cls_tag = _format_plain_slice_tag(cls_node["parts"])
+            lines_out.extend([
+                "",
+                f"### {format_markdown_code_span('class ' + cls_node['name'])} ({cls_node['start_line']}-{cls_node['end_line']}) {cls_tag}",
+            ])
+            _emit_children(cls_node["children"], 0)
+        return lines_out
+
+    def _assemble(sym_lines: list[str]) -> str:
+        return "\n".join([*header_lines, *sym_lines, *warning_lines]).rstrip() + "\n"
+
+    for deg_level in (0, 1, 2, 3):
+        candidate = _assemble(_render_symbols_body(deg_level))
+        if len(candidate.encode("utf-8")) <= V2_2_INDEX_MAX_BYTES:
+            return candidate
+
+    # Final safety clamp if even Level 3 names-only exceeds 32 KiB:
+    # keep all names that fit and emit explicit named overflow summary.
+    all_names = [str(s.get("qualified_name") or s.get("name") or "?") for s in all_decl_symbols]
+    kept_lines: list[str] = ["", "## Symbols", ""]
+    idx = 0
+    while idx < len(all_names):
+        batch = all_names[idx : idx + 12]
+        next_line = "- " + ", ".join(format_markdown_code_span(n) for n in batch)
+        rem = len(all_names) - (idx + len(batch))
+        overflow_note = (
+            [f"- (+{rem} more symbols omitted by 32 KiB cap: "
+             + ", ".join(format_markdown_code_span(n) for n in all_names[idx + len(batch) : idx + len(batch) + 10])
+             + (f", ... +{rem - 10} more)" if rem > 10 else ")")]
+            if rem > 0 else []
+        )
+        probe = _assemble([*kept_lines, next_line, *overflow_note])
+        if len(probe.encode("utf-8")) > V2_2_INDEX_MAX_BYTES:
+            break
+        kept_lines.append(next_line)
+        idx += len(batch)
+    if idx < len(all_names):
+        remaining = all_names[idx:]
+        sample = ", ".join(format_markdown_code_span(n) for n in remaining[:10])
+        suffix = f", ... +{len(remaining) - 10} more" if len(remaining) > 10 else ""
+        kept_lines.append(f"- (+{len(remaining)} more symbols omitted by 32 KiB cap: {sample}{suffix})")
+    return _assemble(kept_lines)
 
 
 def render_v2_1_source_index(manifest: dict[str, Any]) -> str:
@@ -4357,7 +4960,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                         "full_integrity": full_integrity,
                         "handoff_rel": actual_rel,
                         "handoff_root": str(result.handoff_root),
-                        "layout_version": 3,
+                        "layout_version": 4,
                         "ledger_path": ledger_path_str,
                         "map_hashes": map_hashes,
                         "pack_manifests_included": pack_manifests_included,
@@ -5142,7 +5745,7 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
 
     validated = _validate_part_manifest(manifest, part_dir)
     if validated.get("index_format") == 3:
-        if validated.get("layout_version") == 3:
+        if validated.get("layout_version") in {3, 4}:
             expected_catalog = None
         else:
             expected_catalog = "s.md" if validated.get("layout_version") == 2 else SYMBOL_CATALOG
@@ -5203,7 +5806,12 @@ def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[tuple[Path, str]
         and int(part_dir.name.split("_", 1)[0]) >= 1
         and os.path.lexists(part_dir / "index.md")
     )
-    if not (is_v1_pack or is_v2_pack or is_v2_1_pack):
+    is_v2_2_pack = (
+        bool(part_dir.name)
+        and not part_dir.name.startswith(".")
+        and os.path.lexists(part_dir / "index.md")
+    )
+    if not (is_v1_pack or is_v2_pack or is_v2_1_pack or is_v2_2_pack):
         return None
 
     handoff_root = part_dir.parent.parent if is_v1_pack else part_dir.parent
@@ -5375,16 +5983,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     except OSError as exc:
                         problems.append(f"Could not read context sidecar {context.name}: {exc}")
         try:
+            is_v2_2_pack = manifest.get("layout_version") == 4
             is_v2_1_pack = manifest.get("layout_version") == 3
             is_v2_pack = manifest.get("layout_version") == 2
             index_path = part_dir / index_filename
             expected_index_text = (
-                render_v2_1_source_index(manifest)
-                if is_v2_1_pack
+                render_v2_2_source_index(manifest)
+                if is_v2_2_pack
                 else (
-                    render_v2_source_index(manifest)
-                    if is_v2_pack
-                    else (render_source_index(manifest) if extended else render_compact_source_index(manifest))
+                    render_v2_1_source_index(manifest)
+                    if is_v2_1_pack
+                    else (
+                        render_v2_source_index(manifest)
+                        if is_v2_pack
+                        else (render_source_index(manifest) if extended else render_compact_source_index(manifest))
+                    )
                 )
             )
             if index_path.is_symlink() or _is_junction(index_path):
@@ -5476,18 +6089,23 @@ def cmd_join(args: argparse.Namespace) -> int:
             )
         manifest = load_part_manifest(part_dir)
         artifacts = _expected_part_artifacts(part_dir, manifest)
+        is_v2_2_pack = manifest.get("layout_version") == 4
         is_v2_1_pack = manifest.get("layout_version") == 3
         is_v2_pack = manifest.get("layout_version") == 2
         # Navigation artifacts are integrity-owned, not optional documentation.
         # Validate them even when --allow-modified is used for source-part edits.
         index_name = artifacts["index_filename"]
         expected_index_text = (
-            render_v2_1_source_index(manifest)
-            if is_v2_1_pack
+            render_v2_2_source_index(manifest)
+            if is_v2_2_pack
             else (
-                render_v2_source_index(manifest)
-                if is_v2_pack
-                else (render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest))
+                render_v2_1_source_index(manifest)
+                if is_v2_1_pack
+                else (
+                    render_v2_source_index(manifest)
+                    if is_v2_pack
+                    else (render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest))
+                )
             )
         )
         if _read_generated_text(part_dir, index_name, "source index") != expected_index_text:
@@ -5557,12 +6175,16 @@ def cmd_join(args: argparse.Namespace) -> int:
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError(f"Join integrity check failed: {index_path.name} is a symbolic link or junction.")
                 index_renderer = (
-                    render_v2_1_source_index
-                    if is_v2_1_pack
+                    render_v2_2_source_index
+                    if is_v2_2_pack
                     else (
-                        render_v2_source_index
-                        if is_v2_pack
-                        else (render_source_index if manifest.get("extended_output", True) else render_compact_source_index)
+                        render_v2_1_source_index
+                        if is_v2_1_pack
+                        else (
+                            render_v2_source_index
+                            if is_v2_pack
+                            else (render_source_index if manifest.get("extended_output", True) else render_compact_source_index)
+                        )
                     )
                 )
                 if _read_text_limited(index_path) != index_renderer(manifest):

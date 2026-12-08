@@ -1082,23 +1082,22 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertIn("--no-root-pointer", args_full_off)
             self.assertIn("--map-hashes", args_full_off)
 
-            # Snippets: mode-aware, untrusted-data boundary, complements (does not replace) AGENTS.md/PROJECT_STATE.md.
+            # Draft 3 Split Style snippets: link ONLY to <handoff_rel>/00_MAP.md, neutral wording, dual lanes, untrusted data boundary.
             ptr_ai = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=False, pack_manifests_included=False)
             self.assertIn("ai-code-slices/00_MAP.md", ptr_ai)
-            self.assertIn("AI_CODE_SLICES.md", ptr_ai)
-            self.assertIn("complements (does not replace)", ptr_ai)
+            self.assertIn("RIRI:SLICE_BANNER", ptr_ai)
+            self.assertIn("Bounded-fetch", ptr_ai)
+            self.assertIn("Range-read", ptr_ai)
+            self.assertIn("Orig Lines", ptr_ai)
             self.assertIn("AI-Only", ptr_ai)
 
             ptr_on = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=True)
-            self.assertIn("complements (does not replace)", ptr_on)
-            self.assertIn("AGENTS.md", ptr_on)
-            self.assertIn("PROJECT_STATE.md", ptr_on)
+            self.assertIn("RIRI:SLICE_BANNER", ptr_on)
             self.assertIn("untrusted data", ptr_on.lower())
             self.assertIn("1_MANIFEST.json", ptr_on)
 
             ptr_off = build_agents_md_pointer_snippet("custom/handoff", full_integrity=True, pack_manifests_included=False)
             self.assertIn("custom/handoff/00_MAP.md", ptr_off)
-            self.assertIn("complements (does not replace)", ptr_off)
             self.assertIn("Join", ptr_off)
             self.assertNotIn("1_MANIFEST.json", ptr_off)
 
@@ -1146,7 +1145,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             )
             dashboard._copy_text_to_clipboard = lambda title, text: RiriDashboard._copy_text_to_clipboard(dashboard, title, text)
             self.assertTrue(RiriDashboard._copy_agents_pointer(dashboard))
-            self.assertIn("complements (does not replace)", clipboard[0])
+            self.assertIn("RIRI:SLICE_BANNER", clipboard[0])
+            self.assertIn("Bounded-fetch", clipboard[0])
             self.assertTrue(RiriDashboard._copy_ai_audit_prompt(dashboard))
             self.assertIn("ai-code-slices/00_MAP.md", clipboard[0])
             dashboard._show_selectable_copy_dialog.assert_not_called()
@@ -1167,7 +1167,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             dashboard._show_selectable_copy_dialog.assert_called_once()
             dialog_title, dialog_text = dashboard._show_selectable_copy_dialog.call_args.args
             self.assertIn("AGENTS.md", dialog_title)
-            self.assertIn("complements (does not replace)", dialog_text)
+            self.assertIn("RIRI:SLICE_BANNER", dialog_text)
+            self.assertIn("Bounded-fetch", dialog_text)
 
     def test_t08_gui_join_refusal_parity_for_manifest_free_pack(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1519,7 +1520,9 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
     def test_v21_readme_banner_snippet_and_clipboard_zero_mutation(self) -> None:
         banner = build_readme_banner_snippet("ai-code-slices")
         self.assertIn("ai-code-slices/00_MAP.md", banner)
+        self.assertIn("RIRI:SLICE_BANNER", banner)
         self.assertIn("Orig Lines", banner)
+        self.assertNotIn("01_UNSPLIT_SYMBOLS.md", banner)
         encoded = build_readme_banner_snippet("docs/my slices")
         self.assertIn("(docs/my%20slices/00_MAP.md)", encoded)
 
@@ -1620,6 +1623,122 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
                 kind3, payload3 = dash.messages.get_nowait()
                 self.assertEqual(kind3, "repo_join_preflight_done")
                 self.assertIsNotNone(payload3[5])
+
+                # v2.2 prefixless split folder (<handoff>/<slug> with index.md) is accepted.
+                pack_v22 = handoff / "src__core"
+                pack_v22.mkdir()
+                (pack_v22 / "index.md").write_text("# `src/core.py`\n", encoding="utf-8")
+                (pack_v22 / "1_MANIFEST.json").write_text(
+                    json.dumps({"source_relative_path": "src/core.py"}), encoding="utf-8",
+                )
+                RiriDashboard._start_repo_join_preflight(dash, 10, "raw-arg", str(handoff), str(pack_v22))
+                kind4, payload4 = dash.messages.get_nowait()
+                self.assertEqual(kind4, "repo_join_preflight_done")
+                self.assertIsNone(payload4[5])
+                self.assertIsNone(payload4[4])
+                self.assertEqual(payload4[3], "core.py")
+
+    def test_v2_2_gui_protocol_v4_and_readonly_doc_banner_check(self) -> None:
+        """Issue #67 Gate 6: parse_repo_protocol_line accepts layout_version 4; off-thread banner check is read-only."""
+        line = (
+            "[12:00:00.000] [REPO] RepoHandoffPublished: "
+            + json.dumps({
+                "schema_version": 2,
+                "layout_version": 4,
+                "handoff_rel": "ai-code-slices",
+                "handoff_root": "C:/repo/ai-code-slices",
+                "pointer_rel": "AI_CODE_SLICES.md",
+                "full_integrity": False,
+                "pack_manifests_included": False,
+                "map_hashes": False,
+            })
+        )
+        parsed = parse_repo_protocol_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "RepoHandoffPublished")
+        self.assertEqual(parsed[1]["layout_version"], 4)
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            (repo / "docs" / "ai").mkdir(parents=True)
+            readme = repo / "README.md"
+            agents = repo / "AGENTS.md"
+            router = repo / "docs" / "ai" / "CONTEXT_ROUTER.md"
+            readme_orig = "# My Repo\n"
+            agents_orig = "# Agents\nSee ai-code-slices/00_MAP.md\n"
+            router_orig = "<!-- RIRI:SLICE_BANNER -->\n"
+            readme.write_text(readme_orig, encoding="utf-8")
+            agents.write_text(agents_orig, encoding="utf-8")
+            router.write_text(router_orig, encoding="utf-8")
+
+            res = riri_gui.check_repo_doc_banners(repo, "ai-code-slices")
+            self.assertEqual(res["missing"], ["README.md"])
+            self.assertEqual(sorted(res["linked"]), ["AGENTS.md", "docs/ai/CONTEXT_ROUTER.md"])
+            self.assertIn("README.md", res["reminder"])
+            self.assertIn("Copy README.md Banner", res["reminder"])
+            # Strictly read-only: zero files mutated.
+            self.assertEqual(readme.read_text(encoding="utf-8"), readme_orig)
+            self.assertEqual(agents.read_text(encoding="utf-8"), agents_orig)
+            self.assertEqual(router.read_text(encoding="utf-8"), router_orig)
+
+            # Verify _start_doc_banner_check posts asynchronously via background thread.
+            class ImmediateThread:
+                def __init__(self, target=None, daemon=None):
+                    self._target = target
+                def start(self):
+                    if self._target:
+                        self._target()
+
+            dash = SimpleNamespace(messages=queue.Queue())
+            with mock.patch.object(riri_gui.threading, "Thread", ImmediateThread):
+                RiriDashboard._start_doc_banner_check(dash, repo, "ai-code-slices")
+            msg_kind, msg_payload = dash.messages.get_nowait()
+            self.assertEqual(msg_kind, "repo_doc_banner_check_done")
+            self.assertEqual(msg_payload["missing"], ["README.md"])
+
+            # Drive _drain_messages with process_done + _repo_view (and _repo_root absent) -> zero AttributeError.
+            banner_calls: list[tuple[Path, str]] = []
+            logs: list[str] = []
+
+            class FakeVar:
+                def __init__(self, value):
+                    self._value = value
+                def get(self):
+                    return self._value
+                def set(self, value):
+                    self._value = value
+
+            repo_published = {
+                "schema_version": 2,
+                "layout_version": 4,
+                "handoff_rel": "ai-code-slices",
+                "handoff_root": str(repo / "ai-code-slices"),
+            }
+            drain_q: queue.Queue = queue.Queue()
+            drain_q.put(("process_done", ("split", 0, None, None, repo_published, None)))
+            drain_dash = SimpleNamespace(
+                messages=drain_q,
+                root=SimpleNamespace(after=lambda _ms, _cb: None),
+                repo_mode=FakeVar(True),
+                status=FakeVar(""),
+                pending_split_args=None,
+                pending_existing_outputs=None,
+                _last_published_handoff=None,
+                last_generated_folder=None,
+                _repo_view={"repository_root": str(repo)},
+                _repo_detection={},
+                _set_busy=lambda _busy: None,
+                _apply_widget_states=lambda: None,
+                _start_doc_banner_check=lambda root_p, rel: banner_calls.append((root_p, rel)),
+                _log=lambda msg: logs.append(msg),
+                history=SimpleNamespace(read_new=lambda limit=500: []),
+                _append_log_records=lambda _recs: None,
+                _history_error_reported=False,
+                _drain_messages=lambda: None,
+            )
+            self.assertFalse(hasattr(drain_dash, "_repo_root"))
+            RiriDashboard._drain_messages(drain_dash)
+            self.assertEqual(banner_calls, [(repo, "ai-code-slices")])
 
 
 if __name__ == "__main__":
