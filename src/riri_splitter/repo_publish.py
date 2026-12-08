@@ -684,10 +684,10 @@ def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> H
             or manifest.get("schema_version") not in {1, 2}
         ):
             return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version is unsupported.")
-        if manifest.get("schema_version") == 2 and manifest.get("layout_version") != 2:
-            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2.")
-        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") == 2:
-            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2.")
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") not in {2, 3}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2 or 3.")
+        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") in {2, 3}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2 or 3.")
         artifacts = manifest.get("owned_artifacts")
         if (
             manifest.get("tool_id") != "riri_splitter"
@@ -1451,7 +1451,7 @@ def _is_v2_full_integrity_dir(path: Path) -> tuple[bool, Optional[HandoffInspect
         manifest = _json_object(raw, "Handoff manifest")
     except (OSError, PublishError):
         return False, None
-    if manifest.get("schema_version") == 2 and manifest.get("layout_version") == 2:
+    if manifest.get("schema_version") == 2 and manifest.get("layout_version") in {2, 3}:
         return True, _inspect_folder(path)
     return False, None
 
@@ -1496,8 +1496,14 @@ def resolve_v2_target(
         ptr_rel: Optional[str] = None
         needs_ptr_alloc = False
         if emit_root_pointer:
-            if existing.get("root_pointer"):
-                ptr_rel = existing["root_pointer"]["rel_path"]
+            prev_ptr_rec = existing.get("root_pointer")
+            prev_ptr_rel = prev_ptr_rec.get("rel_path") if isinstance(prev_ptr_rec, Mapping) else None
+            is_v2_1_ptr = isinstance(prev_ptr_rel, str) and (
+                prev_ptr_rel == ROOT_POINTER_FILENAME
+                or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", prev_ptr_rel) is not None
+            )
+            if is_v2_1_ptr:
+                ptr_rel = prev_ptr_rel
             else:
                 if _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
                     if on_collision == "fail":
@@ -1526,8 +1532,14 @@ def resolve_v2_target(
             ptr_rel = None
             needs_ptr_alloc = False
             if emit_root_pointer:
-                if reusable.get("root_pointer"):
-                    ptr_rel = reusable["root_pointer"]["rel_path"]
+                prev_ptr_rec = reusable.get("root_pointer")
+                prev_ptr_rel = prev_ptr_rec.get("rel_path") if isinstance(prev_ptr_rec, Mapping) else None
+                is_v2_1_ptr = isinstance(prev_ptr_rel, str) and (
+                    prev_ptr_rel == ROOT_POINTER_FILENAME
+                    or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", prev_ptr_rel) is not None
+                )
+                if is_v2_1_ptr:
+                    ptr_rel = prev_ptr_rel
                 elif _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
                     ptr_rel = _pick_free_pointer_slot(root)
                     needs_ptr_alloc = True
@@ -1616,11 +1628,11 @@ def _pick_free_handoff_slot(root: Path, base_rel: str) -> str:
 
 def _pick_free_pointer_slot(root: Path) -> str:
     for slot in range(2, 10):
-        candidate = f"README_riri_{slot}.md"
+        candidate = f"AI_CODE_SLICES_{slot}.md"
         if not _check_v2_pointer_collision(root, candidate):
             return candidate
     raise PublishSafetyError(
-        "All sibling pointer slots 'README_riri_2.md'..'9.md' are occupied; remove unused files or pass --no-root-pointer.",
+        "All sibling pointer slots 'AI_CODE_SLICES_2.md'..'9.md' are occupied; remove unused files or pass --no-root-pointer.",
         3,
     )
 
@@ -1651,7 +1663,7 @@ def _atomic_reserve_sibling_dir(root: Path, base_rel: str, initial_rel: str) -> 
 def _atomic_reserve_sibling_pointer(root: Path, initial_rel: str) -> tuple[str, Path]:
     """Reserve a free sibling root pointer atomically via os.open(O_CREAT|O_EXCL)."""
     candidates = [initial_rel] + [
-        f"README_riri_{slot}.md" for slot in range(2, 10) if f"README_riri_{slot}.md" != initial_rel
+        f"AI_CODE_SLICES_{slot}.md" for slot in range(2, 10) if f"AI_CODE_SLICES_{slot}.md" != initial_rel
     ]
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for rel in candidates:
@@ -1665,7 +1677,7 @@ def _atomic_reserve_sibling_pointer(root: Path, initial_rel: str) -> tuple[str, 
         except FileExistsError:
             continue
     raise PublishSafetyError(
-        "All sibling root pointer slots 'README_riri_2.md'..'9.md' are occupied.",
+        "All sibling root pointer slots 'AI_CODE_SLICES_2.md'..'9.md' are occupied.",
         3,
     )
 
@@ -1813,14 +1825,17 @@ def reclaim_v2_orphans(
                     promoted["split_sources"] = list(pending.get("split_sources", []))
                     promoted["mapped_sources"] = list(pending.get("mapped_sources", []))
                     promoted["root_pointer"] = pending.get("root_pointer")
-                    for key in ("full_integrity", "pack_manifests_included", "map_hashes", "git_head_sha", "git_ref", "git_dirty"):
+                    for key in ("full_integrity", "layout_version", "pack_manifests_included", "map_hashes", "git_head_sha", "git_ref", "git_dirty"):
                         if key in pending:
                             promoted[key] = pending[key]
                     promoted["pending_publish"] = None
                     promoted["pending_clean"] = False
-                    # If pointer was disabled in pending_publish while old pointer existed, remove old pointer if intact.
+                    # If pointer was disabled or renamed (e.g. README_riri.md -> AI_CODE_SLICES.md), remove old pointer if intact.
                     prev_ptr = pending.get("previous_root_pointer")
-                    if pending.get("root_pointer") is None and isinstance(prev_ptr, Mapping):
+                    new_ptr = pending.get("root_pointer")
+                    if isinstance(prev_ptr, Mapping) and (
+                        new_ptr is None or str(prev_ptr.get("rel_path")) != str(new_ptr.get("rel_path"))
+                    ):
                         old_ptr_path = root / str(prev_ptr["rel_path"])
                         if os.path.lexists(old_ptr_path) and _verify_pointer_matches_record(root, prev_ptr):
                             os.unlink(old_ptr_path)
@@ -2023,6 +2038,7 @@ def publish_v2_handoff(
                     "allocated_new_dir": bool(reserved_dir_path is not None),
                     "allocated_new_ptr": bool(reserved_ptr_path is not None),
                     "full_integrity": bool(full_integrity),
+                    "layout_version": int(stage_meta.get("layout_version", 3)),
                     "pack_manifests_included": bool(stage_meta.get("pack_manifests_included", False)),
                     "map_hashes": bool(stage_meta.get("map_hashes", False)),
                     "git_head_sha": stage_meta.get("git_head_sha"),
@@ -2047,6 +2063,7 @@ def publish_v2_handoff(
                     "mapped_sources": list(previous_entry.get("mapped_sources", [])) if previous_entry else [],
                     "root_pointer": previous_ptr_record,
                     "full_integrity": bool(previous_entry.get("full_integrity", False)) if previous_entry else bool(full_integrity),
+                    "layout_version": int(previous_entry.get("layout_version", stage_meta.get("layout_version", 3))) if previous_entry else int(stage_meta.get("layout_version", 3)),
                     "pack_manifests_included": bool(previous_entry.get("pack_manifests_included", False)) if previous_entry else bool(stage_meta.get("pack_manifests_included", False)),
                     "map_hashes": bool(previous_entry.get("map_hashes", False)) if previous_entry else bool(stage_meta.get("map_hashes", False)),
                     "pending_clean": False,
@@ -2087,7 +2104,9 @@ def publish_v2_handoff(
                     if allocated_ptr is not None:
                         _write_pointer_atomic(root, allocated_ptr, pointer_bytes, run_id)
                         reserved_ptr_path = None
-                    elif previous_ptr_record is not None:
+                    if previous_ptr_record is not None and (
+                        allocated_ptr is None or str(previous_ptr_record["rel_path"]) != allocated_ptr
+                    ):
                         old_ptr = root / str(previous_ptr_record["rel_path"])
                         if os.path.lexists(old_ptr) and _verify_pointer_matches_record(root, previous_ptr_record):
                             os.unlink(old_ptr)
@@ -2122,6 +2141,7 @@ def publish_v2_handoff(
                 active_record["mapped_sources"] = list(pending_payload["mapped_sources"])
                 active_record["root_pointer"] = new_ptr_record
                 active_record["full_integrity"] = bool(full_integrity)
+                active_record["layout_version"] = int(pending_payload.get("layout_version", 3))
                 active_record["pack_manifests_included"] = bool(pending_payload["pack_manifests_included"])
                 active_record["map_hashes"] = bool(pending_payload["map_hashes"])
                 active_record["git_head_sha"] = stage_meta.get("git_head_sha")

@@ -18,10 +18,12 @@ from typing import Optional, Union
 
 PathLike = Union[str, os.PathLike[str]]
 
-DEFAULT_HANDOFF_REL = "ai-audit"
-ROOT_POINTER_FILENAME = "README_riri.md"
+DEFAULT_HANDOFF_REL = "ai-code-slices"
+ROOT_POINTER_FILENAME = "AI_CODE_SLICES.md"
 V2_README_SENTINEL = "# AI Audit Map — Riri v2"
 V2_POINTER_SENTINEL = "# Riri AI Audit Pointer"
+V2_1_MAP_SENTINEL = "# AI Code Slices Map — Riri v2.1"
+V2_1_POINTER_SENTINEL = "# AI Code Slices — Riri v2.1"
 MAX_GIT_FILE_BYTES = 4096
 MAX_PARENT_WALK = 256
 MAX_STABLE_SOURCE_ID_LENGTH = 120
@@ -633,6 +635,35 @@ def make_stable_source_id(
     return stable_id[:bounded_length]
 
 
+def make_v2_1_folder_name(
+    folder_id: int,
+    total_split_count: int,
+    repo_relative_posix_path: PathLike,
+    *,
+    max_slug_length: int = 48,
+) -> str:
+    """Build a zero-padded, readable, Windows-safe v2.1 split folder name (e.g. 01_src__gui)."""
+    if isinstance(folder_id, bool) or not isinstance(folder_id, int) or folder_id < 1:
+        raise ScopePathError("folder_id must be a positive integer")
+    if isinstance(total_split_count, bool) or not isinstance(total_split_count, int) or total_split_count < folder_id:
+        raise ScopePathError("total_split_count must be an integer >= folder_id")
+    normalized = _validate_source_id_path(repo_relative_posix_path)
+    width = max(2, len(str(total_split_count)))
+    prefix = f"{folder_id:0{width}d}_"
+    parts = normalized.split("/")
+    leaf = parts[-1]
+    if "." in leaf and not leaf.startswith("."):
+        stem = leaf.rsplit(".", 1)[0] or leaf
+        parts = [*parts[:-1], stem]
+    slug_raw = "__".join(parts)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug_raw).strip(" ._-")
+    if not slug:
+        slug = "source"
+    bounded_slug = max(8, int(max_slug_length))
+    slug = slug[:bounded_slug].rstrip(" ._-") or "source"
+    return prefix + slug
+
+
 def manual_repository_scope(
     project_root: PathLike,
     scan_scope: Optional[PathLike] = None,
@@ -681,6 +712,8 @@ __all__ = [
     "RepoDetectionResult",
     "RepositoryScope",
     "ScopePathError",
+    "V2_1_MAP_SENTINEL",
+    "V2_1_POINTER_SENTINEL",
     "V2_POINTER_SENTINEL",
     "V2_README_SENTINEL",
     "create_manual_repository_scope",
@@ -689,6 +722,7 @@ __all__ = [
     "has_case_insensitive_collision",
     "is_nested_repo_boundary",
     "make_stable_source_id",
+    "make_v2_1_folder_name",
     "manual_repository_scope",
     "promote_scan_scope_to_repository_root",
     "resolve_handoff_root",

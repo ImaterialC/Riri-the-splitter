@@ -285,7 +285,7 @@ class HandoffPathTests(unittest.TestCase):
             root.mkdir()
             default = resolve_handoff_root(root)
             nested = resolve_handoff_root(root, "audit/handoff")
-            self.assertEqual(default.name, "ai-audit")
+            self.assertEqual(default.name, "ai-code-slices")
             _assert_same_path(self, default.parent, root)
             self.assertEqual(nested.name, "handoff")
             self.assertEqual(nested.parent.name, "audit")

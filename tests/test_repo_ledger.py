@@ -13,7 +13,7 @@ from unittest import mock
 from riri_splitter import engine, repo_handoff, repo_ledger, repo_publish
 
 
-def _sample_entry(repo: Path, handoff_rel: str = "ai-audit") -> dict:
+def _sample_entry(repo: Path, handoff_rel: str = "ai-code-slices") -> dict:
     repo_key = repo_ledger.canonical_repo_key(repo)
     readme_bytes = b"# AI Audit Map \xe2\x80\x94 Riri v2\n"
     return {
@@ -25,10 +25,11 @@ def _sample_entry(repo: Path, handoff_rel: str = "ai-audit") -> dict:
         "handoff_rel": handoff_rel,
         "requested_handoff_rel": handoff_rel,
         "run_id": "20261207T120000Z-abcdef012345",
-        "updated_at_utc": "2026-12-07T12:00:00Z",
+        "updated_at_utc": "20261207T12:00:00Z",
+        "layout_version": 3,
         "owned_dirs": [],
         "owned_artifacts": {
-            "README.md": {
+            "00_MAP.md": {
                 "sha256": hashlib.sha256(readme_bytes).hexdigest(),
                 "byte_size": len(readme_bytes),
             },
@@ -67,14 +68,14 @@ class RepoLedgerSecurityTests(unittest.TestCase):
 
             ledger_root = base / "ext_ledgers"
             entry = _sample_entry(repo)
-            saved_path = repo_ledger.save_ledger_entry(repo, "ai-audit", entry, ledger_dir=ledger_root)
+            saved_path = repo_ledger.save_ledger_entry(repo, "ai-code-slices", entry, ledger_dir=ledger_root)
             self.assertTrue(saved_path.is_file())
             self.assertNotIn(repo.resolve(), [saved_path, *saved_path.parents])
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(ledger_root.stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(saved_path.stat().st_mode), 0o600)
 
-            loaded = repo_ledger.load_ledger_entry(repo, "ai-audit", ledger_dir=ledger_root)
+            loaded = repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root)
             self.assertEqual(loaded["run_id"], entry["run_id"])
 
             # Strict JSON parser rejects duplicate keys, NaN, Infinity.
@@ -85,10 +86,10 @@ class RepoLedgerSecurityTests(unittest.TestCase):
             ):
                 saved_path.write_text(bad_json, encoding="utf-8")
                 with self.assertRaises(repo_ledger.LedgerSafetyError):
-                    repo_ledger.load_ledger_entry(repo, "ai-audit", ledger_dir=ledger_root)
+                    repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root)
 
             # Hardlink rejection (st_nlink > 1).
-            repo_ledger.save_ledger_entry(repo, "ai-audit", entry, ledger_dir=ledger_root)
+            repo_ledger.save_ledger_entry(repo, "ai-code-slices", entry, ledger_dir=ledger_root)
             link_copy = base / "hardlink_copy.json"
             try:
                 os.link(saved_path, link_copy)
@@ -96,7 +97,7 @@ class RepoLedgerSecurityTests(unittest.TestCase):
                 pass
             else:
                 with self.assertRaises(repo_ledger.LedgerSafetyError):
-                    repo_ledger.load_ledger_entry(repo, "ai-audit", ledger_dir=ledger_root)
+                    repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root)
                 link_copy.unlink()
 
             # Symlink ledger dir rejection.
@@ -135,7 +136,7 @@ class RepoLedgerSecurityTests(unittest.TestCase):
                         unsafe: {"sha256": "a" * 64, "byte_size": 1},
                     }
                     with self.assertRaises(repo_ledger.LedgerSafetyError):
-                        repo_ledger.save_ledger_entry(repo, "ai-audit", bad_entry, ledger_dir=ledger_root)
+                        repo_ledger.save_ledger_entry(repo, "ai-code-slices", bad_entry, ledger_dir=ledger_root)
 
     def test_v2_t03_two_phase_pending_publish_recovery_rollforward_and_rollback(self) -> None:
         """V2-T03: Crash recovery at before_swap (rollback) and after_swap / after_pointer (rollforward)."""
@@ -155,7 +156,7 @@ class RepoLedgerSecurityTests(unittest.TestCase):
                     if point == hook_point:
                         raise CrashInjected(point)
 
-                scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-audit")
+                scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-code-slices")
                 args = engine.build_parser().parse_args([
                     "split", str(repo), "--repo-mode", "--include-untracked",
                     *(("--full-integrity",) if full_integrity else ()),
@@ -173,12 +174,12 @@ class RepoLedgerSecurityTests(unittest.TestCase):
             self.assertEqual(state.status, "orphans_pending_recovery")
             reclaimed = repo_publish.reclaim_v2_orphans(repo, ledger_dir=ledger_root)
             self.assertEqual(reclaimed.status, "recovered")
-            self.assertFalse((repo / "ai-audit").exists())
-            self.assertFalse((repo / "README_riri.md").exists())
-            self.assertIsNone(repo_ledger.load_ledger_entry(repo, "ai-audit", ledger_dir=ledger_root))
+            self.assertFalse((repo / "ai-code-slices").exists())
+            self.assertFalse((repo / "AI_CODE_SLICES.md").exists())
+            self.assertIsNone(repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root))
 
             # 2) Clean publish, then update crashing at after_swap (after dir+pointer swap, before ledger commit) -> rollforward promotes pending_publish!
-            scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-audit")
+            scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-code-slices")
             args = engine.build_parser().parse_args([
                 "split", str(repo), "--repo-mode", "--include-untracked",
             ])
@@ -194,12 +195,12 @@ class RepoLedgerSecurityTests(unittest.TestCase):
             self.assertEqual(state2.status, "orphans_pending_recovery")
             reclaimed2 = repo_publish.reclaim_v2_orphans(repo, ledger_dir=ledger_root)
             self.assertEqual(reclaimed2.status, "recovered")
-            entry_promoted = repo_ledger.load_ledger_entry(repo, "ai-audit", ledger_dir=ledger_root)
+            entry_promoted = repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root)
             self.assertIsNotNone(entry_promoted)
             self.assertIsNone(entry_promoted["pending_publish"])
             self.assertNotEqual(entry_promoted["run_id"], first_run_id)
             self.assertFalse(any(p.name.startswith(".riri-handoff-prev-") for p in repo.iterdir()))
-            insp = repo_ledger.inspect_handoff_against_ledger(repo, "ai-audit", entry_promoted, include_pointer=True)
+            insp = repo_ledger.inspect_handoff_against_ledger(repo, "ai-code-slices", entry_promoted, include_pointer=True)
             self.assertEqual(insp.status, "owned_clean")
 
     def test_v2_t04_multi_clone_isolated_ledger_keys_and_canonical_matching(self) -> None:

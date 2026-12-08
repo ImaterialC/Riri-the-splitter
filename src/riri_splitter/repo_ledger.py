@@ -503,6 +503,10 @@ def validate_ledger_entry(entry: Any) -> dict[str, Any]:
         _validate_root_pointer(pending.get("root_pointer"), label="pending_publish.root_pointer")
         _validate_root_pointer(pending.get("previous_root_pointer"), label="pending_publish.previous_root_pointer")
 
+    layout_version = entry.get("layout_version")
+    if layout_version is not None and (type(layout_version) is not int or layout_version not in {2, 3}):
+        raise LedgerSafetyError(f"Unsupported ledger layout_version: {layout_version!r}")
+
     result = dict(entry)
     result["handoff_rel"] = handoff_rel
     result["requested_handoff_rel"] = requested_rel

@@ -217,7 +217,7 @@ class RepositoryInventoryTests(unittest.TestCase):
                 b"riri-ai-handoff\x00"
                 b"riri-ai-handoff/\x00"
                 b"riri-ai-handoff/handoff-manifest.json\x00"
-                b"riri-ai-handoff/README.md\x00"
+                b"riri-ai-handoff/00_MAP.md\x00"
             ),
         )
 
@@ -1551,14 +1551,22 @@ class RepositoryInventoryTests(unittest.TestCase):
         )
         (legacy / "1_fake.py").write_text("bad = 1\n", encoding="utf-8")
 
-        # AI-Only v2.0 sentinel directory (no JSON files!)
+        # AI-Only v2.1 sentinel directory (no JSON files!)
+        sentinel_v21 = root / "cloned-slices"
+        (sentinel_v21 / "01_src__app").mkdir(parents=True)
+        (sentinel_v21 / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.1\n", encoding="utf-8")
+        (sentinel_v21 / "01_src__app" / "01_L1-10.py.txt").write_text("bad = 21\n", encoding="utf-8")
+
+        # Legacy AI-Only v2.0 sentinel directory (no JSON files!)
         sentinel = root / "cloned-audit"
         (sentinel / "1").mkdir(parents=True)
         (sentinel / "README.md").write_text("# AI Audit Map — Riri v2\n", encoding="utf-8")
         (sentinel / "MAP.md").write_text("# AI Audit Map\n", encoding="utf-8")
         (sentinel / "1" / "1.py").write_text("bad = 2\n", encoding="utf-8")
 
-        # Root pointer files (matching actual V2_POINTER_SENTINEL)
+        # Root pointer files (matching actual v2.1 & legacy v2.0 pointer sentinels)
+        (root / "AI_CODE_SLICES.md").write_text("# AI Code Slices — Riri v2.1\nSee ai-code-slices/00_MAP.md\n", encoding="utf-8")
+        (root / "AI_CODE_SLICES_2.md").write_text("# AI Code Slices — Riri v2.1\nSee ai-code-slices-2/00_MAP.md\n", encoding="utf-8")
         (root / "README_riri.md").write_text("# Riri AI Audit Pointer\nSee ai-audit/README.md\n", encoding="utf-8")
         (root / "README_riri_2.md").write_text("# Riri AI Audit Pointer\nSee ai-audit-2/README.md\n", encoding="utf-8")
 
@@ -1571,7 +1579,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         with mock.patch.object(
             repo_ledger,
             "list_owned_paths_for_repo",
-            return_value={"handoff_dirs": {"custom-ledger-audit"}, "pointers": {"README_riri.md"}},
+            return_value={"handoff_dirs": {"custom-ledger-audit"}, "pointers": {"AI_CODE_SLICES.md", "README_riri.md"}},
         ):
             plan = repo_inventory.build_repository_plan(
                 scope, self.args(include_untracked=True, all_extensions=True), engine_module=engine,
@@ -1583,13 +1591,13 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertEqual([p.name for p in scanned_files], ["src.py"])
 
         # Root pointer ignored by .gitignore fails closed (exit 2).
-        (root / ".gitignore").write_text("README_riri.md\n", encoding="utf-8")
+        (root / ".gitignore").write_text("AI_CODE_SLICES.md\n", encoding="utf-8")
         args_ptr = self.args(include_untracked=True)
         args_ptr.no_root_pointer = False
         with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
             self.build_fallback(scope, args_ptr)
         self.assertEqual(caught.exception.exit_code, 2)
-        self.assertIn("README_riri.md", str(caught.exception))
+        self.assertIn("AI_CODE_SLICES.md", str(caught.exception))
 
 
 if __name__ == "__main__":

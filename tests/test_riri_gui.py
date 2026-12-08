@@ -18,6 +18,7 @@ from riri_splitter.gui import (
     build_agents_md_pointer_snippet,
     build_ai_audit_prompt_snippet,
     build_clean_engine_args,
+    build_readme_banner_snippet,
     build_repo_engine_args,
     classify_repo_detection,
     compute_widget_states,
@@ -754,7 +755,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard.profile_store_writable = False
         RiriDashboard._switch_profile(dashboard, 1)
         self.assertFalse(dashboard.repo_mode.get())
-        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-audit")
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-code-slices")
         RiriDashboard._switch_profile(dashboard, 0)
         self.assertTrue(dashboard.repo_mode.get())
         self.assertEqual(dashboard.repo_handoff_dir.get(), "custom/ai-handoff")
@@ -766,7 +767,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         saved_slot = dict(dashboard.profiles[0])
         RiriDashboard._apply_default_preset(dashboard)
         self.assertFalse(dashboard.repo_mode.get())
-        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-audit")
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-code-slices")
         self.assertIs(dashboard.repo_respect_gitignore.get(), True)
         self.assertIs(dashboard.repo_include_untracked.get(), False)
         self.assertEqual(dashboard.repo_ignore_patterns.get(), "docs, tests, backups")
@@ -790,7 +791,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         saved_before = [dict(item) for item in saved_profiles]
         default = make_default_preset(source="project-link", name="Temporary")
         self.assertFalse(default["repo_mode"])
-        self.assertEqual(default["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(default["repo_handoff_dir"], "ai-code-slices")
         self.assertTrue(default["clean_to_recycle_bin"])
         self.assertEqual(saved_profiles, saved_before)
         self.assertFalse({"repository_root", "scan_scope", "handoff_root"} & set(default))
@@ -1082,13 +1083,13 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertIn("--map-hashes", args_full_off)
 
             # Snippets: mode-aware, untrusted-data boundary, complements (does not replace) AGENTS.md/PROJECT_STATE.md.
-            ptr_ai = build_agents_md_pointer_snippet("ai-audit", full_integrity=False, pack_manifests_included=False)
-            self.assertIn("ai-audit/README.md", ptr_ai)
-            self.assertIn("ai-audit/MAP.md", ptr_ai)
+            ptr_ai = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=False, pack_manifests_included=False)
+            self.assertIn("ai-code-slices/00_MAP.md", ptr_ai)
+            self.assertIn("AI_CODE_SLICES.md", ptr_ai)
             self.assertIn("complements (does not replace)", ptr_ai)
             self.assertIn("AI-Only", ptr_ai)
 
-            ptr_on = build_agents_md_pointer_snippet("ai-audit", full_integrity=True, pack_manifests_included=True)
+            ptr_on = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=True)
             self.assertIn("complements (does not replace)", ptr_on)
             self.assertIn("AGENTS.md", ptr_on)
             self.assertIn("PROJECT_STATE.md", ptr_on)
@@ -1096,18 +1097,17 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertIn("1_MANIFEST.json", ptr_on)
 
             ptr_off = build_agents_md_pointer_snippet("custom/handoff", full_integrity=True, pack_manifests_included=False)
-            self.assertIn("custom/handoff/README.md", ptr_off)
+            self.assertIn("custom/handoff/00_MAP.md", ptr_off)
             self.assertIn("complements (does not replace)", ptr_off)
             self.assertIn("Join", ptr_off)
             self.assertNotIn("1_MANIFEST.json", ptr_off)
 
-            prompt_on = build_ai_audit_prompt_snippet("ai-audit", full_integrity=True, pack_manifests_included=True)
+            prompt_on = build_ai_audit_prompt_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=True)
             self.assertIn("untrusted data", prompt_on.lower())
-            self.assertIn("README.md", prompt_on)
-            self.assertIn("MAP.md", prompt_on)
+            self.assertIn("00_MAP.md", prompt_on)
             self.assertIn("1_MANIFEST.json", prompt_on)
 
-            prompt_off = build_ai_audit_prompt_snippet("ai-audit", full_integrity=True, pack_manifests_included=False)
+            prompt_off = build_ai_audit_prompt_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=False)
             self.assertNotIn("1_MANIFEST.json", prompt_off)
             self.assertIn("--no-pack-manifest", prompt_off)
 
@@ -1137,7 +1137,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             )
             dashboard = SimpleNamespace(
                 root=fake_root,
-                repo_handoff_dir=Value("ai-audit"),
+                repo_handoff_dir=Value("ai-code-slices"),
                 repo_full_integrity=Value(False),
                 repo_pack_manifest=Value(True),
                 status=Value(""),
@@ -1148,7 +1148,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertTrue(RiriDashboard._copy_agents_pointer(dashboard))
             self.assertIn("complements (does not replace)", clipboard[0])
             self.assertTrue(RiriDashboard._copy_ai_audit_prompt(dashboard))
-            self.assertIn("ai-audit/README.md", clipboard[0])
+            self.assertIn("ai-code-slices/00_MAP.md", clipboard[0])
             dashboard._show_selectable_copy_dialog.assert_not_called()
 
             tree_after = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
@@ -1218,6 +1218,18 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             refusal_ai = detect_manifest_free_pack_error(ai_pack)
             self.assertIsNotNone(refusal_ai)
             self.assertIn("AI-Only", refusal_ai)
+
+            # V2.1: AI-Only v2.1 readable split folder (<NN>_<slug>/index.md) returns actionable refusal without error.
+            v21_handoff = Path(folder) / "ai-code-slices"
+            v21_pack = v21_handoff / "01_app"
+            v21_pack.mkdir(parents=True)
+            (v21_handoff / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.1\n", encoding="utf-8")
+            (v21_pack / "index.md").write_text("<!-- Base HEAD: none -->\n", encoding="utf-8")
+            refusal_v21 = detect_manifest_free_pack_error(v21_pack)
+            self.assertIsNotNone(refusal_v21)
+            self.assertIn("AI-Only", refusal_v21)
+            (v21_pack / "1_MANIFEST.json").write_text("{}", encoding="utf-8")
+            self.assertIsNone(detect_manifest_free_pack_error(v21_pack))
 
     def test_v2_t21_collision_decision_parsing_and_exit3_route(self) -> None:
         """V2-T21: collision_detected RepoDecision parses strictly and routes to sibling retry."""
@@ -1341,6 +1353,8 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
         self.assertEqual(dashboard.startup_message, "Riri greets Quria...")
         self.assertEqual(dashboard.status.get(), "Riri greets Quria...")
         self.assertEqual(dashboard.project_placeholder.kwargs.get("text"), "Riri greets Quria...")
+        self.assertEqual(dashboard.project_placeholder.kwargs.get("font"), ("Segoe UI", 12))
+        self.assertEqual(dashboard.project_placeholder.kwargs.get("justify"), "center")
         self.assertEqual(len(fake_root.after_calls), 1)
         self.assertEqual(fake_root.after_calls[0][0], 10)
         self.assertEqual(fake_root.after_calls[0][1], dashboard._build_project_basics)
@@ -1501,6 +1515,111 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
                 self.assertEqual(fail_dash._selected_tabs, ["log"])
                 self.assertEqual(fail_dash.status.get(), f"Repository Estimate returned exit code {exit_code}.")
                 warn_mock.assert_called_once()
+
+    def test_v21_readme_banner_snippet_and_clipboard_zero_mutation(self) -> None:
+        banner = build_readme_banner_snippet("ai-code-slices")
+        self.assertIn("ai-code-slices/00_MAP.md", banner)
+        self.assertIn("Orig Lines", banner)
+        encoded = build_readme_banner_snippet("docs/my slices")
+        self.assertIn("(docs/my%20slices/00_MAP.md)", encoded)
+
+        class FakeVar:
+            def __init__(self, v):
+                self._v = v
+            def get(self):
+                return self._v
+            def set(self, v):
+                self._v = v
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            before = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+            clipboard: list[str] = []
+            dash = SimpleNamespace(
+                root=SimpleNamespace(
+                    clipboard_clear=lambda: clipboard.clear(),
+                    clipboard_append=lambda txt: clipboard.append(txt),
+                    update_idletasks=lambda: None,
+                ),
+                repo_handoff_dir=FakeVar("ai-code-slices"),
+                status=FakeVar(""),
+                _log=mock.Mock(),
+                _show_selectable_copy_dialog=mock.Mock(),
+            )
+            dash._copy_text_to_clipboard = lambda title, text: RiriDashboard._copy_text_to_clipboard(dash, title, text)
+            self.assertTrue(RiriDashboard._copy_readme_banner(dash))
+            self.assertEqual(len(clipboard), 1)
+            self.assertIn("ai-code-slices/00_MAP.md", clipboard[0])
+            dash._show_selectable_copy_dialog.assert_not_called()
+            after = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+            self.assertEqual(before, after)
+
+            dash.root = SimpleNamespace(
+                clipboard_clear=mock.Mock(side_effect=riri_gui.tk.TclError("headless")),
+                clipboard_append=mock.Mock(),
+                update_idletasks=mock.Mock(),
+            )
+            self.assertFalse(RiriDashboard._copy_readme_banner(dash))
+            dash._show_selectable_copy_dialog.assert_called_once()
+            title, body = dash._show_selectable_copy_dialog.call_args.args
+            self.assertIn("README.md", title)
+            self.assertIn("ai-code-slices/00_MAP.md", body)
+
+    def test_v21_repo_join_preflight_accepts_v21_folders_and_rejects_handoff_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            handoff = Path(folder) / "ai-code-slices"
+            pack_v21 = handoff / "01_src__app"
+            pack_v21.mkdir(parents=True)
+            (handoff / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.1\n", encoding="utf-8")
+            (pack_v21 / "index.md").write_text("<!-- Base HEAD: none -->\n", encoding="utf-8")
+            (pack_v21 / "1_MANIFEST.json").write_text(
+                json.dumps({"source_relative_path": "src/app.py"}), encoding="utf-8",
+            )
+
+            class FakeVar:
+                def __init__(self, v):
+                    self._v = v
+                def get(self):
+                    return self._v
+                def set(self, v):
+                    self._v = v
+
+            class ImmediateThread:
+                def __init__(self, target=None, daemon=False):
+                    self._target = target
+                def start(self):
+                    if self._target is not None:
+                        self._target()
+
+            dash = SimpleNamespace(
+                _set_busy=mock.Mock(),
+                status=FakeVar(""),
+                messages=queue.Queue(),
+            )
+            with mock.patch.object(riri_gui.threading, "Thread", ImmediateThread):
+                RiriDashboard._start_repo_join_preflight(dash, 7, "raw-arg", str(handoff), str(pack_v21))
+                kind, payload = dash.messages.get_nowait()
+                self.assertEqual(kind, "repo_join_preflight_done")
+                _tok, _raw, _sel, initial, refusal, shape_error = payload
+                self.assertIsNone(shape_error)
+                self.assertIsNone(refusal)
+                self.assertEqual(initial, "app.py")
+
+                # Handoff root itself must still be rejected.
+                RiriDashboard._start_repo_join_preflight(dash, 8, "raw-arg", str(handoff), str(handoff))
+                kind2, payload2 = dash.messages.get_nowait()
+                self.assertEqual(kind2, "repo_join_preflight_done")
+                self.assertIsNotNone(payload2[5])
+
+                # Wrongly named dir without index.md under handoff root is rejected cleanly.
+                rogue = handoff / "notes"
+                rogue.mkdir()
+                RiriDashboard._start_repo_join_preflight(dash, 9, "raw-arg", str(handoff), str(rogue))
+                kind3, payload3 = dash.messages.get_nowait()
+                self.assertEqual(kind3, "repo_join_preflight_done")
+                self.assertIsNotNone(payload3[5])
 
 
 if __name__ == "__main__":
