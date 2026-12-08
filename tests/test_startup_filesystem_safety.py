@@ -407,6 +407,91 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
         self.assertNotIn('self.messages.put(("log"', source)
         self.assertIn("MAX_LOG_LINES = 10000", source)
 
+    def test_bootstrap_passes_startup_message_without_sync_fs_or_subprocess_calls(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "src" / "riri_splitter" / "bootstrap.py").read_text(encoding="utf-8")
+        module = ast.parse(source)
+
+        imported: set[str] = set()
+        for node in ast.walk(module):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+        self.assertNotIn("subprocess", imported)
+
+        forbidden_fs_calls = {
+            "is_dir", "is_file", "exists", "stat", "lstat",
+            "walk", "scandir", "listdir", "glob", "rglob",
+        }
+        attr_calls = {
+            node.func.attr
+            for node in ast.walk(module)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        self.assertFalse(
+            forbidden_fs_calls.intersection(attr_calls),
+            f"bootstrap.py performs synchronous filesystem stat/scan calls: {forbidden_fs_calls.intersection(attr_calls)}",
+        )
+
+        dashboard_calls = [
+            node for node in ast.walk(module)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "RiriDashboard"
+        ]
+        self.assertEqual(len(dashboard_calls), 1)
+        kw_names = {kw.arg for kw in dashboard_calls[0].keywords if kw.arg}
+        self.assertIn("startup_message", kw_names)
+
+    def test_startup_greeting_and_repo_estimate_paths_avoid_sync_fs_and_subprocess(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        gui_tree = ast.parse((root / "src" / "riri_splitter" / "gui.py").read_text(encoding="utf-8"))
+        dashboard_cls = next(
+            node for node in gui_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "RiriDashboard"
+        )
+        methods = {
+            node.name: node
+            for node in dashboard_cls.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        forbidden_calls = {
+            "is_dir", "is_file", "exists", "resolve", "stat", "lstat",
+            "walk", "scandir", "listdir", "glob", "rglob",
+            "Popen", "run", "call", "check_call", "check_output",
+        }
+        for name in ("__init__", "_build", "_show_repo_estimate", "_select_main_tab"):
+            with self.subTest(method=name):
+                method = methods[name]
+                attr_calls = {
+                    node.func.attr
+                    for node in ast.walk(method)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                }
+                self.assertFalse(
+                    forbidden_calls.intersection(attr_calls),
+                    f"RiriDashboard.{name} performs forbidden sync FS/subprocess calls: {forbidden_calls.intersection(attr_calls)}",
+                )
+                for node in ast.walk(method):
+                    if isinstance(node, ast.Name):
+                        self.assertNotEqual(node.id, "subprocess", f"RiriDashboard.{name} references subprocess")
+
+        init_args = [arg.arg for arg in methods["__init__"].args.args]
+        self.assertIn("startup_message", init_args)
+
+        show_repo_body = methods["_show_repo_estimate"].body
+        self.assertTrue(show_repo_body)
+        final_stmt = show_repo_body[-1]
+        self.assertIsInstance(final_stmt, ast.Expr)
+        self.assertIsInstance(final_stmt.value, ast.Call)
+        self.assertIsInstance(final_stmt.value.func, ast.Attribute)
+        self.assertEqual(final_stmt.value.func.attr, "_select_main_tab")
+        self.assertEqual(len(final_stmt.value.args), 1)
+        self.assertIsInstance(final_stmt.value.args[0], ast.Constant)
+        self.assertEqual(final_stmt.value.args[0].value, "estimate")
+
 
 if __name__ == "__main__":
     unittest.main()

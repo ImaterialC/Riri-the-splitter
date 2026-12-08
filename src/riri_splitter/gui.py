@@ -814,6 +814,7 @@ class RiriDashboard:
     def __init__(
         self, root: tk.Tk, startup_paths: list[str] | None = None,
         startup_started: float | None = None,
+        startup_message: str | None = None,
     ) -> None:
         self.root = root
         self._icon_photo = getattr(root, "_riri_icon_photo", None)
@@ -829,6 +830,11 @@ class RiriDashboard:
         self.root.minsize(700, 480)
         self.startup_paths = list(startup_paths or [])
         self.startup_started = startup_started
+        self.startup_message = (
+            startup_message.strip()
+            if isinstance(startup_message, str) and startup_message.strip()
+            else ""
+        )
         # Replace the already-painted bootstrap surface with a lightweight shell.
         for child in self.root.winfo_children():
             child.destroy()
@@ -858,7 +864,7 @@ class RiriDashboard:
         self.updating_output = False
         self.drop_target: WindowsFileDropTarget | None = None
         self.log: scrolledtext.ScrolledText | None = None
-        self.status = tk.StringVar(value="Preparing workspace…")
+        self.status = tk.StringVar(value=self.startup_message or "Preparing workspace…")
         self.profile_name = tk.StringVar()
         self.source = tk.StringVar()
         self.output = tk.StringVar()
@@ -1003,7 +1009,11 @@ class RiriDashboard:
         self.main_notebook.add(self.project_tab, text="Project")
         self.main_notebook.add(self.estimate_tab, text="Estimate")
         self.main_notebook.add(self.log_tab, text="Log")
-        self.project_placeholder = ttk.Label(self.project_tab, text="Preparing project controls…", anchor="center")
+        self.project_placeholder = ttk.Label(
+            self.project_tab,
+            text=self.startup_message or "Preparing project controls…",
+            anchor="center",
+        )
         self.project_placeholder.pack(fill="both", expand=True)
         self.estimate_placeholder = ttk.Label(self.estimate_tab, text="Estimate view will be ready shortly.", anchor="center")
         self.estimate_placeholder.pack(fill="both", expand=True)
@@ -2760,6 +2770,7 @@ class RiriDashboard:
             f"{view['split_candidates']:,} split candidates · {view['parts']:,} projected parts."
         )
         self._log(f"[REPO ESTIMATE] {view['summary']}")
+        self._select_main_tab("estimate")
 
     def _handle_repo_split_refusal(self, decision: Optional[Mapping[str, Any]]) -> None:
         route = repo_exit3_route(decision)
