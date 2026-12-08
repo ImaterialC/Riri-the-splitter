@@ -14,16 +14,19 @@ import stat
 import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 
 PathLike = Union[str, os.PathLike[str]]
 
 DEFAULT_HANDOFF_REL = "ai-code-slices"
 ROOT_POINTER_FILENAME = "AI_CODE_SLICES.md"
+UNSPLIT_SYMBOLS_FILENAME = "01_UNSPLIT_SYMBOLS.md"
 V2_README_SENTINEL = "# AI Audit Map — Riri v2"
 V2_POINTER_SENTINEL = "# Riri AI Audit Pointer"
 V2_1_MAP_SENTINEL = "# AI Code Slices Map — Riri v2.1"
 V2_1_POINTER_SENTINEL = "# AI Code Slices — Riri v2.1"
+V2_2_MAP_SENTINEL = "# AI Code Slices Map — Riri v2.2"
+V2_2_POINTER_SENTINEL = "# AI Code Slices — Riri v2.2"
 MAX_GIT_FILE_BYTES = 4096
 MAX_PARENT_WALK = 256
 MAX_STABLE_SOURCE_ID_LENGTH = 120
@@ -664,6 +667,116 @@ def make_v2_1_folder_name(
     return prefix + slug
 
 
+_V2_2_RESERVED_SLUGS = frozenset({
+    "packs",
+    "00_map.md",
+    "01_unsplit_symbols.md",
+    "ai-code-slices",
+})
+_V2_2_NUMERIC_PREFIX_RE = re.compile(r"^\d\d_")
+
+
+def _v2_2_needs_safety_prefix(slug: str) -> bool:
+    if not slug:
+        return False
+    dot_prefix = slug.split(".", 1)[0].rstrip(" .").casefold()
+    if dot_prefix in _WINDOWS_RESERVED_NAMES:
+        return True
+    if _V2_2_NUMERIC_PREFIX_RE.match(slug) is not None:
+        return True
+    if slug.startswith("."):
+        return True
+    if slug.casefold() in _V2_2_RESERVED_SLUGS:
+        return True
+    return False
+
+
+def _v2_2_apply_suffix(base: str, suffix: str, limit: int) -> str:
+    head_limit = max(1, limit - len(suffix))
+    trimmed = base[:head_limit].rstrip(" ._-") or "s"
+    candidate = trimmed + suffix
+    if _v2_2_needs_safety_prefix(candidate):
+        prefixed = "s_" + trimmed
+        trimmed = prefixed[:head_limit].rstrip(" ._-") or "s"
+        candidate = trimmed + suffix
+    return candidate
+
+
+def _nfc_casefold(value: str) -> str:
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def make_v2_2_folder_names(
+    canonical_paths: Sequence[str],
+    *,
+    max_slug_length: int = 48,
+) -> dict[str, str]:
+    """Build prefixless, readable, Windows-safe v2.2 split folder names as a batch.
+
+    Computes base slugs, applies the ``s_`` guard for reserved/meta/numeric
+    names, then resolves any NFC+casefold collisions symmetrically across every
+    colliding member (first by ``_<ext>`` when distinct, otherwise by
+    ``_<4hex>``/``_<8hex>`` SHA-256 of the canonical POSIX path).
+    """
+    bounded_slug = max(8, int(max_slug_length))
+    normalized_unique = sorted({_validate_source_id_path(p) for p in canonical_paths})
+    base_slugs: dict[str, str] = {}
+    ext_by_path: dict[str, str] = {}
+
+    for normalized in normalized_unique:
+        parts = normalized.split("/")
+        leaf = parts[-1]
+        clean_ext = ""
+        if "." in leaf and not leaf.startswith("."):
+            stem, raw_ext = leaf.rsplit(".", 1)
+            if stem:
+                parts = [*parts[:-1], stem]
+                clean_ext = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_ext).strip("._-")
+        slug_raw = "__".join(parts)
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug_raw).strip(" ._-")
+        if not slug:
+            slug = "source"
+        slug = slug[:bounded_slug].rstrip(" ._-") or "source"
+        if _v2_2_needs_safety_prefix(slug):
+            slug = ("s_" + slug)[:bounded_slug].rstrip(" ._-") or "s_source"
+        base_slugs[normalized] = slug
+        ext_by_path[normalized] = clean_ext
+
+    names = dict(base_slugs)
+
+    def _collision_groups(mapping: dict[str, str]) -> list[list[str]]:
+        buckets: dict[str, list[str]] = {}
+        for path_key in normalized_unique:
+            buckets.setdefault(_nfc_casefold(mapping[path_key]), []).append(path_key)
+        return [members for members in buckets.values() if len(members) > 1]
+
+    # Pass 1: try symmetric _<ext> disambiguation when every member of a
+    # colliding group has a distinct non-empty extension.
+    for group in _collision_groups(names):
+        exts = [ext_by_path[p] for p in group]
+        if all(exts) and len({e.casefold() for e in exts}) == len(group):
+            proposed = {
+                p: _v2_2_apply_suffix(base_slugs[p], f"_{ext_by_path[p]}", bounded_slug)
+                for p in group
+            }
+            if len({_nfc_casefold(v) for v in proposed.values()}) == len(group):
+                for p, candidate in proposed.items():
+                    names[p] = candidate
+
+    # Pass 2: symmetric hash disambiguation (4-hex, escalating to 8-hex / 16-hex)
+    # for any remaining or newly introduced global collisions.
+    for hex_len in (4, 8, 16):
+        groups = _collision_groups(names)
+        if not groups:
+            break
+        for group in groups:
+            for p in group:
+                digest = hashlib.sha256(p.encode("utf-8")).hexdigest()[:hex_len]
+                names[p] = _v2_2_apply_suffix(base_slugs[p], f"_{digest}", bounded_slug)
+
+    return names
+
+
 def manual_repository_scope(
     project_root: PathLike,
     scan_scope: Optional[PathLike] = None,
@@ -712,8 +825,11 @@ __all__ = [
     "RepoDetectionResult",
     "RepositoryScope",
     "ScopePathError",
+    "UNSPLIT_SYMBOLS_FILENAME",
     "V2_1_MAP_SENTINEL",
     "V2_1_POINTER_SENTINEL",
+    "V2_2_MAP_SENTINEL",
+    "V2_2_POINTER_SENTINEL",
     "V2_POINTER_SENTINEL",
     "V2_README_SENTINEL",
     "create_manual_repository_scope",
@@ -723,6 +839,7 @@ __all__ = [
     "is_nested_repo_boundary",
     "make_stable_source_id",
     "make_v2_1_folder_name",
+    "make_v2_2_folder_names",
     "manual_repository_scope",
     "promote_scan_scope_to_repository_root",
     "resolve_handoff_root",

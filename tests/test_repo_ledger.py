@@ -229,6 +229,21 @@ class RepoLedgerSecurityTests(unittest.TestCase):
                     repo_ledger.canonical_repo_key(upper_a),
                 )
 
+    def test_v2_2_ledger_accepts_layout_versions_2_3_4_and_rejects_future_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            for lv in (2, 3, 4):
+                entry = _sample_entry(repo)
+                entry["layout_version"] = lv
+                validated = repo_ledger.validate_ledger_entry(entry)
+                self.assertEqual(validated["layout_version"], lv)
+            for bad_lv in (1, 5, 99, True, "4"):
+                entry = _sample_entry(repo)
+                entry["layout_version"] = bad_lv
+                with self.assertRaises(repo_ledger.LedgerSafetyError):
+                    repo_ledger.validate_ledger_entry(entry)
+
 
 if __name__ == "__main__":
     unittest.main()

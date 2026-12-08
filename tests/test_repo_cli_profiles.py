@@ -237,7 +237,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(len(published_lines), 1, output)
             published = json.loads(published_lines[0].split("] [REPO] RepoHandoffPublished: ", 1)[1])
             self.assertEqual(published["schema_version"], 2)
-            self.assertEqual(published["layout_version"], 3)
+            self.assertEqual(published["layout_version"], 4)
             self.assertIs(published["full_integrity"], False)
             self.assertEqual(published["handoff_rel"], "ai-code-slices")
             self.assertEqual(published["pointer_rel"], "AI_CODE_SLICES.md")
@@ -267,7 +267,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["mode"], "repository_handoff")
             self.assertEqual(manifest["schema_version"], 2)
-            self.assertEqual(manifest["layout_version"], 3)
+            self.assertEqual(manifest["layout_version"], 4)
             self.assertEqual(manifest["files"][0]["canonical_path"], "sample.py")
 
     @staticmethod

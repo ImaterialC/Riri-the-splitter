@@ -873,6 +873,59 @@ class RepositoryModeV2CollisionTests(unittest.TestCase):
             self.assertFalse((repo_blocked / "ai-code-slices").exists())
             self.assertFalse((repo_blocked / "AI_CODE_SLICES_2.md").exists())
 
+    def test_v2_2_atomic_republish_over_v2_1_leaves_zero_parallel_folders(self) -> None:
+        """Republishing v2.2 over a ledger-owned v2.1 handoff replaces 01_* with prefixless folders atomically."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text(
+                "".join(f"def fn_{i}():\n    return {i}\n\n" for i in range(40)),
+                encoding="utf-8",
+            )
+            # First publish v2.2 to establish ledger, then simulate a v2.1 01_src__app folder in ledger.
+            c1, out1 = self._run(
+                "split", repo, "--repo-mode", "--include-untracked",
+                "--threshold-lines", "20", "--max-lines", "30",
+            )
+            self.assertEqual(c1, 0, out1)
+            handoff = repo / "ai-code-slices"
+            self.assertTrue((handoff / "src__app" / "index.md").is_file())
+            self.assertFalse((handoff / "01_src__app").exists())
+
+            # Simulate a clean v2.1 handoff + ledger entry on disk, then republish v2.2 over it.
+            from riri_splitter import repo_ledger, repo_publish
+
+            entry = repo_ledger.load_ledger_entry(repo, "ai-code-slices")
+            self.assertIsNotNone(entry)
+            old_dir = handoff / "src__app"
+            v21_dir = handoff / "01_src__app"
+            old_dir.rename(v21_dir)
+            new_artifacts = {}
+            for rel, rec in entry["owned_artifacts"].items():
+                new_rel = rel.replace("src__app/", "01_src__app/", 1) if rel.startswith("src__app/") else rel
+                new_artifacts[new_rel] = rec
+            entry["layout_version"] = 3
+            entry["owned_dirs"] = ["01_src__app"]
+            entry["owned_artifacts"] = new_artifacts
+            repo_ledger.save_ledger_entry(repo, "ai-code-slices", entry)
+            self.assertTrue(v21_dir.is_dir())
+
+            # Republish v2.2 over v2.1: must succeed and leave ZERO 01_* parallel folders.
+            c2, out2 = self._run(
+                "split", repo, "--repo-mode", "--include-untracked",
+                "--threshold-lines", "20", "--max-lines", "30",
+            )
+            self.assertEqual(c2, 0, out2)
+            self.assertTrue((handoff / "src__app" / "index.md").is_file())
+            self.assertFalse((handoff / "01_src__app").exists())
+            self.assertEqual(
+                [p.name for p in handoff.iterdir() if p.is_dir()],
+                ["src__app"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

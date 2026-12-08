@@ -425,6 +425,56 @@ class RelativePathAndIdTests(unittest.TestCase):
                 with self.assertRaises(ScopePathError):
                     make_stable_source_id(invalid)
 
+    def test_v2_2_folder_names_prefixless_guards_and_symmetric_collisions(self) -> None:
+        from riri_splitter.repo_scope import (
+            V2_2_MAP_SENTINEL,
+            V2_2_POINTER_SENTINEL,
+            make_v2_2_folder_names,
+        )
+
+        self.assertEqual(V2_2_MAP_SENTINEL, "# AI Code Slices Map — Riri v2.2")
+        self.assertEqual(V2_2_POINTER_SENTINEL, "# AI Code Slices — Riri v2.2")
+
+        # s_ guard: Windows reserved (incl. CON.foo), ^\d\d_, packs, meta filenames, dotfiles
+        guarded = make_v2_2_folder_names([
+            "core/story_ast.py",
+            "CON.py",
+            "CON.foo.py",
+            "00_init.py",
+            "02_mod.py",
+            "packs.py",
+            "00_MAP.md.py",
+            ".hidden",
+        ])
+        self.assertEqual(guarded["core/story_ast.py"], "core__story_ast")
+        self.assertEqual(guarded["CON.py"], "s_CON")
+        self.assertEqual(guarded["CON.foo.py"], "s_CON.foo")
+        self.assertEqual(guarded["00_init.py"], "s_00_init")
+        self.assertEqual(guarded["02_mod.py"], "s_02_mod")
+        self.assertEqual(guarded["packs.py"], "s_packs")
+        self.assertEqual(guarded["00_MAP.md.py"], "s_00_MAP.md")
+        self.assertTrue(guarded[".hidden"].startswith("s_") or not guarded[".hidden"].startswith("."))
+
+        # Symmetric collision disambiguation: _<ext> first, then _<4hex>
+        ext_coll = make_v2_2_folder_names(["app.py", "app.ts"])
+        self.assertEqual(ext_coll["app.py"], "app_py")
+        self.assertEqual(ext_coll["app.ts"], "app_ts")
+
+        case_coll = make_v2_2_folder_names(["Foo.py", "foo.py"])
+        self.assertNotEqual(case_coll["Foo.py"].casefold(), case_coll["foo.py"].casefold())
+        self.assertRegex(case_coll["Foo.py"], r"^Foo_[0-9a-f]{4}$")
+        self.assertRegex(case_coll["foo.py"], r"^foo_[0-9a-f]{4}$")
+
+        # 48-char truncation collision stays bounded <= 48 and symmetric
+        p1 = "a" * 45 + "/mod_one.py"
+        p2 = "a" * 45 + "/mod_two.py"
+        trunc = make_v2_2_folder_names([p1, p2], max_slug_length=48)
+        self.assertLessEqual(len(trunc[p1]), 48)
+        self.assertLessEqual(len(trunc[p2]), 48)
+        self.assertNotEqual(trunc[p1].casefold(), trunc[p2].casefold())
+        self.assertRegex(trunc[p1], r"_[0-9a-f]{4}$")
+        self.assertRegex(trunc[p2], r"_[0-9a-f]{4}$")
+
 
 if __name__ == "__main__":
     unittest.main()
