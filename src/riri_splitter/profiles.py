@@ -185,7 +185,7 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
         profile["repo_ignore_patterns"] = DEFAULT_REPO_IGNORE_PATTERNS
     handoff_dir = profile.get("repo_handoff_dir")
     stripped_handoff = handoff_dir.strip() if isinstance(handoff_dir, str) else ""
-    if not stripped_handoff or stripped_handoff == "riri-ai-handoff":
+    if not stripped_handoff or stripped_handoff in {"riri-ai-handoff", "ai-audit"}:
         profile["repo_handoff_dir"] = DEFAULT_HANDOFF_REL
     else:
         profile["repo_handoff_dir"] = stripped_handoff

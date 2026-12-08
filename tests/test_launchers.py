@@ -37,6 +37,7 @@ class StartupMessageTests(unittest.TestCase):
         chosen = "Riri is brewing tea..."
         events: list[str] = []
         label_texts: list[str] = []
+        label_configs: list[dict] = []
         scheduled: list[tuple[int, object]] = []
 
         class FakeTclError(Exception):
@@ -75,6 +76,7 @@ class StartupMessageTests(unittest.TestCase):
         fake_root = FakeRoot()
 
         def fake_label(parent=None, **kwargs):
+            label_configs.append(dict(kwargs))
             if "text" in kwargs:
                 label_texts.append(str(kwargs["text"]))
             return FakeWidget(parent, **kwargs)
@@ -113,6 +115,15 @@ class StartupMessageTests(unittest.TestCase):
 
             chooser.assert_called_once_with()
             self.assertIn(chosen, label_texts)
+            self.assertEqual(riri_bootstrap.STARTUP_MESSAGE_FONT, ("Segoe UI", 12))
+            self.assertTrue(
+                any(
+                    cfg.get("text") == chosen
+                    and cfg.get("font") == ("Segoe UI", 12)
+                    and cfg.get("justify") == "center"
+                    for cfg in label_configs
+                )
+            )
             self.assertEqual(events, ["after", "mainloop"])
             self.assertEqual(len(scheduled), 1)
             delay, mount_dashboard = scheduled[0]

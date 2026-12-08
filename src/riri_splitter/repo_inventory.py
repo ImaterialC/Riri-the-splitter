@@ -24,6 +24,8 @@ from . import repo_ledger
 from .repo_scope import (
     MANUAL_NON_GIT_NOTICE,
     ROOT_POINTER_FILENAME,
+    V2_1_MAP_SENTINEL,
+    V2_1_POINTER_SENTINEL,
     V2_POINTER_SENTINEL,
     V2_README_SENTINEL,
     is_nested_repo_boundary,
@@ -546,8 +548,8 @@ def _git_handoff_visibility(
     root = Path(scope.repository_root)
     handoff_rel = _repo_rel(Path(scope.handoff_root), root)
     child_rel = handoff_rel.rstrip("/") + "/" + HANDOFF_MANIFEST_FILENAME
-    readme_rel = handoff_rel.rstrip("/") + "/README.md"
-    paths = [handoff_rel, handoff_rel.rstrip("/") + "/", child_rel, readme_rel]
+    map_rel = handoff_rel.rstrip("/") + "/00_MAP.md"
+    paths = [handoff_rel, handoff_rel.rstrip("/") + "/", child_rel, map_rel]
     if pointer_rel:
         paths.append(pointer_rel)
     input_bytes = ("\x00".join(paths) + "\x00").encode("utf-8")
@@ -1023,7 +1025,16 @@ def _read_first_line_safe(path: Path, max_bytes: int = 256) -> Optional[str]:
 
 
 def _is_v2_handoff_sentinel_dir(directory: Path) -> bool:
-    """Detect a v2.0 handoff directory by its README sentinel + MAP.md (for scan exclusion only)."""
+    """Detect a v2.0 or v2.1 handoff directory by its sentinel (for scan exclusion only)."""
+    v2_1_map = directory / "00_MAP.md"
+    try:
+        v2_1_info = os.lstat(v2_1_map)
+    except (FileNotFoundError, OSError):
+        v2_1_info = None
+    if v2_1_info is not None and not _is_reparse(v2_1_map, v2_1_info) and stat.S_ISREG(v2_1_info.st_mode):
+        if _read_first_line_safe(v2_1_map) == V2_1_MAP_SENTINEL:
+            return True
+
     map_path = directory / "MAP.md"
     try:
         map_info = os.lstat(map_path)
@@ -1038,9 +1049,12 @@ def _is_v2_handoff_sentinel_dir(directory: Path) -> bool:
 def _is_v2_pointer_file(path: Path) -> bool:
     """Detect a Riri root pointer file by filename pattern + line-1 sentinel (for scan exclusion only)."""
     name = path.name
-    if name != ROOT_POINTER_FILENAME and re.fullmatch(r"README_riri_[2-9]\.md", name) is None:
+    is_v2_1_name = name == ROOT_POINTER_FILENAME or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", name) is not None
+    is_v2_0_name = name == "README_riri.md" or re.fullmatch(r"README_riri_[2-9]\.md", name) is not None
+    if not (is_v2_1_name or is_v2_0_name):
         return False
-    return _read_first_line_safe(path) == V2_POINTER_SENTINEL
+    first_line = _read_first_line_safe(path)
+    return first_line in {V2_1_POINTER_SENTINEL, V2_POINTER_SENTINEL}
 
 
 def _directory_ownership_reason(directory: Path, engine_module: Any) -> Optional[str]:
@@ -1162,11 +1176,11 @@ def _check_fallback_handoff_visibility(
     except _IgnoreParseError as exc:
         raise RepositoryInventoryError(f"Handoff .gitignore fail-closed: {exc}", 2) from exc
     child_rules = rules + nested_rules
-    for child_name in (HANDOFF_MANIFEST_FILENAME, "README.md"):
+    for child_name in (HANDOFF_MANIFEST_FILENAME, "00_MAP.md"):
         child_rel = handoff_rel.rstrip("/") + "/" + child_name
         child_ignored, child_provenance = _is_ignored(child_rel, False, child_rules, case)
         if child_ignored:
-            kind = "manifest" if child_name == HANDOFF_MANIFEST_FILENAME else "README.md"
+            kind = "manifest" if child_name == HANDOFF_MANIFEST_FILENAME else "00_MAP.md"
             raise RepositoryInventoryError(
                 f"The repository handoff {kind} is ignored by fallback rule {child_provenance or '<unknown>'}.",
                 2,

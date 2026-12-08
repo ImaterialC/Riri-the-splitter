@@ -48,6 +48,8 @@ from .repo_scope import (
     MANUAL_NON_GIT_NOTICE,
     ROOT_POINTER_FILENAME,
     ScopePathError,
+    V2_1_MAP_SENTINEL,
+    V2_1_POINTER_SENTINEL,
     V2_POINTER_SENTINEL,
     V2_README_SENTINEL,
     detect_repository_root,
@@ -253,6 +255,7 @@ class Symbol:
     calls: list[str] = field(default_factory=list)
     called_by: list[str] = field(default_factory=list)
     self_attributes: list[str] = field(default_factory=list)
+    is_nested: bool = False
 
 
 @dataclass
@@ -575,7 +578,7 @@ def analyse_python(text: str) -> Analysis:
                     scopes.append({"name": q, "kind": "function", "start_line": start, "end_line": end,
                                    "parent": scope_stack[-1][0] if scope_stack else ""})
                     symbol = Symbol(node.name, q, "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
-                                    start, end, signature=signature.strip())
+                                    start, end, signature=signature.strip(), is_nested=in_function)
                     calls: set[str] = set()
                     attrs: set[str] = set()
                     def walk_current_scope(subnode: ast.AST) -> None:
@@ -1304,6 +1307,25 @@ def _scope_names_for_line(scopes: list[dict[str, Any]], line: int) -> list[str]:
     return [s["name"] for s in active]
 
 
+def _enclosing_scope_label_for_line(scopes: list[dict[str, Any]], line: int) -> str:
+    """Return the innermost class or function scope strictly open before line, or 'module'."""
+    active = [
+        s for s in scopes
+        if s["start_line"] < line <= s["end_line"] and s.get("kind") != "control_block"
+    ]
+    if not active:
+        return "module"
+    active.sort(key=lambda s: (s["start_line"], -s["end_line"]))
+    inner = active[-1]
+    kind = str(inner.get("kind", ""))
+    name = str(inner.get("name", ""))
+    if kind in {"class", "lexical_class"}:
+        return f"class {name}"
+    if kind in {"function", "async_function"}:
+        return f"def {name}"
+    return name or "module"
+
+
 def _symbols_for_part(symbols: list[Symbol], start_line: int, end_line: int) -> list[Symbol]:
     return [s for s in symbols if not (s.end_line < start_line or s.start_line > end_line)]
 
@@ -1601,7 +1623,11 @@ def _expected_part_artifacts(part_dir: Path, manifest: dict[str, Any]) -> dict[s
     compact_filename: str | None = None
     expected = {index_filename}
 
-    if manifest.get("layout_version") == 2:
+    if manifest.get("layout_version") == 3:
+        catalog_filename = None
+        manifest_filename = SOURCE_MANIFEST
+        expected.add(manifest_filename)
+    elif manifest.get("layout_version") == 2:
         catalog_filename = "s.md"
         manifest_filename = SOURCE_MANIFEST
         expected.update({manifest_filename, catalog_filename})
@@ -1709,7 +1735,10 @@ def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
 
     try:
         index_name = artifacts["index_filename"]
-        if manifest.get("layout_version") == 2:
+        if manifest.get("layout_version") == 3:
+            expected_index_text = render_v2_1_source_index(manifest)
+            expected_catalog_text = ""
+        elif manifest.get("layout_version") == 2:
             expected_index_text = render_v2_source_index(manifest)
             expected_catalog_text = render_v2_symbol_catalog(manifest)
         else:
@@ -1801,6 +1830,20 @@ def v2_part_filename(source: Path, part_number: int) -> str:
     suffix = source.suffix
     ext = suffix if _V2_EXT_RE.fullmatch(suffix) else ""
     return f"{int(part_number)}{ext}"
+
+
+def v2_1_part_filename(
+    source: Path,
+    part_number: int,
+    total_parts: int,
+    start_line: int,
+    end_line: int,
+) -> str:
+    """Return non-executable zero-padded v2.1 slice filename (<part:02d>_L<start>-<end><ext>.txt)."""
+    width = max(2, len(str(max(1, int(total_parts)))))
+    suffix = source.suffix
+    ext = suffix if _V2_EXT_RE.fullmatch(suffix) else ""
+    return f"{int(part_number):0{width}d}_L{int(start_line)}-{int(end_line)}{ext}.txt"
 
 
 def _part_source_filename(source: Path, part_number: int, total_parts: int, start_line: int, end_line: int) -> str:
@@ -2295,7 +2338,8 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
               part_dir_override: Optional[Path] = None,
               write_pack_manifest: bool = True,
               repo_v2_layout: bool = False,
-              canonical_repo_rel: Optional[str] = None) -> dict[str, Any]:
+              canonical_repo_rel: Optional[str] = None,
+              git_head_short: Optional[str] = None) -> dict[str, Any]:
     started = time.perf_counter()
 
     def report(message: str) -> None:
@@ -2389,8 +2433,17 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             output_absolute = Path(output_root).expanduser().absolute()
             part_dir = Path(part_dir_override).expanduser().absolute()
             if repo_v2_layout:
-                if part_dir.parent != output_absolute or not (part_dir.name.isdigit() and int(part_dir.name) >= 1 and str(int(part_dir.name)) == part_dir.name):
-                    raise RuntimeError("v2.0 part_dir_override must be one numeric folder child of output_root.")
+                is_numeric_stage = (
+                    part_dir.name.isdigit()
+                    and int(part_dir.name) >= 1
+                    and str(int(part_dir.name)) == part_dir.name
+                )
+                is_v2_1_dir = (
+                    re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", part_dir.name) is not None
+                    and int(part_dir.name.split("_", 1)[0]) >= 1
+                )
+                if part_dir.parent != output_absolute or not (is_numeric_stage or is_v2_1_dir):
+                    raise RuntimeError("Repository Mode part_dir_override must be one split folder child of output_root.")
             elif part_dir.parent != output_absolute or not part_dir.name.casefold().endswith("_part"):
                 raise RuntimeError("part_dir_override must be one flat *_part child of output_root.")
             if bool(getattr(args, "force", False)):
@@ -2522,7 +2575,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
             start_line, start_col = start_atom.line_start, start_atom.col_start
             end_line, end_col = end_atom.line_end, end_atom.col_end
             rel_part = (
-                v2_part_filename(source, part_no)
+                v2_1_part_filename(source, part_no, len(ranges), start_line, end_line)
                 if repo_v2_layout
                 else _part_source_filename(source, part_no, len(ranges), start_line, end_line)
             )
@@ -2554,10 +2607,13 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                 part.context_sha256 = sha256_bytes(context_bytes)
                 _atomic_write(stage / ctx_name, context_bytes)
             parts.append(part)
-            manifest_parts.append({
+            part_record = {
                 key: value for key, value in asdict(part).items()
                 if key not in {"enclosing_scopes", "symbols"}
-            })
+            }
+            if repo_v2_layout:
+                part_record["enclosing_scope"] = _enclosing_scope_label_for_line(analysis.scopes, start_line)
+            manifest_parts.append(part_record)
 
         # Verify each staged part incrementally against the original source. Do
         # not concatenate all output files into another whole-file RAM buffer.
@@ -2589,7 +2645,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                     f"({over} above the {args.max_lines}-line target; within the "
                     f"{SEMANTIC_LINE_OVERSHOOT_PERCENT}% semantic allowance). Byte and token limits remain enforced."
                 )
-        index_filename = "i.md" if repo_v2_layout else f"0_INDEX_{_safe_filename(source.stem, 64)}.md"
+        index_filename = "index.md" if repo_v2_layout else f"0_INDEX_{_safe_filename(source.stem, 64)}.md"
         manifest = {
             "tool_id": TOOL_ID,
             "index_filename": index_filename,
@@ -2620,6 +2676,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
                     "start_line": symbol.start_line,
                     "end_line": symbol.end_line,
                     **({"self_attributes": symbol.self_attributes[:100]} if symbol.name == "__init__" and symbol.self_attributes else {}),
+                    **({"is_nested": True} if repo_v2_layout and symbol.is_nested else {}),
                 }
                 for symbol in analysis.symbols
                 if symbol.kind in {"class", "function", "async_function"}
@@ -2632,13 +2689,12 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         if part_dir_override is not None:
             manifest["repository_handoff_pack"] = True
         if repo_v2_layout:
-            manifest["layout_version"] = 2
-            manifest["catalog_filename"] = "s.md"
-            _atomic_write(stage / "i.md", render_v2_source_index(manifest).encode("utf-8"))
+            manifest["layout_version"] = 3
+            manifest["git_head_short"] = git_head_short
+            _atomic_write(stage / "index.md", render_v2_1_source_index(manifest).encode("utf-8"))
             if write_pack_manifest:
                 manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
-            _atomic_write(stage / "s.md", render_v2_symbol_catalog(manifest).encode("utf-8"))
         else:
             index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
             _atomic_write(stage / index_filename, index.encode("utf-8"))
@@ -3169,6 +3225,91 @@ def render_symbol_catalog(manifest: dict[str, Any]) -> str:
             lines.append(f"| {format_markdown_code_span(name, table_cell=True)} | L{start}–L{end} | {links} |")
     else:
         lines.append("- None")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_v2_1_source_index(manifest: dict[str, Any]) -> str:
+    """Render merged v2.1 <folder>/index.md (part table + enclosing scope + lean symbol jump-map)."""
+    ordered_parts = sorted(manifest.get("parts", []), key=lambda item: int(item["number"]))
+    kb_total = f"{int(manifest['source_bytes']) / 1024:.1f}"
+    head_short = manifest.get("git_head_short")
+    head_display = (
+        format_markdown_code_span(head_short)
+        if isinstance(head_short, str) and head_short
+        else "unavailable"
+    )
+    lines = [
+        f"# {format_markdown_code_span(manifest['source_relative_path'])} — "
+        f"{int(manifest['source_lines'])} lines | {kb_total} KB | "
+        f"~{int(manifest['source_estimated_tokens'])} tok | "
+        f"{format_markdown_code_span(manifest['parser'])} ({sanitize_markdown_display(manifest['parse_status'])}) | "
+        f"Base HEAD: {head_display}",
+        "",
+        "| # | Slice | Orig Lines | KB | ~Tok | Enclosing Scope |",
+        "|---:|---|---:|---:|---:|---|",
+    ]
+    for part in ordered_parts:
+        part_num = int(part["number"])
+        part_href = quote(str(part["filename"]), safe="/-._~")
+        part_label = format_markdown_code_span(part["filename"], table_cell=True)
+        orig_range = f"{int(part['start_line'])}-{int(part['end_line'])}"
+        kb_str = f"{int(part['raw_bytes']) / 1024:.1f}"
+        scope_label = format_markdown_code_span(str(part.get("enclosing_scope") or "module"), table_cell=True)
+        lines.append(
+            f"| {part_num} | [{part_label}]({part_href}) | {orig_range} | {kb_str} | {int(part['est_tokens'])} | {scope_label} |"
+        )
+
+    all_decl_symbols = [
+        item for item in manifest.get("symbols", [])
+        if item.get("kind") in {"class", "function", "async_function"}
+    ]
+    omitted_nested = sum(1 for item in all_decl_symbols if item.get("is_nested") is True)
+    visible_symbols = [item for item in all_decl_symbols if item.get("is_nested") is not True]
+    rows: list[tuple[int, str, int, str, list[dict[str, Any]]]] = []
+    for symbol in visible_symbols:
+        start = int(symbol.get("start_line", 0))
+        end = int(symbol.get("end_line", start))
+        kind = str(symbol.get("kind", ""))
+        matching = [
+            part for part in ordered_parts
+            if not (int(part.get("end_line", 0)) < start or int(part.get("start_line", 0)) > end)
+        ]
+        if matching:
+            name = str(symbol.get("qualified_name") or symbol.get("name") or "?")
+            rows.append((start, name, end, kind, matching))
+    rows.sort(key=lambda row: (row[0], row[1]))
+
+    lines.extend([
+        "",
+        "## Symbols",
+        "",
+        "| Symbol | Kind | Lines | Slices |",
+        "|---|---|---:|---|",
+    ])
+    for start, name, end, kind, matching in rows:
+        links = _format_contiguous_part_links(matching, 1, numeric_only=True)
+        lines.append(
+            f"| {format_markdown_code_span(name, table_cell=True)} | "
+            f"{format_markdown_code_span(kind, table_cell=True)} | {start}-{end} | {links} |"
+        )
+    if not rows:
+        lines.append("| No class/function declarations | — | — | — |")
+    if omitted_nested:
+        lines.extend([
+            "",
+            f"Omitted {omitted_nested} nested inner function(s); inspect slices for local helpers.",
+        ])
+    cross = [row for row in rows if len(row[4]) > 1]
+    if cross:
+        lines.extend(["", "## Cross-part", "", "| Symbol | Lines | Slices |", "|---|---:|---|"])
+        for start, name, end, _kind, matching in cross:
+            links = _format_contiguous_part_links(matching, 1, numeric_only=True)
+            lines.append(f"| {format_markdown_code_span(name, table_cell=True)} | {start}-{end} | {links} |")
+    warnings = manifest.get("warnings", [])
+    if warnings:
+        lines.extend(["", "## Warnings"])
+        lines.extend(f"- {sanitize_markdown_display(warning)}" for warning in warnings)
     lines.append("")
     return "\n".join(lines)
 
@@ -3880,10 +4021,10 @@ def _format_repo_cli_snippets(
     else:
         mode_note = "Full Integrity mode without per-pack 1_MANIFEST.json (--no-pack-manifest; Join requires regenerating with default pack manifests)"
     lines = [
-        f"AI entry point: {handoff_rel}/README.md ({mode_note})",
+        f"AI entry point: {handoff_rel}/00_MAP.md ({mode_note})",
     ]
     if pointer_rel:
-        lines.append(f"Root pointer: {pointer_rel} -> {handoff_rel}/README.md")
+        lines.append(f"Root pointer: {pointer_rel} -> {handoff_rel}/00_MAP.md")
     lines.extend([
         f"Verify (POSIX): riri verify {posix_quoted}",
         f"Verify (PowerShell): .\\run_cli.bat verify {ps_quoted}",
@@ -4216,7 +4357,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                         "full_integrity": full_integrity,
                         "handoff_rel": actual_rel,
                         "handoff_root": str(result.handoff_root),
-                        "layout_version": 2,
+                        "layout_version": 3,
                         "ledger_path": ledger_path_str,
                         "map_hashes": map_hashes,
                         "pack_manifests_included": pack_manifests_included,
@@ -5001,10 +5142,14 @@ def load_part_manifest(part_dir: Path) -> dict[str, Any]:
 
     validated = _validate_part_manifest(manifest, part_dir)
     if validated.get("index_format") == 3:
-        expected_catalog = "s.md" if validated.get("layout_version") == 2 else SYMBOL_CATALOG
-        catalog_path = part_dir / expected_catalog
-        if catalog_path.is_symlink() or _is_junction(catalog_path) or not catalog_path.is_file():
-            raise RuntimeError(f"Missing or unsafe {expected_catalog}: {catalog_path}")
+        if validated.get("layout_version") == 3:
+            expected_catalog = None
+        else:
+            expected_catalog = "s.md" if validated.get("layout_version") == 2 else SYMBOL_CATALOG
+        if expected_catalog is not None:
+            catalog_path = part_dir / expected_catalog
+            if catalog_path.is_symlink() or _is_junction(catalog_path) or not catalog_path.is_file():
+                raise RuntimeError(f"Missing or unsafe {expected_catalog}: {catalog_path}")
         manifest_path = part_dir / SOURCE_MANIFEST
         if manifest_path.is_symlink() or _is_junction(manifest_path) or not manifest_path.is_file():
             raise RuntimeError(f"Missing or unsafe {SOURCE_MANIFEST}: {manifest_path}")
@@ -5053,7 +5198,12 @@ def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[tuple[Path, str]
         and str(int(part_dir.name)) == part_dir.name
         and (os.path.lexists(part_dir / "i.md") or os.path.lexists(part_dir / "s.md"))
     )
-    if not (is_v1_pack or is_v2_pack):
+    is_v2_1_pack = (
+        re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", part_dir.name) is not None
+        and int(part_dir.name.split("_", 1)[0]) >= 1
+        and os.path.lexists(part_dir / "index.md")
+    )
+    if not (is_v1_pack or is_v2_pack or is_v2_1_pack):
         return None
 
     handoff_root = part_dir.parent.parent if is_v1_pack else part_dir.parent
@@ -5225,12 +5375,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     except OSError as exc:
                         problems.append(f"Could not read context sidecar {context.name}: {exc}")
         try:
+            is_v2_1_pack = manifest.get("layout_version") == 3
             is_v2_pack = manifest.get("layout_version") == 2
             index_path = part_dir / index_filename
             expected_index_text = (
-                render_v2_source_index(manifest)
-                if is_v2_pack
-                else (render_source_index(manifest) if extended else render_compact_source_index(manifest))
+                render_v2_1_source_index(manifest)
+                if is_v2_1_pack
+                else (
+                    render_v2_source_index(manifest)
+                    if is_v2_pack
+                    else (render_source_index(manifest) if extended else render_compact_source_index(manifest))
+                )
             )
             if index_path.is_symlink() or _is_junction(index_path):
                 problems.append(f"{index_filename} is a symbolic link or junction")
@@ -5321,14 +5476,19 @@ def cmd_join(args: argparse.Namespace) -> int:
             )
         manifest = load_part_manifest(part_dir)
         artifacts = _expected_part_artifacts(part_dir, manifest)
+        is_v2_1_pack = manifest.get("layout_version") == 3
         is_v2_pack = manifest.get("layout_version") == 2
         # Navigation artifacts are integrity-owned, not optional documentation.
         # Validate them even when --allow-modified is used for source-part edits.
         index_name = artifacts["index_filename"]
         expected_index_text = (
-            render_v2_source_index(manifest)
-            if is_v2_pack
-            else (render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest))
+            render_v2_1_source_index(manifest)
+            if is_v2_1_pack
+            else (
+                render_v2_source_index(manifest)
+                if is_v2_pack
+                else (render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest))
+            )
         )
         if _read_generated_text(part_dir, index_name, "source index") != expected_index_text:
             raise RuntimeError(f"Join integrity check failed: {index_name} differs from the manifest.")
@@ -5397,9 +5557,13 @@ def cmd_join(args: argparse.Namespace) -> int:
                 if index_path.is_symlink() or _is_junction(index_path):
                     raise RuntimeError(f"Join integrity check failed: {index_path.name} is a symbolic link or junction.")
                 index_renderer = (
-                    render_v2_source_index
-                    if is_v2_pack
-                    else (render_source_index if manifest.get("extended_output", True) else render_compact_source_index)
+                    render_v2_1_source_index
+                    if is_v2_1_pack
+                    else (
+                        render_v2_source_index
+                        if is_v2_pack
+                        else (render_source_index if manifest.get("extended_output", True) else render_compact_source_index)
+                    )
                 )
                 if _read_text_limited(index_path) != index_renderer(manifest):
                     raise RuntimeError(f"Join integrity check failed: {index_path.name} differs from the manifest.")
@@ -6268,7 +6432,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-gitignore", action="store_true", default=False, help="Bypass source .gitignore rules in Repository Mode (requires --include-untracked)")
     sp.add_argument("--no-pack-manifest", action="store_true", default=False, help="Omit per-pack 1_MANIFEST.json files in Full Integrity Repository Mode")
     sp.add_argument("--full-integrity", action="store_true", default=False, help="Opt in to in-repo JSON integrity manifests (handoff-manifest.json, markers, optional per-pack 1_MANIFEST.json) in Repository Mode")
-    sp.add_argument("--no-root-pointer", action="store_true", default=False, help="Skip writing the root README_riri.md pointer file in Repository Mode")
+    sp.add_argument("--no-root-pointer", action="store_true", default=False, help="Skip writing the root AI_CODE_SLICES.md pointer file in Repository Mode")
     sp.add_argument("--map-hashes", action="store_true", default=False, help="Include informational 64-hex SHA-256 digests in MAP.md (display only)")
     sp.add_argument("--on-collision", choices=("fail", "sibling"), default=None, help="Collision policy for unowned existing handoff/pointer paths in Repository Mode (default: fail)")
     sp.add_argument("--use-repo-root", action="store_true", default=False, help="Explicitly promote a nested selection to the Git repository root")

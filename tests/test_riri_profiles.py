@@ -141,7 +141,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
     def test_repository_mode_profile_defaults_and_strict_normalization(self) -> None:
         default = normalize_profile({}, 1)
         self.assertIs(default["repo_mode"], False)
-        self.assertEqual(default["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(default["repo_handoff_dir"], "ai-code-slices")
         self.assertIs(default["repo_full_integrity"], False)
         self.assertIs(default["repo_emit_root_pointer"], True)
         self.assertIs(default["repo_map_hashes"], False)
@@ -159,7 +159,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
 
         for invalid in (None, 7, "", "   "):
             normalized = normalize_profile({"repo_handoff_dir": invalid}, 4)
-            self.assertEqual(normalized["repo_handoff_dir"], "ai-audit")
+            self.assertEqual(normalized["repo_handoff_dir"], "ai-code-slices")
 
     def test_repository_runtime_roots_are_never_normalized_or_persisted(self) -> None:
         runtime_roots = {
@@ -200,7 +200,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
 
         preset = make_default_preset(source="project", name="Temporary")
         self.assertIs(preset["repo_mode"], False)
-        self.assertEqual(preset["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(preset["repo_handoff_dir"], "ai-code-slices")
         self.assertEqual(saved, before)
 
 
@@ -326,10 +326,12 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             self.assertEqual(loaded["profiles"], saved_copy)
 
     def test_v2_profile_migration_and_new_boolean_fields(self) -> None:
-        """V2-T20: Auto-migrate default/exact legacy handoff dir; preserve custom dirs; safe booleans."""
-        self.assertEqual(normalize_profile({"repo_handoff_dir": "riri-ai-handoff"}, 1)["repo_handoff_dir"], "ai-audit")
-        self.assertEqual(normalize_profile({"repo_handoff_dir": "  riri-ai-handoff  "}, 1)["repo_handoff_dir"], "ai-audit")
-        self.assertEqual(normalize_profile({}, 1)["repo_handoff_dir"], "ai-audit")
+        """V2-T20: Auto-migrate default/exact legacy handoff dir (v1 & v2.0 -> v2.1); preserve custom dirs; safe booleans."""
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "riri-ai-handoff"}, 1)["repo_handoff_dir"], "ai-code-slices")
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "  riri-ai-handoff  "}, 1)["repo_handoff_dir"], "ai-code-slices")
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "ai-audit"}, 1)["repo_handoff_dir"], "ai-code-slices")
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "  ai-audit  "}, 1)["repo_handoff_dir"], "ai-code-slices")
+        self.assertEqual(normalize_profile({}, 1)["repo_handoff_dir"], "ai-code-slices")
         self.assertEqual(normalize_profile({"repo_handoff_dir": "custom/audit"}, 1)["repo_handoff_dir"], "custom/audit")
 
         p = normalize_profile({

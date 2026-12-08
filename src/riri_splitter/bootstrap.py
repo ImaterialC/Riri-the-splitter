@@ -7,6 +7,9 @@ import sys
 import time
 
 
+STARTUP_MESSAGE_FONT = ("Segoe UI", 12)
+
+
 # Original, locally bundled flavour text inspired by Riri's polite, meticulous
 # manner and interests. Keep this data-only: no assets, network access, or I/O.
 STARTUP_MESSAGES = (
@@ -79,7 +82,7 @@ def main() -> None:
     splash = ttk.Frame(root, padding=24)
     splash.pack(fill="both", expand=True)
     ttk.Label(splash, text="Riri Splitter", font=("Segoe UI", 14, "bold")).pack(pady=(120, 8))
-    ttk.Label(splash, text=startup_message).pack()
+    ttk.Label(splash, text=startup_message, font=STARTUP_MESSAGE_FONT, justify="center").pack()
 
     def mount_dashboard() -> None:
         try:
