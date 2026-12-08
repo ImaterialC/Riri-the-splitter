@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
-from . import repo_ledger
+from . import repo_doc_banner, repo_ledger
 from .repo_inventory import HANDOFF_MANIFEST_FILENAME, HANDOFF_MARKER_FILENAME
 from .repo_scope import (
     ROOT_POINTER_FILENAME,
@@ -184,6 +184,8 @@ class PublishResult:
     warnings: tuple[str, ...] = ()
     leftover_prev_dir: Optional[Path] = None
     exit_code: int = 0
+    injected_docs: tuple[str, ...] = ()
+    stripped_docs: tuple[str, ...] = ()
 
 
 def make_run_id(now: Optional[datetime] = None) -> str:
@@ -1782,6 +1784,150 @@ def inspect_v2_orphans_for_repo(
     return OrphanInspection("orphans_pending_recovery", entries, "absent", "Pending publication recovery required.")
 
 
+def _prepare_doc_mutations(
+    root: Path,
+    allocated_rel: str,
+    doc_banner_mode: str,
+    previous_entry: Optional[Mapping[str, Any]],
+) -> tuple[list[repo_doc_banner.DocMutationPlan], list[str], list[str]]:
+    """Plan all doc banner injections and deselection strips under locks.
+
+    Returns (plans, skipped_warnings, missing_prev_backups_to_drop).
+    """
+    norm_mode = repo_doc_banner.normalize_doc_banner_mode(doc_banner_mode)
+    requested_docs = repo_doc_banner.target_filenames_for_mode(norm_mode)
+    prev_docs: dict[str, Any] = (
+        dict(previous_entry.get("doc_injections", {}))
+        if isinstance(previous_entry, Mapping) and isinstance(previous_entry.get("doc_injections"), Mapping)
+        else {}
+    )
+    plans: list[repo_doc_banner.DocMutationPlan] = []
+    warnings: list[str] = []
+    missing_prev_backups: list[str] = []
+
+    try:
+        for rel in requested_docs:
+            plan, insp = repo_doc_banner.plan_doc_injection(
+                root,
+                rel,
+                allocated_rel,
+                previous_record=prev_docs.get(rel),
+            )
+            if plan is not None:
+                plans.append(plan)
+            elif insp.status in {"skipped_symlink", "skipped_case_variant"}:
+                warnings.append(f"{rel}: {insp.reason}")
+
+        for rel, prev_rec in sorted(prev_docs.items()):
+            if rel in requested_docs:
+                continue
+            plan, insp = repo_doc_banner.plan_doc_strip(root, rel, record=prev_rec)
+            if plan is not None:
+                plans.append(plan)
+            elif insp.status == "missing":
+                bak = str(prev_rec.get("backup_filename", ""))
+                if bak:
+                    missing_prev_backups.append(bak)
+    except repo_doc_banner.DocBannerError as exc:
+        raise PublishSafetyError(str(exc), exc.exit_code) from exc
+
+    return plans, warnings, missing_prev_backups
+
+
+def _roll_forward_pending_doc_actions(
+    root: Path,
+    pending: Mapping[str, Any],
+) -> None:
+    """Complete any remaining doc inject/strip actions during Roll-Forward-After-Swap."""
+    actions = pending.get("doc_actions", [])
+    if not isinstance(actions, list) or not actions:
+        return
+    prev_docs = pending.get("previous_doc_injections", {})
+    if not isinstance(prev_docs, Mapping):
+        prev_docs = {}
+    for act in actions:
+        if not isinstance(act, Mapping):
+            continue
+        action = str(act["action"])
+        rel = str(act["rel_path"])
+        pre_sha = str(act["pre_sha256"])
+        post_sha = str(act["post_sha256"])
+        handoff_rel = str(act["handoff_rel"])
+        bak = str(act.get("backup_filename") or "") or None
+        try:
+            insp = repo_doc_banner.inspect_doc_target(
+                root,
+                rel,
+                require_writable=True,
+                backup_filename=bak,
+            )
+        except repo_doc_banner.DocBannerError as exc:
+            raise PublishSafetyError(str(exc), exc.exit_code) from exc
+        if insp.status != "ready":
+            raise PublishSafetyError(
+                f"Cannot roll forward doc banner action for {rel}: {insp.reason or insp.status}",
+                3,
+            )
+        if insp.raw_sha256 == post_sha:
+            continue
+        if insp.raw_sha256 != pre_sha:
+            raise PublishSafetyError(
+                f"Refusing to overwrite {rel} during recovery: file changed after interrupted publish.",
+                3,
+            )
+        try:
+            if action == "inject":
+                prev_rec = prev_docs.get(rel)
+                expected_existing = (
+                    str(prev_rec["handoff_rel"])
+                    if isinstance(prev_rec, Mapping) and isinstance(prev_rec.get("handoff_rel"), str)
+                    else None
+                )
+                target_bytes, _digest12, _had_existing = repo_doc_banner.inject_banner_bytes(
+                    insp.raw_bytes,
+                    rel_path=rel,
+                    target=insp.target,
+                    handoff_rel=handoff_rel,
+                    expected_existing_handoff_rel=expected_existing,
+                    backup_filename=bak,
+                )
+            else:
+                prev_rec = prev_docs.get(rel)
+                target_bytes, _stripped = repo_doc_banner.strip_banner_bytes(
+                    insp.raw_bytes,
+                    rel_path=rel,
+                    target=insp.target,
+                    expected_handoff_rel=handoff_rel,
+                    post_inject_sha256=(
+                        str(prev_rec.get("post_inject_sha256", ""))
+                        if isinstance(prev_rec, Mapping) else None
+                    ) or None,
+                    original_sha256=(
+                        str(prev_rec.get("original_sha256", ""))
+                        if isinstance(prev_rec, Mapping) else None
+                    ) or None,
+                    backup_filename=bak,
+                )
+            if hashlib.sha256(target_bytes).hexdigest() != post_sha:
+                raise PublishSafetyError(
+                    f"Roll-forward digest mismatch while recovering {rel}; refusing to write.",
+                    3,
+                )
+            repo_doc_banner.atomic_write_doc_with_toctou_guard(
+                root,
+                rel,
+                target_bytes,
+                expected_pre_sha256=pre_sha,
+                expected_pre_size=int(act["pre_byte_size"]),
+                expected_st_mode=insp.st_mode,
+                expected_st_dev=insp.st_dev,
+                expected_st_ino=insp.st_ino,
+                retry_fn=_retry_operation,
+            )
+        except repo_doc_banner.DocBannerError as exc:
+            raise PublishSafetyError(str(exc), exc.exit_code) from exc
+
+
 def reclaim_v2_orphans(
     repository_root: Path,
     *,
@@ -1794,7 +1940,7 @@ def reclaim_v2_orphans(
     with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
         all_entries = repo_ledger.list_entries_for_repo(root, ledger_dir=ledger_dir)
         handled_dirs: set[Path] = set()
-        recovered_any = False
+        recovered_any = bool(repo_doc_banner.sweep_stale_doc_temp_files(root))
 
         for entry in all_entries:
             pending = entry.get("pending_publish")
@@ -1816,7 +1962,9 @@ def reclaim_v2_orphans(
                 new_ptr_live = _verify_pointer_matches_record(root, pending.get("root_pointer"))
 
                 if new_dir_live and new_ptr_live:
-                    # Crash happened after swap & pointer write, before ledger promote: roll forward cleanly!
+                    # Crash happened after swap & pointer write: ALWAYS roll forward remaining
+                    # pending doc injects/strips (guarded by pre-action hash), then promote ledger!
+                    _roll_forward_pending_doc_actions(root, pending)
                     promoted = dict(fresh)
                     promoted["run_id"] = pending["run_id"]
                     promoted["updated_at_utc"] = pending.get("updated_at_utc", fresh.get("updated_at_utc"))
@@ -1825,6 +1973,7 @@ def reclaim_v2_orphans(
                     promoted["split_sources"] = list(pending.get("split_sources", []))
                     promoted["mapped_sources"] = list(pending.get("mapped_sources", []))
                     promoted["root_pointer"] = pending.get("root_pointer")
+                    promoted["doc_injections"] = dict(pending.get("doc_injections", {}))
                     for key in ("full_integrity", "layout_version", "pack_manifests_included", "map_hashes", "git_head_sha", "git_ref", "git_dirty"):
                         if key in pending:
                             promoted[key] = pending[key]
@@ -1840,6 +1989,13 @@ def reclaim_v2_orphans(
                         if os.path.lexists(old_ptr_path) and _verify_pointer_matches_record(root, prev_ptr):
                             os.unlink(old_ptr_path)
                     repo_ledger.save_ledger_entry(root, handoff_rel, promoted, ledger_dir=ledger_dir)
+                    # Delete backups for any docs stripped during this rolled-forward run.
+                    for act in pending.get("doc_actions", []) or []:
+                        if isinstance(act, Mapping) and act.get("action") == "strip" and act.get("backup_filename"):
+                            try:
+                                repo_ledger.delete_doc_backup(root, str(act["backup_filename"]), ledger_dir=ledger_dir)
+                            except (OSError, repo_ledger.LedgerError):
+                                pass
                     if prev_dir is not None and os.path.lexists(prev_dir):
                         _remove_unverified_stage_tree(prev_dir)
                         handled_dirs.add(prev_dir)
@@ -1848,7 +2004,8 @@ def reclaim_v2_orphans(
                         handled_dirs.add(stage_dir)
                     recovered_any = True
                 else:
-                    # Crash happened before swap (or mid-swap before pointer update): roll back cleanly!
+                    # Crash happened before swap (or mid-swap before pointer update): zero repo docs
+                    # were touched; roll back standard targets and unlink aborted first-run .bak files.
                     if new_dir_live and prev_dir is not None and os.path.lexists(prev_dir):
                         _remove_unverified_stage_tree(destination)
                     if not os.path.lexists(destination) and prev_dir is not None and os.path.lexists(prev_dir):
@@ -1857,6 +2014,12 @@ def reclaim_v2_orphans(
                     if stage_dir is not None and os.path.lexists(stage_dir):
                         _remove_unverified_stage_tree(stage_dir)
                         handled_dirs.add(stage_dir)
+                    for act in pending.get("doc_actions", []) or []:
+                        if isinstance(act, Mapping) and act.get("created_new_backup") and act.get("backup_filename"):
+                            try:
+                                repo_ledger.delete_doc_backup(root, str(act["backup_filename"]), ledger_dir=ledger_dir)
+                            except (OSError, repo_ledger.LedgerError):
+                                pass
                     # Remove newly reserved empty pointer/dir if this was a brand-new allocation.
                     if fresh.get("run_id") is None:
                         if pending.get("allocated_new_dir") and os.path.isdir(destination):
@@ -1926,6 +2089,8 @@ def publish_v2_handoff(
     ledger_dir: Optional[Path] = None,
     lock_timeout: float = 5.0,
     fault_hook: Optional[Callable[[str], None]] = None,
+    doc_banner_mode: str = "off",
+    doc_context: Optional[dict[str, Any]] = None,
 ) -> PublishResult:
     """Two-phase transactional publish for v2.0 Repository Mode (AI-Only or Full Integrity)."""
     _validate_run_id(run_id)
@@ -1967,7 +2132,19 @@ def publish_v2_handoff(
             created_parents: list[Path] = []
             stage_created = False
             preserve_stage = False
+            created_new_backups: list[str] = []
             try:
+                previous_entry = resolved.existing_entry
+                doc_plans, doc_warnings, missing_prev_backups = _prepare_doc_mutations(
+                    root, allocated_rel, doc_banner_mode, previous_entry,
+                )
+                planned_injected_docs = tuple(p.rel_path for p in doc_plans if p.action == "inject")
+                planned_stripped_docs = tuple(p.rel_path for p in doc_plans if p.action == "strip")
+                if doc_context is not None:
+                    doc_context["injected_docs"] = planned_injected_docs
+                    doc_context["stripped_docs"] = planned_stripped_docs
+                    doc_context["doc_warnings"] = tuple(doc_warnings)
+
                 os.mkdir(stage_dir)
                 stage_created = True
                 if full_integrity:
@@ -2020,6 +2197,94 @@ def publish_v2_handoff(
 
                 previous_entry = resolved.existing_entry
                 previous_ptr_record = previous_entry.get("root_pointer") if previous_entry else None
+                previous_doc_injections: dict[str, dict[str, Any]] = (
+                    dict(previous_entry.get("doc_injections", {}))
+                    if isinstance(previous_entry, Mapping) and isinstance(previous_entry.get("doc_injections"), Mapping)
+                    else {}
+                )
+                previous_pointer_bytes: Optional[bytes] = None
+                if isinstance(previous_ptr_record, Mapping):
+                    prev_ptr_path = root / str(previous_ptr_record["rel_path"])
+                    if os.path.lexists(prev_ptr_path):
+                        try:
+                            previous_pointer_bytes = _read_raw_bounded(prev_ptr_path, repo_doc_banner.MAX_DOC_BYTES)
+                        except (OSError, PublishError):
+                            previous_pointer_bytes = None
+
+                # Pre-Phase 1: Persist initial .bak snapshots ONLY when previous_entry does not
+                # already carry an active doc_injections record matching an intact .bak file.
+                new_doc_injections: dict[str, dict[str, Any]] = {}
+                pending_doc_actions: list[dict[str, Any]] = []
+                backups_dir = repo_ledger.resolve_backup_dir(root, ledger_dir=ledger_dir, create=False)
+                for plan_item in doc_plans:
+                    prev_rec = previous_doc_injections.get(plan_item.rel_path)
+                    if plan_item.action == "inject":
+                        reuse_existing_bak = False
+                        if isinstance(prev_rec, Mapping) and isinstance(prev_rec.get("backup_filename"), str):
+                            existing_bak_path = backups_dir / prev_rec["backup_filename"]
+                            if os.path.lexists(existing_bak_path):
+                                try:
+                                    binfo = os.lstat(existing_bak_path)
+                                    reuse_existing_bak = (
+                                        not _is_reparse(existing_bak_path, binfo)
+                                        and stat.S_ISREG(binfo.st_mode)
+                                        and getattr(binfo, "st_nlink", 1) <= 1
+                                    )
+                                except OSError:
+                                    reuse_existing_bak = False
+                        if reuse_existing_bak and isinstance(prev_rec, Mapping):
+                            backup_filename = str(prev_rec["backup_filename"])
+                            original_sha256 = str(prev_rec["original_sha256"])
+                            original_byte_size = int(prev_rec["original_byte_size"])
+                            created_new = False
+                        else:
+                            backup_filename = repo_ledger.write_doc_backup(
+                                root, allocated_rel, plan_item.rel_path, plan_item.pre_bytes, ledger_dir=ledger_dir,
+                            )
+                            created_new_backups.append(backup_filename)
+                            original_sha256 = plan_item.pre_sha256
+                            original_byte_size = plan_item.pre_byte_size
+                            created_new = True
+                        new_doc_injections[plan_item.rel_path] = {
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": allocated_rel,
+                            "banner_sha256": plan_item.banner_sha256,
+                            "original_sha256": original_sha256,
+                            "original_byte_size": original_byte_size,
+                            "post_inject_sha256": plan_item.post_sha256,
+                            "post_inject_byte_size": plan_item.post_byte_size,
+                            "backup_filename": backup_filename,
+                        }
+                        pending_doc_actions.append({
+                            "action": "inject",
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": allocated_rel,
+                            "pre_sha256": plan_item.pre_sha256,
+                            "pre_byte_size": plan_item.pre_byte_size,
+                            "post_sha256": plan_item.post_sha256,
+                            "post_byte_size": plan_item.post_byte_size,
+                            "banner_sha256": plan_item.banner_sha256,
+                            "backup_filename": backup_filename,
+                            "created_new_backup": created_new,
+                        })
+                    else:
+                        strip_bak = str(prev_rec.get("backup_filename", "")) if isinstance(prev_rec, Mapping) else ""
+                        pending_doc_actions.append({
+                            "action": "strip",
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": plan_item.handoff_rel,
+                            "pre_sha256": plan_item.pre_sha256,
+                            "pre_byte_size": plan_item.pre_byte_size,
+                            "post_sha256": plan_item.post_sha256,
+                            "post_byte_size": plan_item.post_byte_size,
+                            "banner_sha256": plan_item.banner_sha256,
+                            "backup_filename": strip_bak,
+                            "created_new_backup": False,
+                        })
+
                 repo_key = repo_ledger.canonical_repo_key(root)
                 now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 pending_payload: dict[str, Any] = {
@@ -2035,6 +2300,9 @@ def publish_v2_handoff(
                     "mapped_sources": list(stage_meta["mapped_sources"]),
                     "root_pointer": new_ptr_record,
                     "previous_root_pointer": previous_ptr_record,
+                    "doc_injections": new_doc_injections,
+                    "previous_doc_injections": previous_doc_injections,
+                    "doc_actions": pending_doc_actions,
                     "allocated_new_dir": bool(reserved_dir_path is not None),
                     "allocated_new_ptr": bool(reserved_ptr_path is not None),
                     "full_integrity": bool(full_integrity),
@@ -2062,6 +2330,7 @@ def publish_v2_handoff(
                     "split_sources": list(previous_entry.get("split_sources", [])) if previous_entry else [],
                     "mapped_sources": list(previous_entry.get("mapped_sources", [])) if previous_entry else [],
                     "root_pointer": previous_ptr_record,
+                    "doc_injections": previous_doc_injections,
                     "full_integrity": bool(previous_entry.get("full_integrity", False)) if previous_entry else bool(full_integrity),
                     "layout_version": int(previous_entry.get("layout_version", stage_meta.get("layout_version", 3))) if previous_entry else int(stage_meta.get("layout_version", 3)),
                     "pack_manifests_included": bool(previous_entry.get("pack_manifests_included", False)) if previous_entry else bool(stage_meta.get("pack_manifests_included", False)),
@@ -2132,6 +2401,84 @@ def publish_v2_handoff(
                 if fault_hook is not None:
                     fault_hook("after_swap")
 
+                # Phase 2b: Apply doc banner injections/strips with TOCTOU guard and in-process unwind.
+                applied_docs: list[repo_doc_banner.DocMutationPlan] = []
+                for idx, plan_item in enumerate(doc_plans):
+                    if idx == 0 and fault_hook is not None:
+                        fault_hook("before_doc_inject")
+                    elif idx > 0 and fault_hook is not None:
+                        fault_hook("between_docs")
+                    try:
+                        repo_doc_banner.atomic_write_doc_with_toctou_guard(
+                            root,
+                            plan_item.rel_path,
+                            plan_item.post_bytes,
+                            expected_pre_sha256=plan_item.pre_sha256,
+                            expected_pre_size=plan_item.pre_byte_size,
+                            expected_st_mode=plan_item.st_mode,
+                            expected_st_dev=plan_item.st_dev,
+                            expected_st_ino=plan_item.st_ino,
+                            retry_fn=_retry_operation,
+                        )
+                        applied_docs.append(plan_item)
+                    except (OSError, repo_doc_banner.DocBannerError) as doc_exc:
+                        # Clean in-process unwind using exact pre-run in-memory bytes; if unwinding
+                        # fails, preserve pending_publish + prev_dir untouched for --recover-orphans.
+                        unwind_ok = True
+                        for rev in reversed(applied_docs):
+                            try:
+                                repo_doc_banner.atomic_write_doc_with_toctou_guard(
+                                    root,
+                                    rev.rel_path,
+                                    rev.pre_bytes,
+                                    expected_pre_sha256=rev.post_sha256,
+                                    expected_pre_size=rev.post_byte_size,
+                                    expected_st_mode=rev.st_mode,
+                                    retry_fn=_retry_operation,
+                                )
+                            except Exception:
+                                unwind_ok = False
+                        if unwind_ok:
+                            try:
+                                if allocated_ptr is not None and (
+                                    previous_ptr_record is None
+                                    or str(previous_ptr_record["rel_path"]) != allocated_ptr
+                                ):
+                                    p_new = root / allocated_ptr
+                                    if os.path.lexists(p_new):
+                                        os.unlink(p_new)
+                                if previous_ptr_record is not None and previous_pointer_bytes is not None:
+                                    _write_pointer_atomic(
+                                        root, str(previous_ptr_record["rel_path"]), previous_pointer_bytes, run_id,
+                                    )
+                                if os.path.lexists(prev_dir):
+                                    if os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                        _retry_operation(lambda: os.rename(destination, stage_dir))
+                                        stage_created = True
+                                    if not os.path.lexists(destination):
+                                        _retry_operation(lambda: os.rename(prev_dir, destination))
+                                elif os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                    _retry_operation(lambda: os.rename(destination, stage_dir))
+                                    stage_created = True
+                                # Clean up newly created backups and clear pending_publish.
+                                for bak_name in created_new_backups:
+                                    try:
+                                        repo_ledger.delete_doc_backup(root, bak_name, ledger_dir=ledger_dir)
+                                    except (OSError, repo_ledger.LedgerError):
+                                        pass
+                                if previous_entry is None:
+                                    repo_ledger.delete_ledger_entry(root, allocated_rel, ledger_dir=ledger_dir)
+                                else:
+                                    restored_ledger = dict(previous_entry)
+                                    restored_ledger["pending_publish"] = None
+                                    repo_ledger.save_ledger_entry(root, allocated_rel, restored_ledger, ledger_dir=ledger_dir)
+                            except Exception:
+                                preserve_stage = True
+                        else:
+                            preserve_stage = True
+                        exit_code = doc_exc.exit_code if isinstance(doc_exc, repo_doc_banner.DocBannerError) else 2
+                        raise PublishSafetyError(str(doc_exc), exit_code) from doc_exc
+
                 # Phase 3: Promote pending_publish -> active in external ledger.
                 active_record = dict(ledger_record)
                 active_record["run_id"] = run_id
@@ -2140,6 +2487,7 @@ def publish_v2_handoff(
                 active_record["split_sources"] = list(pending_payload["split_sources"])
                 active_record["mapped_sources"] = list(pending_payload["mapped_sources"])
                 active_record["root_pointer"] = new_ptr_record
+                active_record["doc_injections"] = new_doc_injections
                 active_record["full_integrity"] = bool(full_integrity)
                 active_record["layout_version"] = int(pending_payload.get("layout_version", 3))
                 active_record["pack_manifests_included"] = bool(pending_payload["pack_manifests_included"])
@@ -2151,8 +2499,21 @@ def publish_v2_handoff(
                 active_record["pending_clean"] = False
                 repo_ledger.save_ledger_entry(root, allocated_rel, active_record, ledger_dir=ledger_dir)
 
+                # Delete backups for any docs stripped/removed in this run AFTER ledger promotion.
+                for act in pending_doc_actions:
+                    if act["action"] == "strip" and act.get("backup_filename"):
+                        try:
+                            repo_ledger.delete_doc_backup(root, str(act["backup_filename"]), ledger_dir=ledger_dir)
+                        except (OSError, repo_ledger.LedgerError):
+                            pass
+                for bak_name in missing_prev_backups:
+                    try:
+                        repo_ledger.delete_doc_backup(root, bak_name, ledger_dir=ledger_dir)
+                    except (OSError, repo_ledger.LedgerError):
+                        pass
+
                 # Phase 4: Remove previous backup directory.
-                warnings: list[str] = []
+                warnings: list[str] = list(doc_warnings)
                 leftover: Optional[Path] = None
                 if os.path.lexists(prev_dir):
                     try:
@@ -2160,7 +2521,15 @@ def publish_v2_handoff(
                     except PublishError:
                         warnings.append("Previous handoff could not be safely deleted; backup preserved")
                         leftover = prev_dir
-                return PublishResult(destination, run_id, tuple(warnings), leftover, 0)
+                return PublishResult(
+                    destination,
+                    run_id,
+                    tuple(warnings),
+                    leftover,
+                    0,
+                    injected_docs=planned_injected_docs,
+                    stripped_docs=planned_stripped_docs,
+                )
             except BaseException:
                 if reserved_dir_path is not None and os.path.isdir(reserved_dir_path):
                     try:

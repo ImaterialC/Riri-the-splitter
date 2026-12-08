@@ -34,6 +34,9 @@ TOOL_ID = "riri_splitter"
 MAX_LEDGER_BYTES = 32 * 1024 * 1024
 FILE_CHUNK_BYTES = 64 * 1024
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
+_BACKUP_FILENAME_RE = re.compile(r"^[0-9a-f]{32}_(README|AGENTS)\.md\.bak$")
+_ALLOWED_DOC_TARGETS = {"README.md": "readme", "AGENTS.md": "agents"}
 _RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$")
 
 _LOCK_GUARD = threading.Lock()
@@ -296,6 +299,108 @@ def _ledger_lock_path(ledger_dir: Path, repo_key: str, handoff_rel: str) -> Path
     return ledger_dir / f"{_ledger_id(repo_key, handoff_rel)}.lock"
 
 
+def resolve_backup_dir(
+    repository_root: Optional[PathLike] = None,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+    create: bool = False,
+) -> Path:
+    """Resolve and validate <ledger_dir>/backups/ with 0o700 POSIX permissions."""
+    base_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=create)
+    backups_dir = base_dir / "backups"
+    _assert_no_reparse_points(backups_dir, require_exists=False)
+    if repository_root is not None and _is_within(backups_dir, Path(repository_root)):
+        raise LedgerSafetyError("External backup directory must be strictly outside repository_root.")
+    if create:
+        if not os.path.lexists(backups_dir):
+            try:
+                os.mkdir(backups_dir, 0o700)
+            except FileExistsError:
+                pass
+        _assert_no_reparse_points(backups_dir, require_exists=True)
+        _ensure_posix_mode(backups_dir, 0o700)
+    if os.path.lexists(backups_dir):
+        _assert_no_reparse_points(backups_dir, require_exists=True)
+        info = os.lstat(backups_dir)
+        if _is_reparse(backups_dir, info) or not stat.S_ISDIR(info.st_mode):
+            raise LedgerSafetyError("External backup directory is not a safe non-reparse directory.")
+        if os.name != "nt":
+            getuid = getattr(os, "getuid", None)
+            if callable(getuid) and info.st_uid != getuid():
+                raise LedgerSafetyError("External backup directory is not owned by the current user.")
+            if create:
+                _ensure_posix_mode(backups_dir, 0o700)
+    return Path(os.path.realpath(os.fspath(backups_dir))) if os.path.lexists(backups_dir) else backups_dir
+
+
+def backup_filename_for(repository_root: PathLike, handoff_rel: str, doc_rel: str) -> str:
+    """Return canonical basename <ledger_id>_<filename>.bak for README.md / AGENTS.md."""
+    if doc_rel not in _ALLOWED_DOC_TARGETS:
+        raise LedgerSafetyError(f"Unsupported doc backup target: {doc_rel!r}")
+    repo_key = canonical_repo_key(repository_root)
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    return f"{_ledger_id(repo_key, norm_rel)}_{doc_rel}.bak"
+
+
+def write_doc_backup(
+    repository_root: PathLike,
+    handoff_rel: str,
+    doc_rel: str,
+    payload: bytes,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> str:
+    """Atomically persist a 0600 pre-injection backup in <ledger_dir>/backups/."""
+    filename = backup_filename_for(repository_root, handoff_rel, doc_rel)
+    backups_dir = resolve_backup_dir(repository_root, ledger_dir=ledger_dir, create=True)
+    target = backups_dir / filename
+    if os.path.lexists(target):
+        _assert_no_reparse_points(target, require_exists=True)
+        info = os.lstat(target)
+        if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+            raise LedgerSafetyError("Existing doc backup file is unsafe, hardlinked, or a reparse point.")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(backups_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _ensure_posix_mode(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        _ensure_posix_mode(target, 0o600)
+        return filename
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def delete_doc_backup(
+    repository_root: PathLike,
+    backup_filename: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> bool:
+    """Safely delete a validated .bak file from <ledger_dir>/backups/."""
+    if not isinstance(backup_filename, str) or _BACKUP_FILENAME_RE.fullmatch(backup_filename) is None:
+        raise LedgerSafetyError(f"Invalid doc backup filename: {backup_filename!r}")
+    backups_dir = resolve_backup_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    if not os.path.lexists(backups_dir):
+        return False
+    target = backups_dir / backup_filename
+    if not os.path.lexists(target):
+        return False
+    _assert_no_reparse_points(target, require_exists=True)
+    info = os.lstat(target)
+    if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+        raise LedgerSafetyError("Refusing to delete unsafe or hardlinked doc backup file.")
+    os.unlink(target)
+    return True
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -455,6 +560,114 @@ def _validate_root_pointer(raw_pointer: Any, *, label: str = "root_pointer") -> 
     return {"rel_path": rel, "sha256": sha, "byte_size": size}
 
 
+def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") -> dict[str, dict[str, Any]]:
+    if raw_docs is None:
+        return {}
+    if not isinstance(raw_docs, Mapping):
+        raise LedgerSafetyError(f"{label} must be an object.")
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_key, record in raw_docs.items():
+        if not isinstance(raw_key, str) or raw_key not in _ALLOWED_DOC_TARGETS:
+            raise LedgerSafetyError(f"{label} key must be 'README.md' or 'AGENTS.md', got {raw_key!r}.")
+        if not isinstance(record, Mapping):
+            raise LedgerSafetyError(f"{label}[{raw_key}] must be an object.")
+        rel_path = record.get("rel_path")
+        if rel_path != raw_key:
+            raise LedgerSafetyError(f"{label}[{raw_key}].rel_path must match its key.")
+        target = record.get("target")
+        if target != _ALLOWED_DOC_TARGETS[raw_key]:
+            raise LedgerSafetyError(f"{label}[{raw_key}].target is invalid: {target!r}.")
+        h_rel = normalize_handoff_rel(record.get("handoff_rel"))
+        banner_sha = record.get("banner_sha256")
+        if not isinstance(banner_sha, str) or _HEX12_RE.fullmatch(banner_sha) is None:
+            raise LedgerSafetyError(f"{label}[{raw_key}].banner_sha256 is invalid.")
+        orig_sha = record.get("original_sha256")
+        post_sha = record.get("post_inject_sha256")
+        if not isinstance(orig_sha, str) or _HEX64_RE.fullmatch(orig_sha) is None:
+            raise LedgerSafetyError(f"{label}[{raw_key}].original_sha256 is invalid.")
+        if not isinstance(post_sha, str) or _HEX64_RE.fullmatch(post_sha) is None:
+            raise LedgerSafetyError(f"{label}[{raw_key}].post_inject_sha256 is invalid.")
+        orig_size = record.get("original_byte_size")
+        post_size = record.get("post_inject_byte_size")
+        if isinstance(orig_size, bool) or not isinstance(orig_size, int) or orig_size < 0:
+            raise LedgerSafetyError(f"{label}[{raw_key}].original_byte_size is invalid.")
+        if isinstance(post_size, bool) or not isinstance(post_size, int) or post_size < 0:
+            raise LedgerSafetyError(f"{label}[{raw_key}].post_inject_byte_size is invalid.")
+        bak = record.get("backup_filename")
+        if not isinstance(bak, str) or _BACKUP_FILENAME_RE.fullmatch(bak) is None:
+            raise LedgerSafetyError(f"{label}[{raw_key}].backup_filename is invalid.")
+        normalized[raw_key] = {
+            "rel_path": raw_key,
+            "target": target,
+            "handoff_rel": h_rel,
+            "banner_sha256": banner_sha,
+            "original_sha256": orig_sha,
+            "original_byte_size": orig_size,
+            "post_inject_sha256": post_sha,
+            "post_inject_byte_size": post_size,
+            "backup_filename": bak,
+        }
+    return normalized
+
+
+def _validate_pending_doc_actions(raw_actions: Any, *, label: str = "pending_publish.doc_actions") -> list[dict[str, Any]]:
+    if raw_actions is None:
+        return []
+    if not isinstance(raw_actions, list):
+        raise LedgerSafetyError(f"{label} must be a list.")
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            raise LedgerSafetyError(f"{label} entry must be an object.")
+        action = item.get("action")
+        if action not in {"inject", "strip"}:
+            raise LedgerSafetyError(f"{label}.action must be 'inject' or 'strip'.")
+        rel_path = item.get("rel_path")
+        if not isinstance(rel_path, str) or rel_path not in _ALLOWED_DOC_TARGETS:
+            raise LedgerSafetyError(f"{label}.rel_path must be 'README.md' or 'AGENTS.md'.")
+        if rel_path in seen:
+            raise LedgerSafetyError(f"{label} contains duplicate rel_path: {rel_path}")
+        seen.add(rel_path)
+        target = item.get("target")
+        if target != _ALLOWED_DOC_TARGETS[rel_path]:
+            raise LedgerSafetyError(f"{label}.target does not match rel_path.")
+        h_rel = normalize_handoff_rel(item.get("handoff_rel"))
+        pre_sha = item.get("pre_sha256")
+        post_sha = item.get("post_sha256")
+        if not isinstance(pre_sha, str) or _HEX64_RE.fullmatch(pre_sha) is None:
+            raise LedgerSafetyError(f"{label}.pre_sha256 is invalid.")
+        if not isinstance(post_sha, str) or _HEX64_RE.fullmatch(post_sha) is None:
+            raise LedgerSafetyError(f"{label}.post_sha256 is invalid.")
+        pre_size = item.get("pre_byte_size")
+        post_size = item.get("post_byte_size")
+        if isinstance(pre_size, bool) or not isinstance(pre_size, int) or pre_size < 0:
+            raise LedgerSafetyError(f"{label}.pre_byte_size is invalid.")
+        if isinstance(post_size, bool) or not isinstance(post_size, int) or post_size < 0:
+            raise LedgerSafetyError(f"{label}.post_byte_size is invalid.")
+        banner_sha = item.get("banner_sha256")
+        if not isinstance(banner_sha, str) or _HEX12_RE.fullmatch(banner_sha) is None:
+            raise LedgerSafetyError(f"{label}.banner_sha256 is invalid.")
+        bak = item.get("backup_filename")
+        if bak is not None and bak != "":
+            if not isinstance(bak, str) or _BACKUP_FILENAME_RE.fullmatch(bak) is None:
+                raise LedgerSafetyError(f"{label}.backup_filename is invalid.")
+        normalized.append({
+            "action": action,
+            "rel_path": rel_path,
+            "target": target,
+            "handoff_rel": h_rel,
+            "pre_sha256": pre_sha,
+            "pre_byte_size": pre_size,
+            "post_sha256": post_sha,
+            "post_byte_size": post_size,
+            "banner_sha256": banner_sha,
+            "backup_filename": str(bak or ""),
+            "created_new_backup": bool(item.get("created_new_backup", False)),
+        })
+    return normalized
+
+
 def validate_ledger_entry(entry: Any) -> dict[str, Any]:
     """Validate strict v2 ledger schema, digests, and path containment rules."""
     if not isinstance(entry, Mapping):
@@ -476,6 +689,7 @@ def validate_ledger_entry(entry: Any) -> dict[str, Any]:
     owned_dirs = _validate_owned_dirs(entry.get("owned_dirs", []))
     owned_artifacts = _validate_artifact_map(entry.get("owned_artifacts", {}), label="owned_artifacts")
     root_pointer = _validate_root_pointer(entry.get("root_pointer"))
+    doc_injections = _validate_doc_injections(entry.get("doc_injections"), label="doc_injections")
 
     split_sources = entry.get("split_sources", [])
     mapped_sources = entry.get("mapped_sources", [])
@@ -502,6 +716,9 @@ def validate_ledger_entry(entry: Any) -> dict[str, Any]:
         _validate_artifact_map(pending.get("owned_artifacts", {}), label="pending_publish.owned_artifacts")
         _validate_root_pointer(pending.get("root_pointer"), label="pending_publish.root_pointer")
         _validate_root_pointer(pending.get("previous_root_pointer"), label="pending_publish.previous_root_pointer")
+        _validate_doc_injections(pending.get("doc_injections"), label="pending_publish.doc_injections")
+        _validate_doc_injections(pending.get("previous_doc_injections"), label="pending_publish.previous_doc_injections")
+        _validate_pending_doc_actions(pending.get("doc_actions"), label="pending_publish.doc_actions")
 
     layout_version = entry.get("layout_version")
     if layout_version is not None and (type(layout_version) is not int or layout_version not in {2, 3, 4}):
@@ -513,6 +730,7 @@ def validate_ledger_entry(entry: Any) -> dict[str, Any]:
     result["owned_dirs"] = owned_dirs
     result["owned_artifacts"] = owned_artifacts
     result["root_pointer"] = root_pointer
+    result["doc_injections"] = doc_injections
     result["pending_clean"] = bool(entry.get("pending_clean", False))
     return result
 
@@ -856,8 +1074,32 @@ def inspect_handoff_against_ledger(
 
     handoff_exists = os.path.lexists(destination)
     pointer_exists = bool(pointer_path is not None and os.path.lexists(pointer_path))
+    has_doc_injections = bool(validated.get("doc_injections"))
 
     if not handoff_exists and not pointer_exists:
+        if has_doc_injections:
+            if allow_pending_clean:
+                return LedgerInspection(
+                    "owned_clean",
+                    destination,
+                    norm_rel,
+                    "",
+                    (),
+                    remaining_handoff_exists=False,
+                    remaining_pointer_path=None,
+                    owned_artifacts=validated["owned_artifacts"],
+                )
+            doc_names = tuple(sorted(validated["doc_injections"]))
+            return LedgerInspection(
+                "modified_or_extra",
+                destination,
+                norm_rel,
+                f"Handoff directory is missing while injected doc banners remain ({', '.join(doc_names)}).",
+                doc_names,
+                remaining_handoff_exists=False,
+                remaining_pointer_path=None,
+                owned_artifacts=validated["owned_artifacts"],
+            )
         return LedgerInspection("absent", destination, norm_rel, "Handoff and pointer are absent.")
 
     offending: list[str] = []
@@ -1056,7 +1298,9 @@ __all__ = [
     "LedgerSafetyError",
     "MAX_LEDGER_BYTES",
     "SCHEMA_VERSION",
+    "backup_filename_for",
     "canonical_repo_key",
+    "delete_doc_backup",
     "delete_ledger_entry",
     "find_ledger_for_handoff_path",
     "find_reusable_sibling_entry",
@@ -1067,8 +1311,10 @@ __all__ = [
     "list_owned_paths_for_repo",
     "load_ledger_entry",
     "normalize_handoff_rel",
+    "resolve_backup_dir",
     "resolve_ledger_dir",
     "save_ledger_entry",
     "validate_ledger_entry",
     "validate_safe_relpath",
+    "write_doc_backup",
 ]

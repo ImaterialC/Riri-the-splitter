@@ -58,6 +58,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
 
         self.assertNotIn("engine", imported)
         self.assertNotIn("estimator", imported)
+        self.assertNotIn("repo_doc_banner", imported)
         self.assertIn("extensions", imported)
 
     def test_missing_profile_store_is_first_run_and_writable(self) -> None:
