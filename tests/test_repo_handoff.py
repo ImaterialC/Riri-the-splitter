@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from riri_splitter import engine, repo_handoff, repo_publish, repo_scope
+from riri_splitter import engine, repo_handoff, repo_ledger, repo_publish, repo_scope
 
 
 class RepositoryHandoffTestSupport(unittest.TestCase):
@@ -1762,6 +1762,75 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             self.assertTrue(handoff.is_dir())
             self.assertTrue((handoff / "README.md").is_file())
             self.assertTrue(ptr.is_file())
+
+    def test_v2_clean_full_integrity_mid_clean_resume_and_ai_only_lock_order(self) -> None:
+        """Full Integrity clean persists pending_clean for mid-clean retry; AI-Only clean acquires _publish_lock before ledger_lock."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            ledger_dir = base / "ledgers"
+
+            # 1. Full Integrity mid-clean resume after folder removal but pointer removal failure.
+            fi_root = self._make_repo(base / "fi_repo")
+            (fi_root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.object(repo_ledger, "_default_ledger_base", return_value=ledger_dir):
+                c_gen, out_gen = self._run(
+                    "split", fi_root, "--repo-mode", "--include-untracked", "--full-integrity",
+                )
+                self.assertEqual(c_gen, 0, out_gen)
+                handoff = fi_root / "ai-audit"
+                ptr = fi_root / "README_riri.md"
+                self.assertTrue(handoff.is_dir())
+                self.assertTrue(ptr.is_file())
+
+                with mock.patch.object(
+                    repo_handoff, "_delete_regular_file_checked", side_effect=OSError("simulated pointer failure"),
+                ):
+                    c_fail, _out_fail = self._run("clean", handoff, "--yes")
+                self.assertEqual(c_fail, 2)
+                self.assertFalse(handoff.exists())
+                self.assertTrue(ptr.is_file())
+                entry = repo_ledger.load_ledger_entry(fi_root, "ai-audit", ledger_dir=ledger_dir)
+                self.assertIsNotNone(entry)
+                self.assertTrue(entry["pending_clean"])
+
+                # Retry clean resumes cleanly and removes the remaining pointer + ledger entry.
+                c_resume, out_resume = self._run("clean", handoff, "--yes")
+                self.assertEqual(c_resume, 0, out_resume)
+                self.assertFalse(ptr.exists())
+                self.assertIsNone(repo_ledger.load_ledger_entry(fi_root, "ai-audit", ledger_dir=ledger_dir))
+
+            # 2. AI-Only clean acquires _publish_lock before ledger_lock (matching publish_v2_handoff).
+            ai_root = self._make_repo(base / "ai_repo")
+            (ai_root / "app.py").write_text("y = 2\n", encoding="utf-8")
+            with mock.patch.object(repo_ledger, "_default_ledger_base", return_value=ledger_dir):
+                c_ai, out_ai = self._run("split", ai_root, "--repo-mode", "--include-untracked")
+                self.assertEqual(c_ai, 0, out_ai)
+
+                order: list[str] = []
+                orig_pub_lock = repo_publish._publish_lock
+                orig_led_lock = repo_ledger.ledger_lock
+
+                @contextlib.contextmanager
+                def tracked_pub_lock(*a, **kw):
+                    order.append("enter_publish")
+                    with orig_pub_lock(*a, **kw):
+                        yield
+                    order.append("exit_publish")
+
+                @contextlib.contextmanager
+                def tracked_led_lock(*a, **kw):
+                    order.append("enter_ledger")
+                    with orig_led_lock(*a, **kw):
+                        yield
+                    order.append("exit_ledger")
+
+                with mock.patch.object(repo_publish, "_publish_lock", side_effect=tracked_pub_lock):
+                    with mock.patch.object(repo_ledger, "ledger_lock", side_effect=tracked_led_lock):
+                        c_ai_clean = repo_handoff.clean_repository_handoff(
+                            ai_root / "ai-audit", yes=True, ledger_dir=ledger_dir,
+                        )
+                self.assertEqual(c_ai_clean, 0)
+                self.assertEqual(order, ["enter_publish", "enter_ledger", "exit_ledger", "exit_publish"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ only by engine.split_one(); this module never rewrites or patches pack artifacts
 from __future__ import annotations
 
 import codecs
+import contextlib
 import errno
 import hashlib
 import json
@@ -2896,39 +2897,69 @@ def clean_repository_handoff(
 
                 found_ledger = repo_ledger.find_ledger_for_handoff_path(folder, ledger_dir=ledger_dir)
                 ptr_to_remove: Optional[Path] = None
-                if found_ledger is not None:
-                    repo_root, handoff_rel, entry = found_ledger
-                    l_insp = repo_ledger.inspect_handoff_against_ledger(
-                        repo_root, handoff_rel, entry, include_pointer=True, allow_pending_clean=True,
-                    )
-                    if l_insp.status == "modified_or_extra":
-                        print(f"[ERROR] Refusing to clean modified handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
-                        return 3
-                    if l_insp.status != "owned_clean":
-                        print(f"[ERROR] Refusing to clean unsafe handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
-                        return 2
-                    ptr_to_remove = l_insp.remaining_pointer_path
+                with contextlib.ExitStack() as stack:
+                    ledger_entry: Optional[dict[str, Any]] = None
+                    if found_ledger is not None:
+                        repo_root, handoff_rel, _entry = found_ledger
+                        stack.enter_context(repo_ledger.ledger_lock(repo_root, handoff_rel, ledger_dir=ledger_dir))
+                        ledger_entry = repo_ledger.load_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+                        if ledger_entry is not None:
+                            l_insp = repo_ledger.inspect_handoff_against_ledger(
+                                repo_root, handoff_rel, ledger_entry, include_pointer=True, allow_pending_clean=True,
+                            )
+                            if l_insp.status == "modified_or_extra":
+                                print(f"[ERROR] Refusing to clean modified handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
+                                return 3
+                            if l_insp.status != "owned_clean":
+                                print(f"[ERROR] Refusing to clean unsafe handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
+                                return 2
+                            ptr_to_remove = l_insp.remaining_pointer_path
 
-                if not yes:
-                    prompt = (
-                        "Move this verified Repository Mode handoff to the OS Recycle Bin? "
-                        if recycle_bin else
-                        "Permanently delete this verified Repository Mode handoff? "
-                    )
-                    if input(prompt + "Type DELETE to confirm: ").strip() != "DELETE":
-                        print("[CANCEL] No files deleted.")
-                        return 0
-                if recycle_bin:
-                    repo_publish.recycle_owned_tree_to_trash(folder)
-                    if ptr_to_remove is not None and os.path.lexists(ptr_to_remove):
-                        _recycle_path_strict(ptr_to_remove)
-                else:
-                    repo_publish._remove_owned_tree(folder, verify_clean=True)
-                    if ptr_to_remove is not None and os.path.lexists(ptr_to_remove):
-                        _delete_regular_file_checked(ptr_to_remove)
-                if found_ledger is not None:
-                    repo_root, handoff_rel, _entry = found_ledger
-                    repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+                    if not yes:
+                        prompt = (
+                            "Move this verified Repository Mode handoff to the OS Recycle Bin? "
+                            if recycle_bin else
+                            "Permanently delete this verified Repository Mode handoff? "
+                        )
+                        if input(prompt + "Type DELETE to confirm: ").strip() != "DELETE":
+                            print("[CANCEL] No files deleted.")
+                            return 0
+
+                    clean_entry: Optional[dict[str, Any]] = None
+                    if found_ledger is not None and ledger_entry is not None:
+                        repo_root, handoff_rel, _entry = found_ledger
+                        # Record pending_clean before destructive steps so mid-Clean failures recover cleanly.
+                        clean_entry = dict(ledger_entry)
+                        clean_entry["pending_clean"] = True
+                        repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
+
+                    removed_any = False
+                    try:
+                        if recycle_bin:
+                            repo_publish.recycle_owned_tree_to_trash(folder)
+                            removed_any = True
+                            if ptr_to_remove is not None and os.path.lexists(ptr_to_remove):
+                                _recycle_path_strict(ptr_to_remove)
+                        else:
+                            repo_publish._remove_owned_tree(folder, verify_clean=True)
+                            removed_any = True
+                            if ptr_to_remove is not None and os.path.lexists(ptr_to_remove):
+                                _delete_regular_file_checked(ptr_to_remove)
+                    except Exception:
+                        if (
+                            not removed_any
+                            and found_ledger is not None
+                            and ledger_entry is not None
+                            and clean_entry is not None
+                        ):
+                            repo_root, handoff_rel, _entry = found_ledger
+                            clean_entry["pending_clean"] = bool(ledger_entry.get("pending_clean", False))
+                            repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
+                        raise
+
+                    if found_ledger is not None and ledger_entry is not None:
+                        repo_root, handoff_rel, _entry = found_ledger
+                        repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
             print(
                 "[OK] Verified Repository Mode handoff "
                 + ("moved to Recycle Bin." if recycle_bin else "permanently removed.")
@@ -2949,68 +2980,69 @@ def clean_repository_handoff(
             return 2
 
         repo_root, handoff_rel, _entry = found
-        with repo_ledger.ledger_lock(repo_root, handoff_rel, ledger_dir=ledger_dir):
-            entry = repo_ledger.load_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
-            if entry is None:
-                print("[OK] Repository handoff is already absent; nothing to clean.")
-                return 0
-            insp = repo_ledger.inspect_handoff_against_ledger(
-                repo_root, handoff_rel, entry, include_pointer=True, allow_pending_clean=True,
-            )
-            if insp.status == "absent":
-                repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
-                print("[OK] Repository handoff is already absent; pruned stale ledger entry.")
-                return 0
-            if insp.status == "modified_or_extra":
-                print(
-                    "[ERROR] Refusing to clean modified or extra handoff/pointer: "
-                    + _scrub_host_text(insp.message, repo_root)
-                    + _git_rm_guidance(insp.offending_paths)
-                )
-                return 3
-            if insp.status != "owned_clean":
-                print(
-                    f"[ERROR] Refusing to clean unsafe or corrupt handoff ({insp.status}): "
-                    + _scrub_host_text(insp.message, repo_root)
-                )
-                return 2
-            if not yes:
-                prompt = (
-                    "Move this verified Repository Mode handoff to the OS Recycle Bin? "
-                    if recycle_bin else
-                    "Permanently delete this verified Repository Mode handoff? "
-                )
-                if input(prompt + "Type DELETE to confirm: ").strip() != "DELETE":
-                    print("[CANCEL] No files deleted.")
+        with repo_publish._publish_lock(repo_root):
+            with repo_ledger.ledger_lock(repo_root, handoff_rel, ledger_dir=ledger_dir):
+                entry = repo_ledger.load_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+                if entry is None:
+                    print("[OK] Repository handoff is already absent; nothing to clean.")
                     return 0
+                insp = repo_ledger.inspect_handoff_against_ledger(
+                    repo_root, handoff_rel, entry, include_pointer=True, allow_pending_clean=True,
+                )
+                if insp.status == "absent":
+                    repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+                    print("[OK] Repository handoff is already absent; pruned stale ledger entry.")
+                    return 0
+                if insp.status == "modified_or_extra":
+                    print(
+                        "[ERROR] Refusing to clean modified or extra handoff/pointer: "
+                        + _scrub_host_text(insp.message, repo_root)
+                        + _git_rm_guidance(insp.offending_paths)
+                    )
+                    return 3
+                if insp.status != "owned_clean":
+                    print(
+                        f"[ERROR] Refusing to clean unsafe or corrupt handoff ({insp.status}): "
+                        + _scrub_host_text(insp.message, repo_root)
+                    )
+                    return 2
+                if not yes:
+                    prompt = (
+                        "Move this verified Repository Mode handoff to the OS Recycle Bin? "
+                        if recycle_bin else
+                        "Permanently delete this verified Repository Mode handoff? "
+                    )
+                    if input(prompt + "Type DELETE to confirm: ").strip() != "DELETE":
+                        print("[CANCEL] No files deleted.")
+                        return 0
 
-            # Record pending_clean before destructive steps so mid-Clean crashes recover cleanly.
-            clean_entry = dict(entry)
-            clean_entry["pending_clean"] = True
-            repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
+                # Record pending_clean before destructive steps so mid-Clean crashes recover cleanly.
+                clean_entry = dict(entry)
+                clean_entry["pending_clean"] = True
+                repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
 
-            removed_any = False
-            try:
-                if insp.remaining_handoff_exists and os.path.lexists(insp.handoff_root):
-                    if recycle_bin:
-                        _recycle_path_strict(insp.handoff_root)
-                    else:
-                        repo_publish._remove_owned_tree(insp.handoff_root, verify_clean=False)
-                    removed_any = True
-                if insp.remaining_pointer_path is not None and os.path.lexists(insp.remaining_pointer_path):
-                    if recycle_bin:
-                        _recycle_path_strict(insp.remaining_pointer_path)
-                    else:
-                        _delete_regular_file_checked(insp.remaining_pointer_path)
-                    removed_any = True
-            except Exception:
-                if not removed_any:
-                    clean_entry["pending_clean"] = bool(entry.get("pending_clean", False))
-                    repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
-                raise
+                removed_any = False
+                try:
+                    if insp.remaining_handoff_exists and os.path.lexists(insp.handoff_root):
+                        if recycle_bin:
+                            _recycle_path_strict(insp.handoff_root)
+                        else:
+                            repo_publish._remove_owned_tree(insp.handoff_root, verify_clean=False)
+                        removed_any = True
+                    if insp.remaining_pointer_path is not None and os.path.lexists(insp.remaining_pointer_path):
+                        if recycle_bin:
+                            _recycle_path_strict(insp.remaining_pointer_path)
+                        else:
+                            _delete_regular_file_checked(insp.remaining_pointer_path)
+                        removed_any = True
+                except Exception:
+                    if not removed_any:
+                        clean_entry["pending_clean"] = bool(entry.get("pending_clean", False))
+                        repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
+                    raise
 
-            # Prune external ledger ONLY AFTER removal succeeds.
-            repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+                # Prune external ledger ONLY AFTER removal succeeds.
+                repo_ledger.delete_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
         print(
             "[OK] Verified Repository Mode handoff "
             + ("moved to Recycle Bin." if recycle_bin else "permanently removed.")

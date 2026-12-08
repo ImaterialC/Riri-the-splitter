@@ -418,7 +418,7 @@ def classify_repo_detection(
 
 
 def _sanitize_snippet_rel(handoff_rel: str) -> str:
-    cleaned = str(handoff_rel or "riri-ai-handoff").replace("\\", "/").strip().strip("/")
+    cleaned = str(handoff_rel or "ai-audit").replace("\\", "/").strip().strip("/")
     cleaned = "".join(ch for ch in cleaned if ch.isprintable() and ch not in "\r\n")
     return cleaned or "ai-audit"
 

@@ -835,6 +835,45 @@ class RepositoryModeV2CollisionTests(unittest.TestCase):
             self.assertEqual(co, 3, oo)
             self.assertIn("occupied", oo.lower())
 
+    def test_v2_sibling_pointer_gitignore_visibility_checks_allocated_pointer(self) -> None:
+        """Ignoring colliding user README_riri.md allows sibling README_riri_2.md; ignoring README_riri_2.md fails closed (exit 2)."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+
+            # Case 1: README_riri.md is user-owned and ignored by .gitignore; README_riri_2.md is NOT ignored -> succeeds.
+            repo_ok = base / "repo_ok"
+            repo_ok.mkdir()
+            (repo_ok / ".git").mkdir()
+            (repo_ok / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo_ok / "README_riri.md").write_text("# User notes\n", encoding="utf-8")
+            (repo_ok / ".gitignore").write_text("README_riri.md\n", encoding="utf-8")
+
+            c_ok, out_ok = self._run(
+                "split", repo_ok, "--repo-mode", "--include-untracked", "--on-collision=sibling",
+            )
+            self.assertEqual(c_ok, 0, out_ok)
+            self.assertTrue((repo_ok / "ai-audit" / "README.md").is_file())
+            self.assertTrue((repo_ok / "README_riri_2.md").is_file())
+            self.assertEqual((repo_ok / "README_riri.md").read_text(encoding="utf-8"), "# User notes\n")
+            c_clean, out_clean = self._run("clean", repo_ok / "ai-audit", "--yes")
+            self.assertEqual(c_clean, 0, out_clean)
+
+            # Case 2: README_riri.md is user-owned and .gitignore ignores the allocated sibling README_riri_2.md -> exit 2.
+            repo_blocked = base / "repo_blocked"
+            repo_blocked.mkdir()
+            (repo_blocked / ".git").mkdir()
+            (repo_blocked / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo_blocked / "README_riri.md").write_text("# User notes\n", encoding="utf-8")
+            (repo_blocked / ".gitignore").write_text("README_riri_2.md\n", encoding="utf-8")
+
+            c_blocked, out_blocked = self._run(
+                "split", repo_blocked, "--repo-mode", "--include-untracked", "--on-collision=sibling",
+            )
+            self.assertEqual(c_blocked, 2, out_blocked)
+            self.assertIn("README_riri_2.md", out_blocked)
+            self.assertFalse((repo_blocked / "ai-audit").exists())
+            self.assertFalse((repo_blocked / "README_riri_2.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
