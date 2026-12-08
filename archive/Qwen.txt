@@ -1,0 +1,69 @@
+I've obtained the tree. Already there are two important corrections: the actual feedback file names differ from the header (they are `1_Qwen, 2_GPT, 3_Mistral, 4_Grook, 5_Sakana, 6_Meta, 7_Perplexity, 8_Claude`), and the source files are located under `src/riri_splitter/`. Also worth noting: `7_Perplexity.txt` and `8_Claude.txt` share the **same git blob SHA** (`b48a2c2…`) — I'll verify this. Now I'll fetch the remaining 7 feedback files and the 4 source modules, and perform a targeted extraction:
+# Qwen — Independent Architect & Auditor · Consensus Round 1 (READ-ONLY)
+
+**Read confirmation.** All 8 files in `docs/4.0.54_Feedback/` read in full (`1_Qwen`, `2_GPT`, `3_Mistral`, `4_Grook`, `5_Sakana`, `6_Meta`, `7_Perplexity`, `8_Claude`). Inspected on the pinned tree: `src/riri_splitter/repo_handoff.py`, `repo_publish.py`, `engine.py`, `gui.py`, plus `repo_scope.py`, `tests/test_repo_handoff.py`, `README.md`, `docs/ai/AGENTS.md`, `version.py`. No code written, no PR, no finalized brief.
+
+**Two integrity flags before positions:**
+- **F1 — Anchor mismatch:** `f129e04` is the PR #59 *merge* commit; its `version.py` still reads `4.0.54`. Actual `main` tip is `38afdaeb` ("bump patch to 4.0.55 after PR #59"). Content is identical except `version.py`. Consensus record should pin **`38afdaeb`**.
+- **F2 — Duplicate feedback file:** `8_Claude.txt` is **byte-identical** to `7_Perplexity.txt` (same git blob `b48a2c23…`, 5,257 bytes). We have **7 unique audits, not 8**. Owner must confirm whether Claude's real transcript is missing before "all 8 read" is claimed in the consensus log. My positions below are unaffected, but this must be resolved for the record.
+
+---
+
+## Positions on Lead Gemini's 7 points
+
+### 1. Disableable manifests — **AGREE in part / CONCRETE MODIFICATION (scope + naming + default)**
+Verified facts: repo-mode packs **do** contain `1_MANIFEST.json` even though `_build_stage` sets `compact_output=True` (locked by `test_real_cli_creates_flat_native_compact_packs_and_join_reconstructs`). The top-level `handoff-manifest.json` **already duplicates** every part's `sha256`, `start/end_byte`, `start/end_line`, `rel_path` in `files[].parts`.
+
+- **AGREE:** make per-pack `1_MANIFEST.json` optional. Name the flag precisely **`--no-pack-manifest`** (not `--no-manifest`, which implies the envelope manifest is also dropped). GUI: checkbox in the **Project tab's Repository section** (see point 6 — there is no "Repository tab").
+- **DISAGREE:** dropping `handoff-manifest.json` and keeping "only the marker". The entire ownership chain is `marker.manifest_sha256 → manifest.owned_artifacts → every file hash` (`_inspect_folder`, `_remove_owned_tree(verify_clean=True)`, `recycle_owned_tree_to_trash`). A marker-only mode forces the marker to absorb the artifact map — that is just a renamed manifest, zero token savings (auditors are already told never to read it), and a new fail-closed surface. Also, the Owner's premise has a hole: **`git checkout`/`revert` only protects *committed* handoffs; Clean is the removal path for the published-but-uncommitted state**, which is exactly when safety matters most.
+- **Default: my vote is OFF in Repository Mode**, *conditional* on the Verify/Join fallback below shipping in the same PR. If the fallback is descoped, default ON with opt-out and flip later. Normal (non-repo) mode: unchanged.
+- **Verify with manifests OFF (safe, concrete):** envelope ownership verification is unchanged (it hashes every artifact regardless). Replace the per-pack `engine.cmd_verify(part_dir)` delegation with verification **from the envelope `files[].parts` records**: per-part sha256, byte-range contiguity (0→N, adjacent), concatenated sha == `source_sha256_raw`, index/catalog presence. If `1_MANIFEST.json` exists (opt-in), cross-check it against the envelope as today. Standalone `verify <pack_dir>` on a manifest-less pack: fail closed (exit 2) with a message directing to the handoff root. Exit-code contract 0/1/2/3 unchanged.
+- **Join with manifests OFF:** `cmd_join` gains an envelope fallback — discover the handoff root via the marker/manifest binding above the pack, verify that pack's owned records, reconstruct from `parts[]`. GUI repo Join already passes only the pack dir, so this is required, not optional.
+- **Clean with manifests OFF: unchanged, no new risk.** Clean never consulted per-pack manifests; it consults marker + envelope manifest, both retained. A manually deleted/extra file (including an opted-in `1_MANIFEST.json`) → `modified_or_extra` → refusal (exit 3). Locked by existing dispatch/clean-plan tests.
+- Implementation surface (for the later brief, not now): `split_one` must return part records in-memory; `_pack_file_record` consumes them instead of `load_part_manifest`; `_assert_no_host_pii`'s `1_MANIFEST.json` branch becomes conditional; `--compact-output` help text ("omit … JSON manifest") is misleading today and should be corrected.
+
+### 2. `&#95;` escaping → code spans — **AGREE goal / CONCRETE MODIFICATION mechanism**
+Confirmed in both `engine._markdown_cell` and the `repo_handoff` fallback (`("_", "&#95;")`, and backtick → `&#96;` — so "just use backticks" conflicts with the current sanitizer). `_markdown_cell` is a **security boundary** (inerting untrusted text), so do not strip escaping globally. Proposal: a **charset-gated code-span renderer** for exactly two validated field classes — canonical paths already passed through `_safe_rel`/`_overview_relpath`, and AST-derived symbol names matching a conservative identifier grammar. Render as `` `…` `` only when the value matches `[A-Za-z0-9._/\-]`-style safe sets; otherwise fall back to today's entity escaping. Rationale: **HTML entities are not decoded inside code spans**, so `&#124;` inside backticks would display literally — gating avoids that entire class of bug. Free text (reasons, diagnostics) keeps full escaping. Hrefs are already percent-encoded and entity-free (test-locked) — leave alone. Note: `test_split_source_with_path_examples…` asserts `src/user&#95;guide.py` **in** the overview; that assertion must flip, and SPECIFICATION.md updated per AGENTS.md contract rules.
+
+### 3. Token-efficient `README_FOR_AI_AUDIT.md` — **AGREE, plus two additions**
+Confirmed: the constant's step 2 mandates the 155 KB manifest; trust rules sit mid-file; "Riri" is never defined. Adopt Gemini's reading order verbatim, move trust rules to the top, define Riri in sentence 1, label manifests "machine/CI artifact — do not load wholesale." Additions: (a) reword step 5 — "in manifest order" was misread by auditors as "read all parts"; say **"only the parts your task needs, never all parts"**; (b) add one line explaining the **0_/1_/3_ numbering gap is intentional** (compact mode omits `2_README_AI.md`) — three auditors filed it as a generator bug; documenting is far cheaper than renumbering, which would break the Index-format-3 contract. Keep a ~10-line worked example (Grook P2). All within the existing `README_MAX_BYTES` 8 KiB ceiling.
+
+### 4. Shrink overview & catalog — **AGREE, plus container-row elision**
+Drop the 64-char raw-SHA column from the mapped table (`_overview`): ~8 KB saved at Misora scale, directly reduces 32 KiB truncation (which currently drops inventory rows silently-ish). Hashes remain in the envelope manifest for selective queries; freshness UX belongs to `verify --check-stale`, not the overview. Catalog: collapse contiguous spans (`P02–P26`) **and** elide the part list on whole-file container rows (Mistral's `MisoraApp` noise finding) — render "spans all parts" instead. Keep method rows. Defer GPT's caller column to v1.2 (data exists in `Symbol.called_by`; column inflates the catalog).
+
+### 5. Parent-commit & CRLF/LF provenance — **AGREE**
+Confirmed: `_read_git_head` reads `.git/HEAD` at generation time, so `git_head_sha` is necessarily the **parent** of any later handoff commit (test locks this). It already parses `ref:` internally — exposing **`git_ref`** (branch or `detached`) is low-risk and preserves the no-git-subprocess invariant (test asserts `subprocess.run` must never fire). Relabel to "Base Git HEAD (before committing handoff)", add `generated_at_utc` (already in manifest) to the overview header, and prepend the 2-line provenance + untrusted-data header to `0_INDEX_*.md` and `3_SYMBOL_CATALOG.md` (sidecars only; keep the `RIRI_INDEX_FORMAT: 3` marker placement parseable). Document explicitly: GPT's "overview hash ≠ disk hash" was **raw-CRLF vs LF-checkout**, not drift — freshness is `source_sha256_lf`/`raw` via `--check-stale`, never naive HEAD equality.
+
+### 6. Zero-mutation discoverability helpers — **AGREE / one factual correction**
+There is **no Repository tab**: GUI tabs are Project/Estimate/Log; repo controls live in the Project tab (`repo_mode_check`, `repo_handoff_dir_entry`, etc.). Place both copy buttons there, enabled when `repo_mode` is on; use Tk clipboard; thread the new setting through `build_repo_engine_args` / `compute_widget_states` / profile capture with a backward-compatible default. CLI: print the pointer snippet + audit prompt after `RepoHandoffPublished`. **DISAGREE** with the feedback items demanding auto-edits to the target repo's `README.md`/`AGENTS.md` or a root `AI_AUDIT_START_HERE.md` (Meta, GPT, Sakana): violates Riri's zero-mutation invariant and writes into an untrusted repo. Copy-to-clipboard + a "paste this line into your README/AGENTS.md" section at the top of `README_FOR_AI_AUDIT.md` is the correct compromise.
+
+### 7. Invariants — **AGREE on byte-exactness / CONCRETE MODIFICATION on naming**
+- **No headers/line numbers inside `P…` files: AGREE, non-negotiable** (rejects 1_Qwen's 4-line header and Meta's 5-line pack header). Satisfy the underlying need in **sidecars**: `0_INDEX` part table already has ranges; add per-part enclosing scopes and first/last-line context (data already exists in `Part.enclosing_scopes`, `cut_before/cut_after`).
+- Flat bounded pack names: AGREE, but note **"8-hex suffix" is a change, not an invariant**: `make_stable_source_id` currently uses `digest[:16]` with `max_length=64` (test-locked). Accept 16→8 only with: full path-SHA retained in the manifest, a plan-time collision check (fail closed), and updated `_check_windows_path_budget` + tests. Minimum `P01` padding: agree (Grook/Mistral), bundle with the naming change; it touches filenames, part records, index/catalog, and tests — one PR, one contract update.
+
+---
+
+## Missed feedback items (not in Gemini's 7)
+
+| # | Item (source) | Position |
+|---|---|---|
+| A | Test packs / low split threshold (Qwen, GPT, Mistral, Perplexity: 19–22 of 35 packs were tests) | **Partially fixed already**: GUI default `repo_ignore_patterns = "docs, tests, backups"` (PR #59). CLI has no such default. Propose: raise **Repository-Mode-only** default `threshold-lines` 300 → ~1500 (map, don't split, 600–800-line files); keep normal mode at 300. Needs consensus + profile/plan-test updates. |
+| B | `2_` numbering gap | Document, don't renumber (see point 3). |
+| C | `linguist-generated=true` never enacted (Qwen, Mistral) | **AGREE** as a copy-snippet line (with the AGENTS pointer); **DISAGREE** with Riri writing `.gitattributes` itself. |
+| D | CI freshness gate / orphan-branch distribution (Qwen, GPT, Mistral) | Out of Riri core scope; ship a documented optional CI recipe; `verify --check-stale` is the local equivalent. Defer. |
+| E | LF byte figures (Qwen) | One doc line: "Bytes are working-tree raw; GitHub serves LF." Dual columns = scope creep. |
+| F | Merge index+manifest into one file (Sakana) | **DISAGREE** for v1.1 — conflates human/machine artifacts and breaks Verify/Join contracts; point 1 achieves the token goal. |
+| G | Subsystem jump table (Sakana), caller column (GPT) | Defer to v1.2 backlog. |
+
+---
+
+## Decision points to lock with Gemini + GPT
+
+1. **`--no-pack-manifest` scope** (per-pack only; envelope manifest + marker always retained) — I reject marker-only mode; confirm.
+2. **Default OFF in Repository Mode**, conditional on envelope-based Verify/Join fallback in the same PR — confirm or choose ON+opt-out.
+3. Charset-gated code spans (not blanket un-escaping) + flipping the `&#95;` test assertion — confirm.
+4. Repo-mode threshold default 300 → ~1500 and CLI/GUI test-exclusion parity — needs a vote.
+5. 16→8 hex + `P01` padding as one naming PR with collision guard — confirm.
+6. Owner actions: resolve **F2** (duplicate `8_Claude.txt`) and re-pin consensus to **`38afdaeb`**.
+
+I consider points 2, 3, 5, 6, 7 ready to lock pending GPT's review; points 1 and A are the only genuinely open design votes. No implementation brief until all three sign off.
