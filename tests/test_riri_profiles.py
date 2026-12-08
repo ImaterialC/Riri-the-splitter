@@ -141,7 +141,10 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
     def test_repository_mode_profile_defaults_and_strict_normalization(self) -> None:
         default = normalize_profile({}, 1)
         self.assertIs(default["repo_mode"], False)
-        self.assertEqual(default["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertEqual(default["repo_handoff_dir"], "ai-audit")
+        self.assertIs(default["repo_full_integrity"], False)
+        self.assertIs(default["repo_emit_root_pointer"], True)
+        self.assertIs(default["repo_map_hashes"], False)
 
         enabled = normalize_profile({
             "repo_mode": True,
@@ -156,7 +159,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
 
         for invalid in (None, 7, "", "   "):
             normalized = normalize_profile({"repo_handoff_dir": invalid}, 4)
-            self.assertEqual(normalized["repo_handoff_dir"], "riri-ai-handoff")
+            self.assertEqual(normalized["repo_handoff_dir"], "ai-audit")
 
     def test_repository_runtime_roots_are_never_normalized_or_persisted(self) -> None:
         runtime_roots = {
@@ -197,7 +200,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
 
         preset = make_default_preset(source="project", name="Temporary")
         self.assertIs(preset["repo_mode"], False)
-        self.assertEqual(preset["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertEqual(preset["repo_handoff_dir"], "ai-audit")
         self.assertEqual(saved, before)
 
 
@@ -321,6 +324,37 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             preset = make_default_preset(source="src", name="Temp")
             self.assertIs(preset["repo_pack_manifest"], True)
             self.assertEqual(loaded["profiles"], saved_copy)
+
+    def test_v2_profile_migration_and_new_boolean_fields(self) -> None:
+        """V2-T20: Auto-migrate default/exact legacy handoff dir; preserve custom dirs; safe booleans."""
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "riri-ai-handoff"}, 1)["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "  riri-ai-handoff  "}, 1)["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(normalize_profile({}, 1)["repo_handoff_dir"], "ai-audit")
+        self.assertEqual(normalize_profile({"repo_handoff_dir": "custom/audit"}, 1)["repo_handoff_dir"], "custom/audit")
+
+        p = normalize_profile({
+            "repo_full_integrity": True,
+            "repo_emit_root_pointer": False,
+            "repo_map_hashes": True,
+        }, 1)
+        self.assertIs(p["repo_full_integrity"], True)
+        self.assertIs(p["repo_emit_root_pointer"], False)
+        self.assertIs(p["repo_map_hashes"], True)
+
+        for bad in ("true", "false", 1, 0, None, []):
+            bad_p = normalize_profile({
+                "repo_full_integrity": bad,
+                "repo_emit_root_pointer": bad,
+                "repo_map_hashes": bad,
+            }, 1)
+            self.assertIs(bad_p["repo_full_integrity"], False)
+            self.assertIs(bad_p["repo_emit_root_pointer"], True)
+            self.assertIs(bad_p["repo_map_hashes"], False)
+
+        preset = make_default_preset(source="src", name="Temp")
+        self.assertIs(preset["repo_full_integrity"], False)
+        self.assertIs(preset["repo_emit_root_pointer"], True)
+        self.assertIs(preset["repo_map_hashes"], False)
 
 
 if __name__ == "__main__":

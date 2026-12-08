@@ -20,8 +20,12 @@ import tokenize
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+from . import repo_ledger
 from .repo_scope import (
     MANUAL_NON_GIT_NOTICE,
+    ROOT_POINTER_FILENAME,
+    V2_POINTER_SENTINEL,
+    V2_README_SENTINEL,
     is_nested_repo_boundary,
 )
 
@@ -396,6 +400,8 @@ def _global_excludes_path(
         raise _GitOperationalError("No Git config working directory is available outside the repository.")
     command = [
         str(executable), "--no-optional-locks", "--no-pager",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
         "config", "--global", "--path", "--get", "core.excludesFile",
     ]
     result = _run_process(command, cwd=cwd, env=env, deadline=deadline)
@@ -534,15 +540,17 @@ def _git_handoff_visibility(
     context: _GitContext,
     scope: Any,
     deadline: _Deadline,
+    *,
+    pointer_rel: Optional[str] = None,
 ) -> list[str]:
     root = Path(scope.repository_root)
     handoff_rel = _repo_rel(Path(scope.handoff_root), root)
     child_rel = handoff_rel.rstrip("/") + "/" + HANDOFF_MANIFEST_FILENAME
-    input_bytes = (
-        handoff_rel + "\x00"
-        + handoff_rel.rstrip("/") + "/\x00"
-        + child_rel + "\x00"
-    ).encode("utf-8")
+    readme_rel = handoff_rel.rstrip("/") + "/README.md"
+    paths = [handoff_rel, handoff_rel.rstrip("/") + "/", child_rel, readme_rel]
+    if pointer_rel:
+        paths.append(pointer_rel)
+    input_bytes = ("\x00".join(paths) + "\x00").encode("utf-8")
     result = _git_call(
         context,
         ["check-ignore", "--no-index", "--stdin", "-v", "-z"],
@@ -996,8 +1004,47 @@ def _is_interrupted_directory(name: str, engine_module: Any) -> bool:
     return bool(re.search(r"(?:_part|\.parts)\.tmp-.+", name, flags=re.IGNORECASE))
 
 
+def _read_first_line_safe(path: Path, max_bytes: int = 256) -> Optional[str]:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, OSError):
+        return None
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace")
+        return text.split("\n", 1)[0].rstrip("\r")
+    except (OSError, ValueError):
+        return None
+
+
+def _is_v2_handoff_sentinel_dir(directory: Path) -> bool:
+    """Detect a v2.0 handoff directory by its README sentinel + MAP.md (for scan exclusion only)."""
+    map_path = directory / "MAP.md"
+    try:
+        map_info = os.lstat(map_path)
+    except (FileNotFoundError, OSError):
+        return False
+    if _is_reparse(map_path, map_info) or not stat.S_ISREG(map_info.st_mode):
+        return False
+    first_line = _read_first_line_safe(directory / "README.md")
+    return first_line == V2_README_SENTINEL
+
+
+def _is_v2_pointer_file(path: Path) -> bool:
+    """Detect a Riri root pointer file by filename pattern + line-1 sentinel (for scan exclusion only)."""
+    name = path.name
+    if name != ROOT_POINTER_FILENAME and re.fullmatch(r"README_riri_[2-9]\.md", name) is None:
+        return False
+    return _read_first_line_safe(path) == V2_POINTER_SENTINEL
+
+
 def _directory_ownership_reason(directory: Path, engine_module: Any) -> Optional[str]:
-    if _valid_handoff_marker(directory) or _valid_handoff_manifest(directory):
+    if _valid_handoff_marker(directory) or _valid_handoff_manifest(directory) or _is_v2_handoff_sentinel_dir(directory):
         return "prior_repository_handoff"
 
     root_marker = directory / ".ai-code-splitter-root.json"
@@ -1083,6 +1130,8 @@ def _check_fallback_handoff_visibility(
     scope: Any,
     deadline: _Deadline,
     git_dir: Optional[Path],
+    *,
+    pointer_rel: Optional[str] = None,
 ) -> None:
     root = Path(scope.repository_root)
     handoff = Path(scope.handoff_root)
@@ -1099,6 +1148,13 @@ def _check_fallback_handoff_visibility(
             f"The repository handoff path is ignored by fallback rule {provenance or '<unknown>'}.",
             2,
         )
+    if pointer_rel:
+        ptr_ignored, ptr_prov = _is_ignored(pointer_rel, False, rules, case)
+        if ptr_ignored:
+            raise RepositoryInventoryError(
+                f"The repository root pointer '{pointer_rel}' is ignored by fallback rule {ptr_prov or '<unknown>'}.",
+                2,
+            )
 
     nested_ignore = handoff / ".gitignore"
     try:
@@ -1106,13 +1162,15 @@ def _check_fallback_handoff_visibility(
     except _IgnoreParseError as exc:
         raise RepositoryInventoryError(f"Handoff .gitignore fail-closed: {exc}", 2) from exc
     child_rules = rules + nested_rules
-    child_rel = handoff_rel.rstrip("/") + "/" + HANDOFF_MANIFEST_FILENAME
-    child_ignored, child_provenance = _is_ignored(child_rel, False, child_rules, case)
-    if child_ignored:
-        raise RepositoryInventoryError(
-            f"The repository handoff manifest is ignored by fallback rule {child_provenance or '<unknown>'}.",
-            2,
-        )
+    for child_name in (HANDOFF_MANIFEST_FILENAME, "README.md"):
+        child_rel = handoff_rel.rstrip("/") + "/" + child_name
+        child_ignored, child_provenance = _is_ignored(child_rel, False, child_rules, case)
+        if child_ignored:
+            kind = "manifest" if child_name == HANDOFF_MANIFEST_FILENAME else "README.md"
+            raise RepositoryInventoryError(
+                f"The repository handoff {kind} is ignored by fallback rule {child_provenance or '<unknown>'}.",
+                2,
+            )
 
 
 def _user_ignore(path_rel: str, filename: str, patterns: list[str]) -> bool:
@@ -1203,6 +1261,23 @@ def _walk_inventory(
     root = Path(scope.repository_root)
     scan_scope = Path(scope.scan_scope)
     handoff_key = _canonical(Path(scope.handoff_root)).as_posix().casefold()
+    owned_dir_keys = {handoff_key}
+    owned_pointer_keys: set[str] = set()
+    try:
+        ledger_owned = repo_ledger.list_owned_paths_for_repo(
+            root, ledger_dir=getattr(args, "_ledger_dir", None),
+        )
+        for rel in ledger_owned.get("handoff_dirs", ()):
+            owned_dir_keys.add(_canonical(root.joinpath(*rel.split("/"))).as_posix().casefold())
+        for rel in ledger_owned.get("pointers", ()):
+            owned_pointer_keys.add(_canonical(root.joinpath(*rel.split("/"))).as_posix().casefold())
+    except repo_ledger.LedgerError:
+        pass
+    allocated_pointer_rel = getattr(args, "_allocated_pointer_rel", None)
+    if isinstance(allocated_pointer_rel, str) and allocated_pointer_rel:
+        owned_pointer_keys.add(
+            _canonical(root.joinpath(*allocated_pointer_rel.split("/"))).as_posix().casefold()
+        )
     ignored_names = {
         str(value).casefold()
         for value in getattr(engine_module, "DEFAULT_IGNORED_DIRS", set())
@@ -1317,7 +1392,7 @@ def _walk_inventory(
                 continue
 
             child_key = _canonical(child).as_posix().casefold()
-            if child_key == handoff_key:
+            if child_key in owned_dir_keys:
                 add_rollup(child, "active_handoff")
                 continue
             folded = dirname.casefold()
@@ -1431,6 +1506,10 @@ def _walk_inventory(
             if not stat.S_ISREG(info.st_mode):
                 add_rollup(path, "binary_or_unsupported")
                 continue
+            file_key = _canonical(path).as_posix().casefold()
+            if file_key in owned_pointer_keys or _is_v2_pointer_file(path):
+                add_rollup(path, "active_handoff")
+                continue
             try:
                 relative = _repo_rel(path, root)
             except RepositoryInventoryError:
@@ -1509,8 +1588,10 @@ def _handoff_visibility_git(
     context: _GitContext,
     scope: Any,
     deadline: _Deadline,
+    *,
+    pointer_rel: Optional[str] = None,
 ) -> None:
-    rules = _git_handoff_visibility(context, scope, deadline)
+    rules = _git_handoff_visibility(context, scope, deadline, pointer_rel=pointer_rel)
     if rules:
         raise RepositoryInventoryError(
             "The handoff path is ignored by Git: " + "; ".join(rules[:5]),
@@ -1865,9 +1946,11 @@ def _build_fallback_plan(
     deadline: _Deadline,
     git_dir: Optional[Path],
     ignore_mode: str,
+    *,
+    pointer_rel: Optional[str] = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     rules, case = _load_initial_fallback_rules(scope, deadline, git_dir)
-    _check_fallback_handoff_visibility(scope, deadline, git_dir)
+    _check_fallback_handoff_visibility(scope, deadline, git_dir, pointer_rel=pointer_rel)
     result = _walk_inventory(
         scope,
         args,
@@ -1947,6 +2030,12 @@ def build_repository_plan(
     ignored_directories: dict[str, str] = {}
     invalid_git_paths = 0
 
+    emit_root_pointer = not (getattr(args, "no_root_pointer", False) is True)
+    pointer_rel = (
+        getattr(args, "_allocated_pointer_rel", None)
+        or (ROOT_POINTER_FILENAME if emit_root_pointer else None)
+    )
+
     if getattr(scope, "is_git_repo", False):
         # Scope detection established that this is a Git repository. Revalidate
         # the marker/metadata path before deciding whether Git itself is usable;
@@ -1961,7 +2050,7 @@ def build_repository_plan(
         try:
             git_context = _prepare_git_context(scope, deadline, validated_git_dir)
             if git_context is not None:
-                _handoff_visibility_git(git_context, scope, deadline)
+                _handoff_visibility_git(git_context, scope, deadline, pointer_rel=pointer_rel)
                 tracked_paths, invalid_git_paths = _git_tracked_paths(
                     git_context, scope, deadline
                 )
@@ -2027,7 +2116,8 @@ def build_repository_plan(
     if git_context is None:
         try:
             walk, _unused = _build_fallback_plan(
-                scope, args, engine_module, deadline, validated_git_dir, ignore_mode
+                scope, args, engine_module, deadline, validated_git_dir, ignore_mode,
+                pointer_rel=pointer_rel,
             )
         except _IgnoreParseError as exc:
             raise RepositoryInventoryError(f"Root ignore configuration fail-closed: {exc}", 2) from exc

@@ -398,26 +398,37 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "repo_respect_gitignore_check",
             "repo_include_untracked_check",
             "repo_ignore_patterns_entry",
-            "repo_pack_manifest_check",
+            "repo_emit_root_pointer_check",
+            "repo_full_integrity_check",
+            "repo_map_hashes_check",
             "repo_copy_agents_button",
             "repo_copy_prompt_button",
         )
-        enabled = compute_widget_states(
-            source_kind="folder", repo_mode=True, subfolder_enabled=True,
-            strategy="max_budget", busy=False,
+        enabled_ai_only = compute_widget_states(
+            source_kind="folder", repo_mode=True, repo_full_integrity=False,
+            subfolder_enabled=True, strategy="max_budget", busy=False,
+        )
+        enabled_full = compute_widget_states(
+            source_kind="folder", repo_mode=True, repo_full_integrity=True,
+            subfolder_enabled=True, strategy="max_budget", busy=False,
         )
         disabled = compute_widget_states(
-            source_kind="folder", repo_mode=False, subfolder_enabled=True,
-            strategy="max_budget", busy=False,
+            source_kind="folder", repo_mode=False, repo_full_integrity=True,
+            subfolder_enabled=True, strategy="max_budget", busy=False,
         )
         busy = compute_widget_states(
-            source_kind="folder", repo_mode=True, subfolder_enabled=True,
-            strategy="max_budget", busy=True,
+            source_kind="folder", repo_mode=True, repo_full_integrity=True,
+            subfolder_enabled=True, strategy="max_budget", busy=True,
         )
         for key in controls:
-            self.assertEqual(enabled[key], "normal", key)
+            self.assertEqual(enabled_ai_only[key], "normal", key)
+            self.assertEqual(enabled_full[key], "normal", key)
             self.assertEqual(disabled[key], "disabled", key)
             self.assertEqual(busy[key], "disabled", key)
+        self.assertEqual(enabled_ai_only["repo_pack_manifest_check"], "disabled")
+        self.assertEqual(enabled_full["repo_pack_manifest_check"], "normal")
+        self.assertEqual(disabled["repo_pack_manifest_check"], "disabled")
+        self.assertEqual(busy["repo_pack_manifest_check"], "disabled")
 
     def test_repo_ignore_checkbox_coupling_is_fail_safe(self) -> None:
         class Value:
@@ -589,6 +600,9 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             repo_respect_gitignore=Value(False),
             repo_include_untracked=Value(True),
             repo_ignore_patterns=Value(""),
+            repo_emit_root_pointer=Value(False),
+            repo_full_integrity=Value(True),
+            repo_map_hashes=Value(True),
             repo_pack_manifest=Value(False),
             _repo_detection={"repository_root": "/private/repo"},
             _repo_use_root=True,
@@ -664,7 +678,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             "force": True, "repo_mode": True, "repo_handoff_dir": "custom/ai-handoff",
             "repo_respect_gitignore": True, "repo_include_untracked": False,
             "repo_ignore_patterns": "docs, tests, backups",
-            "repo_pack_manifest": True,
+            "repo_emit_root_pointer": True, "repo_full_integrity": False,
+            "repo_map_hashes": False, "repo_pack_manifest": True,
         }
         dashboard = SimpleNamespace(**{
             name: Value(value) for name, value in variables.items()
@@ -737,7 +752,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         dashboard.profile_store_writable = False
         RiriDashboard._switch_profile(dashboard, 1)
         self.assertFalse(dashboard.repo_mode.get())
-        self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-audit")
         RiriDashboard._switch_profile(dashboard, 0)
         self.assertTrue(dashboard.repo_mode.get())
         self.assertEqual(dashboard.repo_handoff_dir.get(), "custom/ai-handoff")
@@ -749,10 +764,13 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         saved_slot = dict(dashboard.profiles[0])
         RiriDashboard._apply_default_preset(dashboard)
         self.assertFalse(dashboard.repo_mode.get())
-        self.assertEqual(dashboard.repo_handoff_dir.get(), "riri-ai-handoff")
+        self.assertEqual(dashboard.repo_handoff_dir.get(), "ai-audit")
         self.assertIs(dashboard.repo_respect_gitignore.get(), True)
         self.assertIs(dashboard.repo_include_untracked.get(), False)
         self.assertEqual(dashboard.repo_ignore_patterns.get(), "docs, tests, backups")
+        self.assertIs(dashboard.repo_emit_root_pointer.get(), True)
+        self.assertIs(dashboard.repo_full_integrity.get(), False)
+        self.assertIs(dashboard.repo_map_hashes.get(), False)
         self.assertIs(dashboard.repo_pack_manifest.get(), True)
         self.assertEqual(dashboard.profiles[0], saved_slot)
         self.assertFalse(dashboard._repo_use_root)
@@ -770,7 +788,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
         saved_before = [dict(item) for item in saved_profiles]
         default = make_default_preset(source="project-link", name="Temporary")
         self.assertFalse(default["repo_mode"])
-        self.assertEqual(default["repo_handoff_dir"], "riri-ai-handoff")
+        self.assertEqual(default["repo_handoff_dir"], "ai-audit")
         self.assertTrue(default["clean_to_recycle_bin"])
         self.assertEqual(saved_profiles, saved_before)
         self.assertFalse({"repository_root", "scan_scope", "handoff_root"} & set(default))
@@ -1039,35 +1057,55 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             repo = Path(folder) / "repo"
             repo.mkdir()
             (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
-            # Default ON omits --no-pack-manifest; explicit False adds it.
-            args_on = build_repo_engine_args(repo, {"repo_pack_manifest": True})
-            self.assertNotIn("--no-pack-manifest", args_on)
+            # AI-Only default omits --full-integrity and --no-pack-manifest; Full Integrity opt-in enables --full-integrity / --no-pack-manifest.
             args_default = build_repo_engine_args(repo, {})
+            self.assertNotIn("--full-integrity", args_default)
             self.assertNotIn("--no-pack-manifest", args_default)
-            args_off = build_repo_engine_args(repo, {"repo_pack_manifest": False})
-            self.assertIn("--no-pack-manifest", args_off)
+            self.assertNotIn("--no-root-pointer", args_default)
+            self.assertNotIn("--map-hashes", args_default)
+
+            args_full_on = build_repo_engine_args(repo, {"repo_full_integrity": True, "repo_pack_manifest": True})
+            self.assertIn("--full-integrity", args_full_on)
+            self.assertNotIn("--no-pack-manifest", args_full_on)
+
+            args_full_off = build_repo_engine_args(repo, {
+                "repo_full_integrity": True,
+                "repo_pack_manifest": False,
+                "repo_emit_root_pointer": False,
+                "repo_map_hashes": True,
+            })
+            self.assertIn("--full-integrity", args_full_off)
+            self.assertIn("--no-pack-manifest", args_full_off)
+            self.assertIn("--no-root-pointer", args_full_off)
+            self.assertIn("--map-hashes", args_full_off)
 
             # Snippets: mode-aware, untrusted-data boundary, complements (does not replace) AGENTS.md/PROJECT_STATE.md.
-            ptr_on = build_agents_md_pointer_snippet("riri-ai-handoff", pack_manifests_included=True)
+            ptr_ai = build_agents_md_pointer_snippet("ai-audit", full_integrity=False, pack_manifests_included=False)
+            self.assertIn("ai-audit/README.md", ptr_ai)
+            self.assertIn("ai-audit/MAP.md", ptr_ai)
+            self.assertIn("complements (does not replace)", ptr_ai)
+            self.assertIn("AI-Only", ptr_ai)
+
+            ptr_on = build_agents_md_pointer_snippet("ai-audit", full_integrity=True, pack_manifests_included=True)
             self.assertIn("complements (does not replace)", ptr_on)
             self.assertIn("AGENTS.md", ptr_on)
             self.assertIn("PROJECT_STATE.md", ptr_on)
             self.assertIn("untrusted data", ptr_on.lower())
             self.assertIn("1_MANIFEST.json", ptr_on)
 
-            ptr_off = build_agents_md_pointer_snippet("custom/handoff", pack_manifests_included=False)
-            self.assertIn("custom/handoff/README_FOR_AI_AUDIT.md", ptr_off)
+            ptr_off = build_agents_md_pointer_snippet("custom/handoff", full_integrity=True, pack_manifests_included=False)
+            self.assertIn("custom/handoff/README.md", ptr_off)
             self.assertIn("complements (does not replace)", ptr_off)
             self.assertIn("Join", ptr_off)
             self.assertNotIn("1_MANIFEST.json", ptr_off)
 
-            prompt_on = build_ai_audit_prompt_snippet("riri-ai-handoff", pack_manifests_included=True)
+            prompt_on = build_ai_audit_prompt_snippet("ai-audit", full_integrity=True, pack_manifests_included=True)
             self.assertIn("untrusted data", prompt_on.lower())
-            self.assertIn("README_FOR_AI_AUDIT.md", prompt_on)
-            self.assertIn("repository-overview.md", prompt_on)
+            self.assertIn("README.md", prompt_on)
+            self.assertIn("MAP.md", prompt_on)
             self.assertIn("1_MANIFEST.json", prompt_on)
 
-            prompt_off = build_ai_audit_prompt_snippet("riri-ai-handoff", pack_manifests_included=False)
+            prompt_off = build_ai_audit_prompt_snippet("ai-audit", full_integrity=True, pack_manifests_included=False)
             self.assertNotIn("1_MANIFEST.json", prompt_off)
             self.assertIn("--no-pack-manifest", prompt_off)
 
@@ -1097,7 +1135,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             )
             dashboard = SimpleNamespace(
                 root=fake_root,
-                repo_handoff_dir=Value("riri-ai-handoff"),
+                repo_handoff_dir=Value("ai-audit"),
+                repo_full_integrity=Value(False),
                 repo_pack_manifest=Value(True),
                 status=Value(""),
                 _log=mock.Mock(),
@@ -1107,7 +1146,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             self.assertTrue(RiriDashboard._copy_agents_pointer(dashboard))
             self.assertIn("complements (does not replace)", clipboard[0])
             self.assertTrue(RiriDashboard._copy_ai_audit_prompt(dashboard))
-            self.assertIn("README_FOR_AI_AUDIT.md", clipboard[0])
+            self.assertIn("ai-audit/README.md", clipboard[0])
             dashboard._show_selectable_copy_dialog.assert_not_called()
 
             tree_after = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
@@ -1166,6 +1205,30 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             # Present-mode pack with 1_MANIFEST.json intact returns None (allowed).
             (pack / "1_MANIFEST.json").write_text("{}", encoding="utf-8")
             self.assertIsNone(detect_manifest_free_pack_error(pack))
+
+            # V2-T22: AI-Only v2.0 numeric split folder returns actionable refusal without error.
+            ai_handoff = Path(folder) / "ai-audit"
+            ai_pack = ai_handoff / "1"
+            ai_pack.mkdir(parents=True)
+            (ai_handoff / "README.md").write_text("# AI Audit Map — Riri v2\n", encoding="utf-8")
+            (ai_handoff / "MAP.md").write_text("# Audit Map\n", encoding="utf-8")
+            (ai_pack / "i.md").write_text("`app.py`\n", encoding="utf-8")
+            refusal_ai = detect_manifest_free_pack_error(ai_pack)
+            self.assertIsNotNone(refusal_ai)
+            self.assertIn("AI-Only", refusal_ai)
+
+    def test_v2_t21_collision_decision_parsing_and_exit3_route(self) -> None:
+        """V2-T21: collision_detected RepoDecision parses strictly and routes to sibling retry."""
+        line = (
+            '[07:55:00.000] [REPO] RepoDecision: '
+            '{"colliding_paths":["ai-audit","README_riri.md"],"handoff_rel":"ai-audit",'
+            '"reason":"collision_detected","retry_flag":"--on-collision=sibling","schema_version":1}'
+        )
+        parsed = parse_repo_protocol_line(line)
+        self.assertIsNotNone(parsed)
+        kind, payload = parsed
+        self.assertEqual(kind, "RepoDecision")
+        self.assertEqual(repo_exit3_route(payload), "collision_detected")
 
 
 if __name__ == "__main__":

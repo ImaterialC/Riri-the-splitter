@@ -188,7 +188,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             self.assertIn(f"[REPO] repository_root={canonical_root}", output)
             self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
-            self.assertIn(f"[REPO] handoff_root={canonical_root / 'riri-ai-handoff'}", output)
+            self.assertIn(f"[REPO] handoff_root={canonical_root / 'ai-audit'}", output)
             self.assertIn("[REPO] is_git_repo=true", output)
             self.assertIn("[REPO] include_untracked=false", output)
             self.assertIn("[REPO] create_gitignore=False", output)
@@ -236,22 +236,39 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             ]
             self.assertEqual(len(published_lines), 1, output)
             published = json.loads(published_lines[0].split("] [REPO] RepoHandoffPublished: ", 1)[1])
-            self.assertEqual(published["schema_version"], 1)
-            self.assertEqual(published["handoff_rel"], "riri-ai-handoff")
-            self.assertEqual(Path(published["handoff_root"]).resolve(), (root / "riri-ai-handoff").resolve())
-            handoff = root / "riri-ai-handoff"
-            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
-            self.assertTrue((handoff / "handoff-manifest.json").is_file())
-            self.assertTrue((handoff / "README_FOR_AI_AUDIT.md").is_file())
-            self.assertTrue((handoff / "repository-overview.md").is_file())
-            self.assertTrue((handoff / "exclusions.json").is_file())
-            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["mode"], "repository_handoff")
-            self.assertEqual(manifest["schema_version"], 1)
-            self.assertEqual(manifest["files"][0]["canonical_path"], "sample.py")
+            self.assertEqual(published["schema_version"], 2)
+            self.assertEqual(published["layout_version"], 2)
+            self.assertIs(published["full_integrity"], False)
+            self.assertEqual(published["handoff_rel"], "ai-audit")
+            self.assertEqual(published["pointer_rel"], "README_riri.md")
+            self.assertEqual(Path(published["handoff_root"]).resolve(), (root / "ai-audit").resolve())
+            handoff = root / "ai-audit"
+            self.assertTrue((handoff / "README.md").is_file())
+            self.assertTrue((handoff / "MAP.md").is_file())
+            self.assertTrue((root / "README_riri.md").is_file())
+            self.assertFalse((handoff / ".riri-handoff-marker.json").exists())
+            self.assertFalse((handoff / "handoff-manifest.json").exists())
+            self.assertFalse((handoff / "exclusions.json").exists())
             self.assertFalse((handoff / ".ai-code-splitter-root.json").exists())
             self.assertFalse((root / ".ai-code-splitter-root.json").exists())
             self.assertFalse(any(path.name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for path in root.iterdir()))
+
+            # Clean default AI-Only handoff, then verify --full-integrity emits in-repo JSON manifests.
+            self.assertEqual(self._run("clean", handoff, "--yes")[0], 0)
+            code2, output2 = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--full-integrity",
+            )
+            self.assertEqual(code2, 0, output2)
+            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
+            self.assertTrue((handoff / "handoff-manifest.json").is_file())
+            self.assertTrue((handoff / "README.md").is_file())
+            self.assertTrue((handoff / "MAP.md").is_file())
+            self.assertTrue((handoff / "exclusions.json").is_file())
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["mode"], "repository_handoff")
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["layout_version"], 2)
+            self.assertEqual(manifest["files"][0]["canonical_path"], "sample.py")
 
     @staticmethod
     def _repo_decision(output: str) -> dict[str, object]:
@@ -327,7 +344,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             self.assertEqual(decision["reason"], "modified_or_extra")
             self.assertIsNone(decision["retry_flag"])
             self.assertEqual(decision["operation"], "split")
-            self.assertEqual(decision["handoff_rel"], "riri-ai-handoff")
+            self.assertEqual(decision["handoff_rel"], "ai-audit")
 
     def test_repo_clean_refusal_emits_modified_handoff_decision(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -336,15 +353,15 @@ class RepositoryCliPreflightTests(unittest.TestCase):
             with mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None):
                 code, output = self._run("split", root, "--repo-mode", "--include-untracked")
             self.assertEqual(code, 0, output)
-            handoff = root / "riri-ai-handoff"
-            (handoff / "README_FOR_AI_AUDIT.md").write_text("manual change\\n", encoding="utf-8")
+            handoff = root / "ai-audit"
+            (handoff / "README.md").write_text("manual change\\n", encoding="utf-8")
             code, clean_output = self._run("clean", handoff, "--yes")
             self.assertEqual(code, 3, clean_output)
             decision = self._repo_decision(clean_output)
             self.assertEqual(decision["reason"], "modified_or_extra")
             self.assertIsNone(decision["retry_flag"])
             self.assertEqual(decision["operation"], "clean")
-            self.assertEqual(decision["handoff_rel"], "riri-ai-handoff")
+            self.assertEqual(decision["handoff_rel"], "ai-audit")
 
     def test_non_repository_mode_stdout_matches_golden_legacy_snapshot(self) -> None:
         fixed_time = "2026-01-01 00:00:00"
@@ -436,7 +453,7 @@ class RepositoryCliPreflightTests(unittest.TestCase):
     def test_repo_mode_dry_run_root_ignore_conflict_returns_two_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = self._make_git_repo(Path(folder) / "repo")
-            (root / ".gitignore").write_text("riri-ai-handoff/\n", encoding="utf-8")
+            (root / ".gitignore").write_text("ai-audit/\n", encoding="utf-8")
             (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
             before = self._snapshot(root)
             with mock.patch(
@@ -485,28 +502,48 @@ class RepositoryCliPreflightTests(unittest.TestCase):
 
     def test_t24_cli_help_and_safe_quoted_discoverability_snippets(self) -> None:
         help_text = engine.build_parser()._subparsers._group_actions[0].choices["split"].format_help()
-        self.assertIn("--no-pack-manifest", help_text)
-        self.assertIn("generated by default", help_text)
+        for expected_flag in ("--no-pack-manifest", "--full-integrity", "--no-root-pointer", "--map-hashes", "--on-collision"):
+            self.assertIn(expected_flag, help_text)
 
         snippets = engine._format_repo_cli_snippets(
-            Path("/tmp/my project/riri-ai-handoff"),
-            "riri-ai-handoff",
+            Path("/tmp/my project/ai-audit"),
+            "ai-audit",
+            full_integrity=True,
             pack_manifests_included=False,
+            pointer_rel="README_riri.md",
         )
         joined = "\n".join(snippets)
-        self.assertIn("README_FOR_AI_AUDIT.md", joined)
+        self.assertIn("ai-audit/README.md", joined)
+        self.assertIn("README_riri.md", joined)
         self.assertIn("--no-pack-manifest", joined)
-        self.assertIn("'/tmp/my project/riri-ai-handoff'", joined)
+        self.assertIn("'/tmp/my project/ai-audit'", joined)
         self.assertIn("PowerShell", joined)
 
         tricky = engine._format_repo_cli_snippets(
-            Path("/tmp/a$b&c'd/riri-ai-handoff"),
-            "riri-ai-handoff",
+            Path("/tmp/a$b&c'd/ai-audit"),
+            "ai-audit",
+            full_integrity=True,
             pack_manifests_included=True,
         )
         tricky_text = "\n".join(tricky)
         self.assertIn("a$b&c''d", tricky_text)
         self.assertIn("cmd metacharacters", tricky_text)
+
+    def test_v2_cli_repo_only_flags_require_repo_mode(self) -> None:
+        """V2-T20 CLI: Repository v2 flags fail with exit 2 without --repo-mode."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            for extra in (
+                ("--full-integrity",),
+                ("--no-root-pointer",),
+                ("--map-hashes",),
+                ("--on-collision=sibling",),
+            ):
+                with self.subTest(extra=extra):
+                    code, out = self._run("split", root, *extra, "--dry-run")
+                    self.assertEqual(code, 2, out)
+                    self.assertIn("--repo-mode", out)
 
 
 if __name__ == "__main__":

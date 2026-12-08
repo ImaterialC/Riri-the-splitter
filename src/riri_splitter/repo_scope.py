@@ -18,7 +18,10 @@ from typing import Optional, Union
 
 PathLike = Union[str, os.PathLike[str]]
 
-DEFAULT_HANDOFF_REL = "riri-ai-handoff"
+DEFAULT_HANDOFF_REL = "ai-audit"
+ROOT_POINTER_FILENAME = "README_riri.md"
+V2_README_SENTINEL = "# AI Audit Map — Riri v2"
+V2_POINTER_SENTINEL = "# Riri AI Audit Pointer"
 MAX_GIT_FILE_BYTES = 4096
 MAX_PARENT_WALK = 256
 MAX_STABLE_SOURCE_ID_LENGTH = 120
@@ -479,6 +482,33 @@ def has_case_insensitive_collision(repository_root: PathLike, relative_path: Pat
     return find_case_insensitive_collision(repository_root, relative_path) is not None
 
 
+def validate_handoff_parent_and_syntax(
+    repository_root: PathLike,
+    handoff_rel: PathLike = DEFAULT_HANDOFF_REL,
+) -> tuple[Path, str, Path]:
+    """Validate repo root, handoff_rel syntax, and ancestor parents without failing on leaf collision."""
+    root = _canonical_existing_directory(repository_root, label="repository_root")
+    parts = _validate_repo_relative_parts(handoff_rel, label="handoff_rel")
+    parent_parts = parts[:-1]
+    if parent_parts:
+        parent_rel = "/".join(parent_parts)
+        parent_candidate = root.joinpath(*parent_parts)
+        _assert_no_reparse_points_in_path(parent_candidate)
+        collision = find_case_insensitive_collision(root, parent_rel)
+        if collision is not None:
+            raise ScopePathError("handoff parent collides with an existing path under case-insensitive comparison")
+        current = root
+        for part in parent_parts:
+            current = current / part
+            info = _lstat_optional(current)
+            if info is None:
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                raise ScopePathError("An existing handoff path component is not a directory")
+    norm_rel = "/".join(parts)
+    return root, norm_rel, root.joinpath(*parts)
+
+
 def resolve_handoff_root(repository_root: PathLike, handoff_rel: PathLike = DEFAULT_HANDOFF_REL) -> Path:
     """Resolve a safe in-repository handoff directory without following links."""
     root = _canonical_existing_directory(repository_root, label="repository_root")
@@ -647,9 +677,12 @@ __all__ = [
     "MAX_GIT_FILE_BYTES",
     "MAX_PARENT_WALK",
     "MAX_STABLE_SOURCE_ID_LENGTH",
+    "ROOT_POINTER_FILENAME",
     "RepoDetectionResult",
     "RepositoryScope",
     "ScopePathError",
+    "V2_POINTER_SENTINEL",
+    "V2_README_SENTINEL",
     "create_manual_repository_scope",
     "detect_repository_root",
     "find_case_insensitive_collision",
@@ -660,4 +693,5 @@ __all__ = [
     "promote_scan_scope_to_repository_root",
     "resolve_handoff_root",
     "to_repo_relative_posix",
+    "validate_handoff_parent_and_syntax",
 ]

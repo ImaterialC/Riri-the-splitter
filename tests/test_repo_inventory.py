@@ -217,6 +217,7 @@ class RepositoryInventoryTests(unittest.TestCase):
                 b"riri-ai-handoff\x00"
                 b"riri-ai-handoff/\x00"
                 b"riri-ai-handoff/handoff-manifest.json\x00"
+                b"riri-ai-handoff/README.md\x00"
             ),
         )
 
@@ -933,7 +934,12 @@ class RepositoryInventoryTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(
             command[1:],
-            ["--no-optional-locks", "--no-pager", "config", "--global", "--path", "--get", "core.excludesFile"],
+            [
+                "--no-optional-locks", "--no-pager",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.untrackedCache=false",
+                "config", "--global", "--path", "--get", "core.excludesFile",
+            ],
         )
         self.assertNotEqual(Path(run.call_args.kwargs["cwd"]).resolve(), root.resolve())
 
@@ -1530,6 +1536,60 @@ class RepositoryInventoryTests(unittest.TestCase):
             self.build_fallback(scope, self.args(no_gitignore=True))
         self.assertEqual(caught.exception.exit_code, 2)
         self.assertIn("--include-untracked", str(caught.exception))
+
+    def test_v2_t18_anti_self_ingestion_and_pointer_gitignore_guard(self):
+        """V2-T18: Anti-self-ingestion skips active, ledger-owned sibling, sentinel, pointer, and legacy trees."""
+        root, scope = self.make_scope(git=False)
+        (root / "src.py").write_text("x = 1\n", encoding="utf-8")
+
+        # Legacy v1 tree with valid marker
+        legacy = root / "riri-ai-handoff" / "packs" / "p_part"
+        legacy.mkdir(parents=True)
+        (root / "riri-ai-handoff" / ".riri-handoff-marker.json").write_text(
+            json.dumps({"tool_id": "riri_splitter", "output_kind": "repository_handoff", "schema_version": 1}),
+            encoding="utf-8",
+        )
+        (legacy / "1_fake.py").write_text("bad = 1\n", encoding="utf-8")
+
+        # AI-Only v2.0 sentinel directory (no JSON files!)
+        sentinel = root / "cloned-audit"
+        (sentinel / "1").mkdir(parents=True)
+        (sentinel / "README.md").write_text("# AI Audit Map — Riri v2\n", encoding="utf-8")
+        (sentinel / "MAP.md").write_text("# AI Audit Map\n", encoding="utf-8")
+        (sentinel / "1" / "1.py").write_text("bad = 2\n", encoding="utf-8")
+
+        # Root pointer files (matching actual V2_POINTER_SENTINEL)
+        (root / "README_riri.md").write_text("# Riri AI Audit Pointer\nSee ai-audit/README.md\n", encoding="utf-8")
+        (root / "README_riri_2.md").write_text("# Riri AI Audit Pointer\nSee ai-audit-2/README.md\n", encoding="utf-8")
+
+        # Custom ledger-owned handoff dir without sentinel file inside
+        from riri_splitter import repo_ledger
+        custom_owned = root / "custom-ledger-audit"
+        custom_owned.mkdir()
+        (custom_owned / "notes.md").write_text("custom\n", encoding="utf-8")
+
+        with mock.patch.object(
+            repo_ledger,
+            "list_owned_paths_for_repo",
+            return_value={"handoff_dirs": {"custom-ledger-audit"}, "pointers": {"README_riri.md"}},
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(include_untracked=True, all_extensions=True), engine_module=engine,
+            )
+            scanned_files, _ = engine.scan_source_files(root, None, filter_extensions=False)
+
+        plan_paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(plan_paths, {"src.py"})
+        self.assertEqual([p.name for p in scanned_files], ["src.py"])
+
+        # Root pointer ignored by .gitignore fails closed (exit 2).
+        (root / ".gitignore").write_text("README_riri.md\n", encoding="utf-8")
+        args_ptr = self.args(include_untracked=True)
+        args_ptr.no_root_pointer = False
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope, args_ptr)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("README_riri.md", str(caught.exception))
 
 
 if __name__ == "__main__":
