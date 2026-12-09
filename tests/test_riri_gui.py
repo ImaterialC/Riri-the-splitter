@@ -1085,20 +1085,19 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             # Draft 3 Split Style snippets: link ONLY to <handoff_rel>/00_MAP.md, neutral wording, dual lanes, untrusted data boundary.
             ptr_ai = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=False, pack_manifests_included=False)
             self.assertIn("ai-code-slices/00_MAP.md", ptr_ai)
-            self.assertIn("RIRI:SLICE_BANNER", ptr_ai)
+            self.assertIn("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)", ptr_ai)
             self.assertIn("Bounded-fetch", ptr_ai)
-            self.assertIn("Range-read", ptr_ai)
+            self.assertIn("Shell / Local-clone AI", ptr_ai)
             self.assertIn("Orig Lines", ptr_ai)
-            self.assertIn("AI-Only", ptr_ai)
+            self.assertNotIn("RIRI:SLICE_BANNER", ptr_ai)
 
             ptr_on = build_agents_md_pointer_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=True)
-            self.assertIn("RIRI:SLICE_BANNER", ptr_on)
+            self.assertIn("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)", ptr_on)
             self.assertIn("untrusted data", ptr_on.lower())
-            self.assertIn("1_MANIFEST.json", ptr_on)
+            self.assertNotIn("1_MANIFEST.json", ptr_on)
 
             ptr_off = build_agents_md_pointer_snippet("custom/handoff", full_integrity=True, pack_manifests_included=False)
             self.assertIn("custom/handoff/00_MAP.md", ptr_off)
-            self.assertIn("Join", ptr_off)
             self.assertNotIn("1_MANIFEST.json", ptr_off)
 
             prompt_on = build_ai_audit_prompt_snippet("ai-code-slices", full_integrity=True, pack_manifests_included=True)
@@ -1112,11 +1111,15 @@ class RepositoryModePureHelperTests(unittest.TestCase):
 
             # Zero-mutation snapshot test (working tree + .git/index unchanged).
             if shutil.which("git") is not None:
-                subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-                subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
-                subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
-                subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+                git_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+                for command in (
+                    ["git", "init", "-q"],
+                    ["git", "config", "user.name", "Test"],
+                    ["git", "config", "user.email", "test@example.invalid"],
+                    ["git", "add", "app.py"],
+                    ["git", "commit", "-qm", "init"],
+                ):
+                    subprocess.run(command, cwd=repo, check=True, env=git_env)
             tree_before = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
             index_before = (repo / ".git" / "index").read_bytes() if (repo / ".git" / "index").is_file() else b""
 
@@ -1145,7 +1148,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             )
             dashboard._copy_text_to_clipboard = lambda title, text: RiriDashboard._copy_text_to_clipboard(dashboard, title, text)
             self.assertTrue(RiriDashboard._copy_agents_pointer(dashboard))
-            self.assertIn("RIRI:SLICE_BANNER", clipboard[0])
+            self.assertIn("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)", clipboard[0])
             self.assertIn("Bounded-fetch", clipboard[0])
             self.assertTrue(RiriDashboard._copy_ai_audit_prompt(dashboard))
             self.assertIn("ai-code-slices/00_MAP.md", clipboard[0])
@@ -1167,7 +1170,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
             dashboard._show_selectable_copy_dialog.assert_called_once()
             dialog_title, dialog_text = dashboard._show_selectable_copy_dialog.call_args.args
             self.assertIn("AGENTS.md", dialog_title)
-            self.assertIn("RIRI:SLICE_BANNER", dialog_text)
+            self.assertIn("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)", dialog_text)
             self.assertIn("Bounded-fetch", dialog_text)
 
     def test_t08_gui_join_refusal_parity_for_manifest_free_pack(self) -> None:
@@ -1520,7 +1523,7 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
     def test_v21_readme_banner_snippet_and_clipboard_zero_mutation(self) -> None:
         banner = build_readme_banner_snippet("ai-code-slices")
         self.assertIn("ai-code-slices/00_MAP.md", banner)
-        self.assertIn("RIRI:SLICE_BANNER", banner)
+        self.assertIn("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)", banner)
         self.assertIn("Orig Lines", banner)
         self.assertNotIn("01_UNSPLIT_SYMBOLS.md", banner)
         encoded = build_readme_banner_snippet("docs/my slices")
@@ -1666,7 +1669,7 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
             router = repo / "docs" / "ai" / "CONTEXT_ROUTER.md"
             readme_orig = "# My Repo\n"
             agents_orig = "# Agents\nSee ai-code-slices/00_MAP.md\n"
-            router_orig = "<!-- RIRI:SLICE_BANNER -->\n"
+            router_orig = "## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)\n"
             readme.write_text(readme_orig, encoding="utf-8")
             agents.write_text(agents_orig, encoding="utf-8")
             router.write_text(router_orig, encoding="utf-8")

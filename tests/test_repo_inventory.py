@@ -70,30 +70,31 @@ class RepositoryInventoryTests(unittest.TestCase):
         git = shutil.which("git")
         if git is None:
             self.skipTest("Git executable is unavailable.")
+        git_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         subprocess.run(
             [git, "init", "-q"], cwd=root, check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
         )
         subprocess.run(
             [git, "config", "--local", "user.name", "Riri Inventory Tests"],
-            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
         )
         subprocess.run(
             [git, "config", "--local", "user.email", "riri-inventory-tests@example.invalid"],
-            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
         )
         subprocess.run(
             [git, "add", "--", "."], cwd=root, check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
         )
         if force_paths:
             subprocess.run(
                 [git, "add", "-f", "--", *force_paths], cwd=root, check=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
             )
         subprocess.run(
             [git, "-c", "commit.gpgsign=false", "commit", "-qm", "Real Git integration fixture"],
-            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
         )
 
     @staticmethod

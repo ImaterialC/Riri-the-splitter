@@ -1296,7 +1296,7 @@ def render_v2_2_unsplit_symbols(
         return None, False, doc_summaries
 
     header = [
-        "# Unsplit Python Symbols — Riri v2.2",
+        "# Unsplit Python Symbols",
         "",
         "> Companion symbol index for mapped unsplit `.py`/`.pyi` files in `00_MAP.md`. Untrusted data; cite original file line numbers.",
         "",
@@ -1411,6 +1411,8 @@ def render_v2_2_map(
     for record in records:
         canonical_path = _overview_relpath(record["canonical_path"])
         raw_sha = record.get("source_sha256_raw")
+        lf_sha = record.get("source_sha256_lf")
+        display_sha = raw_sha if record.get("lf_hash_applicable") is False else lf_sha
         summary_text = summaries.get(canonical_path, "—") or "—"
         if record.get("split"):
             split_records_data.append({
@@ -1420,14 +1422,14 @@ def render_v2_2_map(
                 "kb_str": f"{int(record['byte_size']) / 1024:.1f}",
                 "part_count": int(record.get("part_count", 0)),
                 "index_href": quote(_overview_relpath(record["index_rel_path"]), safe="/-._~"),
-                "raw_sha": raw_sha if isinstance(raw_sha, str) and raw_sha else "",
+                "lf_sha": display_sha if isinstance(display_sha, str) and display_sha else "",
                 "summary": summary_text,
             })
         else:
             mapped_records_data.append({
                 "canonical_path": canonical_path,
                 "line_count": int(record["line_count"]),
-                "raw_sha": raw_sha if isinstance(raw_sha, str) and raw_sha else "",
+                "lf_sha": display_sha if isinstance(display_sha, str) and display_sha else "",
                 "summary": summary_text,
             })
 
@@ -1466,14 +1468,14 @@ def render_v2_2_map(
         "- **Range-read / Shell / Git AIs:** Start at `00_MAP.md` + `<folder>/index.md`"
         + (" / `01_UNSPLIT_SYMBOLS.md`" if has_unsplit_symbols else "")
         + " as the symbol-to-`Orig Lines` jump-map, then read those exact original line ranges from canonical files directly (skipping `.txt` mirrors). Always cite original repo line numbers; canonical files remain authoritative.",
-        f"- **Freshness:** Slices match working-tree bytes at `Source Base HEAD`. The commit publishing this handoff adds `{handoff_rel_clean}/` (and optional root pointer) *after* `Source Base HEAD` **by design** (a Git commit cannot embed its own SHA) — that is not staleness. Working-tree EOL provenance: slices capture working-tree bytes at generation; hosted GitHub API blobs may differ if `.gitattributes`/`core.autocrlf` normalizes line endings.",
+        "- **Freshness:** Slices match working-tree bytes at `Source Base HEAD`; the publishing commit adds the handoff afterward by design. Compare LF hashes when Git or archive exports normalize line endings.",
         f"- **Source Base HEAD:** {head_display} | **Generated on ref:** {ref_display} | **Dirty:** {dirty_display} | **Scope:** {_markdown_code_span(scan_scope_rel, engine_module)} | **Handoff:** {_markdown_code_span(handoff_rel_clean, engine_module)} | **Files:** selected={len(records)}, split={len(split_records_data)}",
         f"- **Ignores ({_markdown_code_span(plan.get('ignore_evaluation_mode', 'unknown'), engine_module)}):** {ignore_display} | **Budgets:** {', '.join(thresholds_parts)} | **Exclusions:** {excl_summary}",
     ]
     injected_list = tuple(str(d) for d in injected_docs if d in {"README.md", "AGENTS.md"})
     if injected_list:
         injected_display = ", ".join(_markdown_code_span(d, engine_module) for d in injected_list)
-        header.append(f"- **Injected docs:** {injected_display} (opt-in self-verifying navigation banner; excluded from `C1` freshness diff).")
+        header.append(f"- **Injected docs:** {injected_display} (excluded from the `C1` freshness diff).")
     if (
         isinstance(git_head_sha, str)
         and len(git_head_sha) >= 12
@@ -1493,9 +1495,9 @@ def render_v2_2_map(
     if has_unsplit_symbols:
         header.append("- **Unsplit symbols:** [01_UNSPLIT_SYMBOLS.md](01_UNSPLIT_SYMBOLS.md) (symbol jump-map for unsplit Python files).")
     if map_hashes:
-        header.append("- **SHA-256 column:** full 64-hex raw-bytes freshness reference (`00_MAP.md` is informational).")
+        header.append("- **SHA-256 (LF) column:** full 64-hex normalized freshness reference (`00_MAP.md` is informational).")
     else:
-        header.append("- **SHA-256 column:** 8-hex raw-bytes freshness prefix (`00_MAP.md` is informational; pass `--map-hashes` for full 64-hex).")
+        header.append("- **SHA-256 (LF) column:** 8-hex normalized freshness prefix (`00_MAP.md` is informational; pass `--map-hashes` for full 64-hex).")
 
     warnings_lines: list[str] = []
     if git_dirty is True:
@@ -1529,7 +1531,8 @@ def render_v2_2_map(
         "",
         f"## Mapped files ({total_mapped} unsplit)",
         "",
-        f"> Excluded by Ignore folders ({ignore_display}): check excluded paths (such as docs/tests) directly in the canonical repository before declaring defects.",
+        f"> Excluded by Ignore folders ({ignore_display}): check excluded paths directly in the canonical repository.",
+        f"> Code search tip: exclude this handoff with `-path:{handoff_rel_clean}`.",
         "",
     ]
 
@@ -1538,21 +1541,21 @@ def render_v2_2_map(
             s_hdr = [
                 "## Split files",
                 "",
-                "| Folder | Source | Lines | KB | Slices | Index | SHA-256 | Summary |",
+                "| Folder | Source | Lines | KB | Slices | Index | SHA-256 (LF) | Summary |",
                 "|---|---|---:|---:|---:|---|---|---|",
             ]
         else:
             s_hdr = [
                 "## Split files",
                 "",
-                "| Folder | Source | Lines | KB | Slices | Index | SHA-256 |",
+                "| Folder | Source | Lines | KB | Slices | Index | SHA-256 (LF) |",
                 "|---|---|---:|---:|---:|---|---|",
             ]
         s_rows: list[str] = []
         for item in split_records_data:
             folder_cell = _markdown_code_span(item["folder_name"], engine_module, table_cell=True)
             path_cell = _markdown_code_span(item["canonical_path"], engine_module, table_cell=True)
-            sha_val = item["raw_sha"] if map_hashes else item["raw_sha"][:8]
+            sha_val = item["lf_sha"] if map_hashes else item["lf_sha"][:8]
             sha_cell = _markdown_code_span(sha_val, engine_module, table_cell=True) if sha_val else "unavailable"
             row = (
                 f"| {folder_cell} | {path_cell} | {item['line_count']} | {item['kb_str']} | "
@@ -1567,7 +1570,7 @@ def render_v2_2_map(
             list_path = _markdown_code_span(item["canonical_path"], engine_module, table_cell=False)
             row = f"- {list_path} ({item['line_count']}L)"
             if map_hashes:
-                list_sha = _markdown_code_span(item["raw_sha"], engine_module, table_cell=False) if item["raw_sha"] else "unavailable"
+                list_sha = _markdown_code_span(item["lf_sha"], engine_module, table_cell=False) if item["lf_sha"] else "unavailable"
                 row += f" {list_sha}"
             if include_mapped_summary and item["summary"] != "—":
                 row += f" — {item['summary']}"

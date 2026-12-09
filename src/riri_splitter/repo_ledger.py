@@ -578,9 +578,18 @@ def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") ->
         if target != _ALLOWED_DOC_TARGETS[raw_key]:
             raise LedgerSafetyError(f"{label}[{raw_key}].target is invalid: {target!r}.")
         h_rel = normalize_handoff_rel(record.get("handoff_rel"))
-        banner_sha = record.get("banner_sha256")
-        if not isinstance(banner_sha, str) or _HEX12_RE.fullmatch(banner_sha) is None:
-            raise LedgerSafetyError(f"{label}[{raw_key}].banner_sha256 is invalid.")
+        injected_text = record.get("injected_text")
+        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text or len(injected_text.encode("utf-8")) > 8192:
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text is invalid.")
+        if "<!--" in injected_text or "-->" in injected_text or any(line.startswith(">") for line in injected_text.split("\n")):
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text contains forbidden Markdown content.")
+        try:
+            from . import repo_doc_banner
+            expected_lines, expected_text = repo_doc_banner.render_doc_banner_lines(target, h_rel)
+        except Exception as exc:
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text cannot be validated: {exc}") from exc
+        if injected_text != expected_text:
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text does not match its target and handoff_rel.")
         orig_sha = record.get("original_sha256")
         expected_stripped_sha = record.get("expected_stripped_sha256", orig_sha)
         post_sha = record.get("post_inject_sha256")
@@ -603,7 +612,7 @@ def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") ->
             "rel_path": raw_key,
             "target": target,
             "handoff_rel": h_rel,
-            "banner_sha256": banner_sha,
+            "injected_text": injected_text,
             "original_sha256": orig_sha,
             "expected_stripped_sha256": expected_stripped_sha,
             "original_byte_size": orig_size,
@@ -649,9 +658,18 @@ def _validate_pending_doc_actions(raw_actions: Any, *, label: str = "pending_pub
             raise LedgerSafetyError(f"{label}.pre_byte_size is invalid.")
         if isinstance(post_size, bool) or not isinstance(post_size, int) or post_size < 0:
             raise LedgerSafetyError(f"{label}.post_byte_size is invalid.")
-        banner_sha = item.get("banner_sha256")
-        if not isinstance(banner_sha, str) or _HEX12_RE.fullmatch(banner_sha) is None:
-            raise LedgerSafetyError(f"{label}.banner_sha256 is invalid.")
+        injected_text = item.get("injected_text")
+        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text or len(injected_text.encode("utf-8")) > 8192:
+            raise LedgerSafetyError(f"{label}.injected_text is invalid.")
+        if "<!--" in injected_text or "-->" in injected_text or any(line.startswith(">") for line in injected_text.split("\n")):
+            raise LedgerSafetyError(f"{label}.injected_text contains forbidden Markdown content.")
+        try:
+            from . import repo_doc_banner
+            _lines, expected_text = repo_doc_banner.render_doc_banner_lines(target, h_rel)
+        except Exception as exc:
+            raise LedgerSafetyError(f"{label}.injected_text cannot be validated: {exc}") from exc
+        if injected_text != expected_text:
+            raise LedgerSafetyError(f"{label}.injected_text does not match its target and handoff_rel.")
         bak = item.get("backup_filename")
         if bak is not None and bak != "":
             if not isinstance(bak, str) or _BACKUP_FILENAME_RE.fullmatch(bak) is None:
@@ -665,7 +683,7 @@ def _validate_pending_doc_actions(raw_actions: Any, *, label: str = "pending_pub
             "pre_byte_size": pre_size,
             "post_sha256": post_sha,
             "post_byte_size": post_size,
-            "banner_sha256": banner_sha,
+            "injected_text": injected_text,
             "backup_filename": str(bak or ""),
             "created_new_backup": bool(item.get("created_new_backup", False)),
         })

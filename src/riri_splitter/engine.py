@@ -18,6 +18,7 @@ import argparse
 from array import array
 from bisect import bisect_left, bisect_right
 import ast
+import codecs
 import fnmatch
 import hashlib
 import math
@@ -301,6 +302,20 @@ class Analysis:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _source_lf_hash_fields(raw: bytes, encoding: str, bom: bytes) -> dict[str, Any]:
+    """Match repo_handoff.hash_source_dual() normalization for an in-memory source."""
+    normalized = str(encoding or "auto").casefold().replace("_", "-")
+    try:
+        normalized = codecs.lookup(encoding).name.casefold().replace("_", "-") if encoding and encoding != "auto" else normalized
+    except LookupError:
+        pass
+    wide = normalized.startswith(("utf-16", "utf16", "utf-32", "utf32")) or bom.startswith(
+        (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
+    )
+    lf_bytes = raw if wide else raw.replace(b"\r\n", b"\n")
+    return {"source_sha256_lf": sha256_bytes(lf_bytes), "lf_hash_applicable": not wide}
 
 
 def sha256_file(path: Path) -> str:
@@ -2800,6 +2815,7 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         if part_dir_override is not None:
             manifest["repository_handoff_pack"] = True
         if repo_v2_layout:
+            manifest.update(_source_lf_hash_fields(raw, codec, bom))
             manifest["layout_version"] = 4
             manifest["git_head_short"] = git_head_short
             manifest["top_level_imports"] = list(analysis.top_level_imports[:40])
@@ -3646,7 +3662,16 @@ def render_v2_2_source_index(manifest: dict[str, Any]) -> str:
         else "unavailable"
     )
     raw_sha = str(manifest.get("source_sha256", "") or "")
-    sha12_display = format_markdown_code_span(raw_sha[:12]) if len(raw_sha) >= 12 else "unavailable"
+    lf_sha = str(manifest.get("source_sha256_lf", "") or "")
+    if manifest.get("lf_hash_applicable") is False:
+        display_sha = raw_sha
+    else:
+        display_sha = lf_sha
+    sha12_display = display_sha[:12] if len(display_sha) >= 12 else "unavailable"
+    limits = manifest.get("limits") if isinstance(manifest.get("limits"), Mapping) else manifest.get("config", {})
+    limits = limits if isinstance(limits, Mapping) else {}
+    max_bytes = limits.get("max_bytes")
+    max_tokens = limits.get("max_tokens")
 
     all_decl_symbols = [
         item for item in manifest.get("symbols", [])
@@ -3675,7 +3700,7 @@ def render_v2_2_source_index(manifest: dict[str, Any]) -> str:
         f"# {format_markdown_code_span(manifest['source_relative_path'])} — "
         f"{int(manifest['source_lines'])}L | {kb_total} KB | "
         f"{format_markdown_code_span(manifest['parser'])} ({sanitize_markdown_display(manifest['parse_status'])}) | "
-        f"Base: {head_display} | sha256:{sha12_display}",
+        f"Base: {head_display} | sha256-lf:{sha12_display}",
         rule_line,
     ]
     header_lines.extend(_v2_2_render_context_section(manifest, top_classes))
@@ -3693,6 +3718,17 @@ def render_v2_2_source_index(manifest: dict[str, Any]) -> str:
         orig_range = f"{int(part['start_line'])}-{int(part['end_line'])}"
         kb_str = f"{int(part['raw_bytes']) / 1024:.1f}"
         span_str = _v2_2_part_span_label(part, all_decl_symbols)
+        p_start, p_end = int(part["start_line"]), int(part["end_line"])
+        starting_symbols = [
+            sym for sym in all_decl_symbols
+            if p_start <= int(sym.get("start_line", 0)) <= p_end and not bool(sym.get("is_nested"))
+        ]
+        if any(sym.get("kind") != "class" for sym in starting_symbols):
+            starting_symbols = [sym for sym in starting_symbols if sym.get("kind") != "class"]
+        over_bytes = isinstance(max_bytes, int) and int(part.get("raw_bytes", 0)) > max_bytes
+        over_tokens = isinstance(max_tokens, int) and int(part.get("est_tokens", 0)) > max_tokens
+        if len(starting_symbols) == 1 and (over_bytes or over_tokens):
+            span_str += " (over budget: single symbol)"
         header_lines.append(f"| {part_num} | [{part_label}]({part_href}) | {orig_range} | {kb_str} | {span_str} |")
 
     warnings = manifest.get("warnings", [])

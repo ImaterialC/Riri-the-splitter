@@ -432,8 +432,8 @@ class RelativePathAndIdTests(unittest.TestCase):
             make_v2_2_folder_names,
         )
 
-        self.assertEqual(V2_2_MAP_SENTINEL, "# AI Code Slices Map — Riri v2.2")
-        self.assertEqual(V2_2_POINTER_SENTINEL, "# AI Code Slices — Riri v2.2")
+        self.assertEqual(V2_2_MAP_SENTINEL, "# AI Code Slices Map")
+        self.assertEqual(V2_2_POINTER_SENTINEL, "# AI Code Slices")
 
         # s_ guard: Windows reserved (incl. CON.foo), ^\d\d_, packs, meta filenames, dotfiles
         guarded = make_v2_2_folder_names([

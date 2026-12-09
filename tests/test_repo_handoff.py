@@ -23,6 +23,17 @@ from riri_splitter import engine, repo_handoff, repo_ledger, repo_publish, repo_
 
 class RepositoryHandoffTestSupport(unittest.TestCase):
     @staticmethod
+    def _git_env() -> dict[str, str]:
+        # The host runner may inject partial GIT_CONFIG_* variables for its
+        # own authentication. Keep them out of temporary test repositories.
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.upper().startswith("GIT_")
+        }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    @staticmethod
     def _run(*args: object) -> tuple[int, str]:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -37,12 +48,14 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
 
     @staticmethod
     def _commit_git_files(root: Path, paths: tuple[str, ...]) -> str:
+        git_env = RepositoryHandoffTestSupport._git_env()
         subprocess.run(
             ["git", "init", "-q"],
             cwd=root,
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=git_env,
         )
         for key, value in (
             ("user.name", "Riri Gate 5 Tests"),
@@ -54,6 +67,7 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=git_env,
             )
         subprocess.run(
             ["git", "add", "--", *paths],
@@ -61,6 +75,7 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=git_env,
         )
         subprocess.run(
             ["git", "commit", "-qm", "Gate 5 tracked fixture"],
@@ -68,6 +83,7 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=git_env,
         )
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -75,6 +91,7 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=git_env,
             text=True,
         )
         return result.stdout.strip()
@@ -96,6 +113,37 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
 
 
 class RepositoryHandoffHashTests(RepositoryHandoffTestSupport):
+    def test_repo_index_uses_lf_sha_fallback_and_marks_single_symbol_over_budget(self) -> None:
+        lf_sha = "a" * 64
+        raw_sha = "b" * 64
+        manifest = {
+            "source_relative_path": "src/large.py",
+            "source_bytes": 200,
+            "source_lines": 10,
+            "parser": "python_ast",
+            "parse_status": "ok",
+            "source_sha256": raw_sha,
+            "source_sha256_lf": lf_sha,
+            "lf_hash_applicable": True,
+            "git_head_short": "1234567",
+            "config": {"max_bytes": 100, "max_tokens": 40},
+            "symbols": [{
+                "name": "large_function", "qualified_name": "large_function", "kind": "function",
+                "start_line": 1, "end_line": 10, "is_nested": False,
+            }],
+            "parts": [{
+                "number": 1, "filename": "P01.py", "start_line": 1, "end_line": 10,
+                "raw_bytes": 200, "est_tokens": 50, "enclosing_scope": "module",
+            }],
+        }
+        index = engine.render_v2_2_source_index(manifest)
+        self.assertIn(f"sha256-lf:{lf_sha[:12]}", index.splitlines()[0])
+        self.assertIn("(over budget: single symbol)", index)
+
+        manifest["lf_hash_applicable"] = False
+        fallback = engine.render_v2_2_source_index(manifest)
+        self.assertIn(f"sha256-lf:{raw_sha[:12]}", fallback.splitlines()[0])
+
     def test_dual_hash_normalizes_only_crlf_across_fd_chunk_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "boundary.bin"
@@ -1053,7 +1101,7 @@ class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
             index_text = (handoff / split_rec["index_rel_path"]).read_text(encoding="utf-8")
             self.assertIn("`src/core_mod.py`", index_text.splitlines()[0])
             self.assertIn("Base:", index_text.splitlines()[0])
-            self.assertIn("sha256:", index_text.splitlines()[0])
+            self.assertIn("sha256-lf:", index_text.splitlines()[0])
             self.assertIn("Orig Lines", index_text)
             self.assertIn("| Span |", index_text)
             self.assertNotIn("Enclosing Scope", index_text)
@@ -1356,6 +1404,7 @@ class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
                 st = subprocess.run(
                     ["git", "--no-optional-locks", "status", "--porcelain=v1"],
                     cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=self._git_env(),
                 ).stdout
                 return idx, cfg, st
 
@@ -1387,7 +1436,10 @@ class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
             (root / "extra_untracked.py").unlink()
 
             # Detached HEAD -> git_ref == "detached".
-            subprocess.run(["git", "checkout", "-q", "--detach", head_sha], cwd=root, check=True)
+            subprocess.run(
+                ["git", "checkout", "-q", "--detach", head_sha], cwd=root, check=True,
+                env=self._git_env(),
+            )
             idx_b3, cfg_b3, _ = _git_snapshot()
             code3, out3, handoff = self._gen(root, "--no-pack-manifest")
             self.assertEqual(code3, 0, out3)
@@ -1459,7 +1511,7 @@ class RepositoryModeV11Tests(RepositoryHandoffTestSupport):
             code, out, handoff = self._gen(root, "--no-pack-manifest", "--ignore", "docs", "--ignore", "backups")
             self.assertEqual(code, 0, out)
             map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
-            self.assertIn("| SHA-256 |", map_text)
+            self.assertIn("| SHA-256 (LF) |", map_text)
             self.assertNotRegex(map_text, r"[0-9a-f]{64}")
             self.assertIn("`docs`, `backups`", map_text)
             self.assertIn("threshold_lines=", map_text)
@@ -1625,7 +1677,7 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             self.assertEqual(code, 0, out)
             handoff = root / "ai-code-slices"
             map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
-            self.assertIn("| SHA-256 |", map_text)
+            self.assertIn("| SHA-256 (LF) |", map_text)
             self.assertRegex(map_text, r"[0-9a-f]{64}")
             self.assertNotIn("&#95;", map_text)
             pack_dir = next(d for d in handoff.iterdir() if d.is_dir())
@@ -1653,7 +1705,7 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             ptr = root / "AI_CODE_SLICES.md"
             self.assertTrue(ptr.is_file())
             ptr_text = ptr.read_text(encoding="utf-8")
-            self.assertIn("# AI Code Slices — Riri v2.2", ptr_text.splitlines()[0])
+            self.assertIn("# AI Code Slices", ptr_text.splitlines()[0])
             self.assertIn("ai-code-slices/00_MAP.md", ptr_text)
             self.assertIn("Bounded-fetch", ptr_text)
             self.assertIn("Range-read", ptr_text)
@@ -2174,7 +2226,7 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             # Verify line 1, ## Context, ## Slices (Span, no Enclosing Scope/~Tok/Cross-part)
             first_line = ai_text.splitlines()[0]
             self.assertIn("`misora.py`", first_line)
-            self.assertIn("sha256:`", first_line)
+            self.assertIn("sha256-lf:", first_line)
             self.assertIn("## Context", ai_text)
             self.assertIn("- **Imports:**", ai_text)
             self.assertIn("`os`", ai_text)
@@ -2379,10 +2431,10 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
             )
             self.assertEqual(c_ng, 0, o_ng)
             ng_map = (non_git / "ai-code-slices" / "00_MAP.md").read_text(encoding="utf-8")
-            self.assertIn("# AI Code Slices Map — Riri v2.2", ng_map.splitlines()[0])
+            self.assertEqual("# AI Code Slices Map", ng_map.splitlines()[0])
             self.assertIn("**Source Base HEAD:**", ng_map)
             self.assertIn("**Generated on ref:**", ng_map)
-            self.assertIn("core.autocrlf", ng_map)
+            self.assertIn("-path:ai-code-slices", ng_map)
             self.assertNotIn("git diff --name-only", ng_map)
 
             # Real Git repo (clean): double-quoted Windows/POSIX-safe git diff command emitted
@@ -2398,10 +2450,12 @@ class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
                 g_map = (git_repo / "ai-code-slices" / "00_MAP.md").read_text(encoding="utf-8")
                 self.assertIn('git diff --name-only ', g_map)
                 self.assertIn('":(exclude)ai-code-slices"', g_map)
+                self.assertIn('SHA-256 (LF)', g_map)
+                self.assertRegex(g_map, r"\| `[0-9a-f]{8}` \|")
                 self.assertIn('":(exclude)AI_CODE_SLICES.md"', g_map)
                 self.assertRegex(g_map, r"\| `[0-9a-f]{8}` \|")
                 g_idx_line1 = (git_repo / "ai-code-slices" / "app" / "index.md").read_text(encoding="utf-8").splitlines()[0]
-                self.assertRegex(g_idx_line1, r"sha256:`[0-9a-f]{12}`")
+                self.assertRegex(g_idx_line1, r"sha256-lf:[0-9a-f]{12}")
 
 
 if __name__ == "__main__":
