@@ -1906,6 +1906,10 @@ def _roll_forward_pending_doc_actions(
                         str(prev_rec.get("original_sha256", ""))
                         if isinstance(prev_rec, Mapping) else None
                     ) or None,
+                    expected_stripped_sha256=(
+                        str(prev_rec.get("expected_stripped_sha256", ""))
+                        if isinstance(prev_rec, Mapping) else None
+                    ) or None,
                     backup_filename=bak,
                 )
             if hashlib.sha256(target_bytes).hexdigest() != post_sha:
@@ -2238,12 +2242,21 @@ def publish_v2_handoff(
                             original_byte_size = int(prev_rec["original_byte_size"])
                             created_new = False
                         else:
+                            backup_bytes = plan_item.pre_bytes
+                            if plan_item.had_existing_block:
+                                backup_bytes, _ = repo_doc_banner.strip_banner_bytes(
+                                    plan_item.pre_bytes,
+                                    rel_path=plan_item.rel_path,
+                                    target=plan_item.target,
+                                    expected_handoff_rel=(str(prev_rec.get("handoff_rel")) if isinstance(prev_rec, Mapping) else None),
+                                    backup_filename=(str(prev_rec.get("backup_filename")) if isinstance(prev_rec, Mapping) else None),
+                                )
                             backup_filename = repo_ledger.write_doc_backup(
-                                root, allocated_rel, plan_item.rel_path, plan_item.pre_bytes, ledger_dir=ledger_dir,
+                                root, allocated_rel, plan_item.rel_path, backup_bytes, ledger_dir=ledger_dir,
                             )
                             created_new_backups.append(backup_filename)
-                            original_sha256 = plan_item.pre_sha256
-                            original_byte_size = plan_item.pre_byte_size
+                            original_sha256 = str(prev_rec.get("original_sha256")) if isinstance(prev_rec, Mapping) and prev_rec.get("original_sha256") else hashlib.sha256(backup_bytes).hexdigest()
+                            original_byte_size = int(prev_rec.get("original_byte_size")) if isinstance(prev_rec, Mapping) and prev_rec.get("original_byte_size") is not None else len(backup_bytes)
                             created_new = True
                         new_doc_injections[plan_item.rel_path] = {
                             "rel_path": plan_item.rel_path,
@@ -2251,6 +2264,7 @@ def publish_v2_handoff(
                             "handoff_rel": allocated_rel,
                             "banner_sha256": plan_item.banner_sha256,
                             "original_sha256": original_sha256,
+                            "expected_stripped_sha256": plan_item.expected_stripped_sha256,
                             "original_byte_size": original_byte_size,
                             "post_inject_sha256": plan_item.post_sha256,
                             "post_inject_byte_size": plan_item.post_byte_size,
@@ -2472,6 +2486,7 @@ def publish_v2_handoff(
                                     restored_ledger = dict(previous_entry)
                                     restored_ledger["pending_publish"] = None
                                     repo_ledger.save_ledger_entry(root, allocated_rel, restored_ledger, ledger_dir=ledger_dir)
+                                preserve_stage = False
                             except Exception:
                                 preserve_stage = True
                         else:

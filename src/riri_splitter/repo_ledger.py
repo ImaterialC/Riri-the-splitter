@@ -582,9 +582,12 @@ def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") ->
         if not isinstance(banner_sha, str) or _HEX12_RE.fullmatch(banner_sha) is None:
             raise LedgerSafetyError(f"{label}[{raw_key}].banner_sha256 is invalid.")
         orig_sha = record.get("original_sha256")
+        expected_stripped_sha = record.get("expected_stripped_sha256", orig_sha)
         post_sha = record.get("post_inject_sha256")
         if not isinstance(orig_sha, str) or _HEX64_RE.fullmatch(orig_sha) is None:
             raise LedgerSafetyError(f"{label}[{raw_key}].original_sha256 is invalid.")
+        if not isinstance(expected_stripped_sha, str) or _HEX64_RE.fullmatch(expected_stripped_sha) is None:
+            raise LedgerSafetyError(f"{label}[{raw_key}].expected_stripped_sha256 is invalid.")
         if not isinstance(post_sha, str) or _HEX64_RE.fullmatch(post_sha) is None:
             raise LedgerSafetyError(f"{label}[{raw_key}].post_inject_sha256 is invalid.")
         orig_size = record.get("original_byte_size")
@@ -602,6 +605,7 @@ def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") ->
             "handoff_rel": h_rel,
             "banner_sha256": banner_sha,
             "original_sha256": orig_sha,
+            "expected_stripped_sha256": expected_stripped_sha,
             "original_byte_size": orig_size,
             "post_inject_sha256": post_sha,
             "post_inject_byte_size": post_size,

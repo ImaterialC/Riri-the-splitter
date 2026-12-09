@@ -4925,7 +4925,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     try:
         doc_plans, doc_skipped_warnings, _missing_baks = repo_publish._prepare_doc_mutations(
             Path(scope.repository_root),
-            str(plan["handoff_rel"]),
+            effective_handoff_rel,
             doc_banner_mode,
             existing_doc_entry,
         )
@@ -4934,7 +4934,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         if exc.exit_code == 3:
             _emit_repo_decision(
                 "modified_or_extra", None,
-                handoff_rel=str(plan["handoff_rel"]), operation="split",
+                handoff_rel=effective_handoff_rel, operation="split",
             )
         return exc.exit_code
     for skip_msg in doc_skipped_warnings:
@@ -4956,7 +4956,7 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
             _emit_repo_decision(
                 "requires_doc_banner_confirmation",
                 "--yes",
-                handoff_rel=str(plan["handoff_rel"]),
+                handoff_rel=effective_handoff_rel,
                 inject_paths=inject_paths,
                 strip_paths=strip_paths,
                 skipped_paths=list(doc_skipped_warnings),

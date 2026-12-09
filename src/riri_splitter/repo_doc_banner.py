@@ -101,6 +101,7 @@ class DocMutationPlan:
     path: Path
     pre_bytes: bytes
     pre_sha256: str
+    expected_stripped_sha256: str
     pre_byte_size: int
     post_bytes: bytes
     post_sha256: str
@@ -736,6 +737,7 @@ def strip_banner_bytes(
     expected_handoff_rel: Optional[str] = None,
     post_inject_sha256: Optional[str] = None,
     original_sha256: Optional[str] = None,
+    expected_stripped_sha256: Optional[str] = None,
     backup_filename: Optional[str] = None,
 ) -> tuple[bytes, bool]:
     """Surgically strip the single verified Riri banner block.
@@ -775,11 +777,12 @@ def strip_banner_bytes(
         current_sha = hashlib.sha256(raw_bytes).hexdigest()
         if current_sha == post_inject_sha256:
             stripped_sha = hashlib.sha256(stripped).hexdigest()
-            if stripped_sha != original_sha256:
+            expected_sha = expected_stripped_sha256 or original_sha256
+            if expected_sha and stripped_sha != expected_sha:
                 raise DocBannerError(
                     _path_b_guidance(
                         rel_path,
-                        "Surgical strip invertibility check failed against recorded original_sha256.",
+                        "Surgical strip invertibility check failed against recorded expected stripped SHA-256.",
                         backup_filename=backup_filename,
                     ),
                     exit_code=3,
@@ -840,6 +843,15 @@ def plan_doc_injection(
         path=insp.path,
         pre_bytes=insp.raw_bytes,
         pre_sha256=insp.raw_sha256,
+        expected_stripped_sha256=(
+            hashlib.sha256(strip_banner_bytes(
+                insp.raw_bytes,
+                rel_path=rel_path,
+                target=insp.target,
+                expected_handoff_rel=expected_existing_handoff,
+                backup_filename=backup_name or None,
+            )[0]).hexdigest() if had_existing else insp.raw_sha256
+        ),
         pre_byte_size=insp.byte_size,
         post_bytes=post_bytes,
         post_sha256=hashlib.sha256(post_bytes).hexdigest(),
@@ -880,6 +892,7 @@ def plan_doc_strip(
 
     post_sha = str(record.get("post_inject_sha256", "")) if isinstance(record, Mapping) else None
     orig_sha = str(record.get("original_sha256", "")) if isinstance(record, Mapping) else None
+    expected_stripped_sha = str(record.get("expected_stripped_sha256", "")) if isinstance(record, Mapping) else None
     stripped_bytes, stripped_any = strip_banner_bytes(
         insp.raw_bytes,
         rel_path=rel_path,
@@ -887,6 +900,7 @@ def plan_doc_strip(
         expected_handoff_rel=handoff_filter,
         post_inject_sha256=post_sha or None,
         original_sha256=orig_sha or None,
+        expected_stripped_sha256=expected_stripped_sha or None,
         backup_filename=backup_name or None,
     )
     if not stripped_any:
@@ -900,6 +914,7 @@ def plan_doc_strip(
         path=insp.path,
         pre_bytes=insp.raw_bytes,
         pre_sha256=insp.raw_sha256,
+        expected_stripped_sha256=hashlib.sha256(stripped_bytes).hexdigest(),
         pre_byte_size=insp.byte_size,
         post_bytes=stripped_bytes,
         post_sha256=hashlib.sha256(stripped_bytes).hexdigest(),
