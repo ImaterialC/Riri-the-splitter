@@ -44,18 +44,22 @@ def _init_git_repo(root: Path, files: dict[str, bytes | str]) -> None:
 class RepoDocBannerParserAndFsTests(unittest.TestCase):
     def test_draft3_templates_link_only_to_00_map_and_neutral_wording(self) -> None:
         for target in ("readme", "agents"):
-            lines, sha12 = repo_doc_banner.render_doc_banner_lines(target, "ai-code-slices")
+            lines, injected_text = repo_doc_banner.render_doc_banner_lines(target, "ai-code-slices")
             joined = "\n".join(lines)
-            self.assertEqual(len(sha12), 12)
+            self.assertEqual(injected_text, joined)
             self.assertIn("ai-code-slices/00_MAP.md", joined)
             self.assertNotIn("01_UNSPLIT_SYMBOLS.md", joined)
             self.assertNotIn("OVERRIDE", joined.upper())
             self.assertNotIn("MANDATORY COMMAND", joined.upper())
-            self.assertTrue(lines[0].startswith(f"<!-- RIRI:SLICE_BANNER:BEGIN v=1 target={target} handoff=ai-code-slices sha256={sha12} -->"))
-            self.assertEqual(lines[-1], "<!-- RIRI:SLICE_BANNER:END -->")
+            self.assertTrue(lines[0].startswith("## AI Code Audit — Start Here ("))
+            self.assertNotIn("<!--", joined)
+            self.assertNotIn("-->", joined)
+            self.assertFalse(any(line.startswith(">") for line in lines))
+            self.assertNotIn("AI_CODE_SLICES.md", joined)
+            self.assertNotIn('"Riri"', joined)
 
     def test_handoff_rel_validation_rejects_breakout_and_double_dash(self) -> None:
-        for bad in ("", "a--b", "-lead", "trail-", "/abs", "a//b", "../esc", "a/./b", "has space", "a-->b"):
+        for bad in ("", "-lead", "trail-", "/abs", "a//b", "../esc", "a/./b", "has space"):
             with self.subTest(bad=bad):
                 with self.assertRaises(repo_doc_banner.DocBannerError) as ctx:
                     repo_doc_banner.validate_banner_handoff_rel(bad)
@@ -90,7 +94,7 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
         )
         self.assertFalse(had_existing)
         text = injected.decode("utf-8")
-        self.assertTrue(text.startswith("---\ntitle: Demo\nauthor: Riri\n---\n<!-- RIRI:SLICE_BANNER:BEGIN "))
+        self.assertTrue(text.startswith("---\ntitle: Demo\nauthor: Riri\n---\n## AI Code Audit — Start Here ("))
         stripped, stripped_any = repo_doc_banner.strip_banner_bytes(
             injected, rel_path="README.md", target="readme", expected_handoff_rel="ai-code-slices",
         )
@@ -102,7 +106,7 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
         injected_hr, _sha2, _ = repo_doc_banner.inject_banner_bytes(
             hr_raw, rel_path="README.md", target="readme", handoff_rel="ai-code-slices",
         )
-        self.assertTrue(injected_hr.decode("utf-8").startswith("<!-- RIRI:SLICE_BANNER:BEGIN "))
+        self.assertTrue(injected_hr.decode("utf-8").startswith("## AI Code Audit — Start Here ("))
         stripped_hr, _ = repo_doc_banner.strip_banner_bytes(
             injected_hr, rel_path="README.md", target="readme", expected_handoff_rel="ai-code-slices",
         )
@@ -153,7 +157,7 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
         injected, _sha, _ = repo_doc_banner.inject_banner_bytes(
             raw, rel_path="README.md", target="readme", handoff_rel="ai-code-slices",
         )
-        self.assertTrue(injected.startswith(b"\xef\xbb\xbf---\r\ntitle: win\r\n---\r\n<!-- RIRI:SLICE_BANNER:BEGIN "))
+        self.assertTrue(injected.startswith("\ufeff---\r\ntitle: win\r\n---\r\n## AI Code Audit — Start Here (".encode("utf-8")))
         self.assertNotIn(b"\n", injected.replace(b"\r\n", b""))
         stripped, _ = repo_doc_banner.strip_banner_bytes(
             injected, rel_path="README.md", target="readme", expected_handoff_rel="ai-code-slices",
@@ -240,12 +244,11 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
                 self.assertEqual(insp_sym.status, "skipped_symlink")
                 self.assertEqual(insp_sym.reason, "skipped: symlink")
 
-    def test_legacy_marker_cross_handoff_and_path_b_formatter_wrap_fail_closed(self) -> None:
-        # Legacy single-line marker.
+    def test_plain_template_cross_handoff_and_path_b_formatter_edit_fail_closed(self) -> None:
+        # Old marker syntax has no parser or compatibility behavior.
         legacy = b"<!-- RIRI:SLICE_BANNER -->\n> old\n"
-        with self.assertRaises(repo_doc_banner.DocBannerError) as ctx_leg:
-            repo_doc_banner.scan_doc_banners(legacy, rel_path="README.md", expected_target="readme")
-        self.assertEqual(ctx_leg.exception.exit_code, 3)
+        _bom, _lines, old_blocks = repo_doc_banner.scan_doc_banners(legacy, rel_path="README.md", expected_target="readme")
+        self.assertEqual(old_blocks, ())
 
         # Cross-handoff banner.
         injected, _sha, _ = repo_doc_banner.inject_banner_bytes(
@@ -257,8 +260,8 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
             )
         self.assertEqual(ctx_cross.exception.exit_code, 3)
 
-        # Path B formatter line-wrap inside delimiters.
-        wrapped = injected.replace(b"Canonical source is authoritative;", b"Canonical source\n> is authoritative;")
+        # Path B formatter edit within the exact template.
+        wrapped = injected.replace(b"STOP before reading", b"STOP before loading")
         with self.assertRaises(repo_doc_banner.DocBannerError) as ctx_wrap:
             repo_doc_banner.scan_doc_banners(
                 wrapped,
@@ -268,7 +271,7 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
                 backup_filename="0" * 32 + "_README.md.bak",
             )
         self.assertEqual(ctx_wrap.exception.exit_code, 3)
-        self.assertIn("formatter", str(ctx_wrap.exception).lower())
+        self.assertIn("edited", str(ctx_wrap.exception).lower())
         self.assertIn("do NOT blind-overwrite", str(ctx_wrap.exception))
 
 
@@ -362,6 +365,13 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
             entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
             assert entry is not None
             self.assertEqual(set(entry["doc_injections"]), {"README.md", "AGENTS.md"})
+            injected_text = entry["doc_injections"]["README.md"]["injected_text"]
+            self.assertTrue(injected_text.startswith("## AI Code Audit — Start Here (ai-code-slices/00_MAP.md)"))
+            self.assertNotIn("<!--", injected_text)
+            self.assertNotIn("-->", injected_text)
+            self.assertFalse(any(line.startswith(">") for line in injected_text.splitlines()))
+            self.assertFalse((root / "AI_CODE_SLICES.md").exists())
+            self.assertNotIn('":(exclude)AI_CODE_SLICES.md"', map_text)
             owned = repo_ledger.list_owned_paths_for_repo(root, ledger_dir=ledger_dir)
             self.assertNotIn("README.md", owned["pointers"])
             self.assertNotIn("AGENTS.md", owned["pointers"])
@@ -444,8 +454,9 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
                 recovered = repo_publish.reclaim_v2_orphans(root, ledger_dir=ledger_dir)
                 self.assertEqual(recovered.status, "recovered")
                 self.assertFalse(stale_tmp.exists())
-                self.assertIn("RIRI:SLICE_BANNER:BEGIN", (root / "README.md").read_text(encoding="utf-8"))
-                self.assertIn("RIRI:SLICE_BANNER:BEGIN", (root / "AGENTS.md").read_text(encoding="utf-8"))
+                self.assertIn("## AI Code Audit — Start Here (", (root / "README.md").read_text(encoding="utf-8"))
+                self.assertIn("## AI Code Audit — Start Here (", (root / "AGENTS.md").read_text(encoding="utf-8"))
+                self.assertFalse((root / "AI_CODE_SLICES.md").exists())
                 self.assertEqual(
                     repo_handoff.verify_repository_handoff(root / "ai-code-slices", ledger_dir=ledger_dir),
                     0,
@@ -472,7 +483,7 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
                     root / "ai-code-slices", yes=True, recycle_bin=True, ledger_dir=ledger_dir,
                 )
             self.assertEqual(code, 2)
-            self.assertIn("RIRI:SLICE_BANNER:BEGIN", (root / "README.md").read_text(encoding="utf-8"))
+            self.assertIn("## AI Code Audit — Start Here (", (root / "README.md").read_text(encoding="utf-8"))
             entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
             assert entry is not None
             self.assertFalse(entry["pending_clean"])
@@ -522,7 +533,7 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
             # Simulate crash after deleting handoff + pointer, before stripping README.md.
             import shutil
             shutil.rmtree(root / "ai-code-slices")
-            (root / "AI_CODE_SLICES.md").unlink()
+            (root / "AI_CODE_SLICES.md").unlink(missing_ok=True)
 
             entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
             assert entry is not None
@@ -661,7 +672,7 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
                 ])
             self.assertEqual(yes_code, 0)
             self.assertTrue((root / "ai-code-slices-2" / "00_MAP.md").exists())
-            self.assertIn("handoff=ai-code-slices-2", (root / "README.md").read_text(encoding="utf-8"))
+            self.assertIn("ai-code-slices-2/00_MAP.md", (root / "README.md").read_text(encoding="utf-8"))
 
     def test_doc_failure_unwinds_and_removes_stage_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:

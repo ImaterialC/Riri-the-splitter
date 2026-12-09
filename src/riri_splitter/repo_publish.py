@@ -1898,6 +1898,7 @@ def _roll_forward_pending_doc_actions(
                     rel_path=rel,
                     target=insp.target,
                     expected_handoff_rel=handoff_rel,
+                    injected_text=str(act.get("injected_text", "")),
                     post_inject_sha256=(
                         str(prev_rec.get("post_inject_sha256", ""))
                         if isinstance(prev_rec, Mapping) else None
@@ -2118,6 +2119,7 @@ def publish_v2_handoff(
         )
         allocated_rel = resolved.allocated_handoff_rel
         allocated_ptr = resolved.allocated_pointer_rel
+        effective_emit_root_pointer = bool(emit_root_pointer)
 
         with repo_ledger.ledger_lock(root, allocated_rel, ledger_dir=ledger_dir, timeout=lock_timeout):
             reserved_dir_path: Optional[Path] = None
@@ -2144,6 +2146,18 @@ def publish_v2_handoff(
                 )
                 planned_injected_docs = tuple(p.rel_path for p in doc_plans if p.action == "inject")
                 planned_stripped_docs = tuple(p.rel_path for p in doc_plans if p.action == "strip")
+                new_ptr_record: Optional[dict[str, Any]] = None
+                if planned_injected_docs:
+                    effective_emit_root_pointer = False
+                    if reserved_ptr_path is not None:
+                        _assert_no_reparse_points(reserved_ptr_path, require_exists=True)
+                        reserved_info = os.lstat(reserved_ptr_path)
+                        if _is_reparse(reserved_ptr_path, reserved_info) or not stat.S_ISREG(reserved_info.st_mode) or reserved_info.st_size != 0:
+                            raise PublishSafetyError("Reserved root pointer changed before doc-banner suppression.")
+                        os.unlink(reserved_ptr_path)
+                        reserved_ptr_path = None
+                    allocated_ptr = None
+                    new_ptr_record = None
                 if doc_context is not None:
                     doc_context["injected_docs"] = planned_injected_docs
                     doc_context["stripped_docs"] = planned_stripped_docs
@@ -2188,7 +2202,6 @@ def publish_v2_handoff(
                     raise PublishSafetyError("Staging directory and handoff parent are not on the same volume.")
 
                 pointer_bytes = b""
-                new_ptr_record: Optional[dict[str, Any]] = None
                 if allocated_ptr is not None:
                     if render_pointer is None:
                         raise PublishSafetyError("render_pointer callback is required when allocated_ptr is set.")
@@ -2262,7 +2275,7 @@ def publish_v2_handoff(
                             "rel_path": plan_item.rel_path,
                             "target": plan_item.target,
                             "handoff_rel": allocated_rel,
-                            "banner_sha256": plan_item.banner_sha256,
+                            "injected_text": plan_item.injected_text,
                             "original_sha256": original_sha256,
                             "expected_stripped_sha256": plan_item.expected_stripped_sha256,
                             "original_byte_size": original_byte_size,
@@ -2279,7 +2292,7 @@ def publish_v2_handoff(
                             "pre_byte_size": plan_item.pre_byte_size,
                             "post_sha256": plan_item.post_sha256,
                             "post_byte_size": plan_item.post_byte_size,
-                            "banner_sha256": plan_item.banner_sha256,
+                            "injected_text": plan_item.injected_text,
                             "backup_filename": backup_filename,
                             "created_new_backup": created_new,
                         })
@@ -2294,7 +2307,7 @@ def publish_v2_handoff(
                             "pre_byte_size": plan_item.pre_byte_size,
                             "post_sha256": plan_item.post_sha256,
                             "post_byte_size": plan_item.post_byte_size,
-                            "banner_sha256": plan_item.banner_sha256,
+                            "injected_text": plan_item.injected_text,
                             "backup_filename": strip_bak,
                             "created_new_backup": False,
                         })

@@ -1036,7 +1036,11 @@ def _is_v2_handoff_sentinel_dir(directory: Path) -> bool:
     except (FileNotFoundError, OSError):
         v2_1_info = None
     if v2_1_info is not None and not _is_reparse(v2_1_map, v2_1_info) and stat.S_ISREG(v2_1_info.st_mode):
-        if _read_first_line_safe(v2_1_map) in {V2_2_MAP_SENTINEL, V2_1_MAP_SENTINEL}:
+        if _read_first_line_safe(v2_1_map) in {
+            V2_2_MAP_SENTINEL,
+            V2_1_MAP_SENTINEL,
+            "# AI Code Slices Map — Riri v2.2",
+        }:
             return True
 
     map_path = directory / "MAP.md"
@@ -1058,7 +1062,12 @@ def _is_v2_pointer_file(path: Path) -> bool:
     if not (is_v2_1_name or is_v2_0_name):
         return False
     first_line = _read_first_line_safe(path)
-    return first_line in {V2_2_POINTER_SENTINEL, V2_1_POINTER_SENTINEL, V2_POINTER_SENTINEL}
+    return first_line in {
+        V2_2_POINTER_SENTINEL,
+        V2_1_POINTER_SENTINEL,
+        "# AI Code Slices — Riri v2.2",
+        V2_POINTER_SENTINEL,
+    }
 
 
 def _directory_ownership_reason(directory: Path, engine_module: Any) -> Optional[str]:
