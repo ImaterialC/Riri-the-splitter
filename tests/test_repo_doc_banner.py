@@ -56,7 +56,7 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
             self.assertNotIn("-->", joined)
             self.assertFalse(any(line.startswith(">") for line in lines))
             self.assertNotIn("AI_CODE_SLICES.md", joined)
-            self.assertNotIn('"Riri"', joined)
+            self.assertNotIn("riri", joined.lower())
 
     def test_handoff_rel_validation_rejects_breakout_and_double_dash(self) -> None:
         for bad in ("", "-lead", "trail-", "/abs", "a//b", "../esc", "a/./b", "has space"):
@@ -151,6 +151,23 @@ class RepoDocBannerParserAndFsTests(unittest.TestCase):
         )
         self.assertTrue(ok2)
         self.assertEqual(stripped_eof_nolf, b"# Title")
+
+    def test_strip_uses_verified_span_when_exact_banner_copy_is_in_fence(self) -> None:
+        banner_lines, _ = repo_doc_banner.render_doc_banner_lines("readme", "ai-code-slices")
+        banner = "\n".join(banner_lines)
+        fenced_copy = f"```markdown\n{banner}\n```\n\n"
+        real_banner = f"{banner}\n\n"
+        raw = (fenced_copy + real_banner + "# Original body\n").encode("utf-8")
+
+        stripped, stripped_any = repo_doc_banner.strip_banner_bytes(
+            raw,
+            rel_path="README.md",
+            target="readme",
+            expected_handoff_rel="ai-code-slices",
+        )
+
+        self.assertTrue(stripped_any)
+        self.assertEqual(stripped, (fenced_copy + "# Original body\n").encode("utf-8"))
 
     def test_bom_crlf_and_file_mode_preservation(self) -> None:
         raw = b"\xef\xbb\xbf---\r\ntitle: win\r\n---\r\n# Hello\r\n"

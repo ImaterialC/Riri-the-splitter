@@ -8,7 +8,7 @@
 
 ## Implementation summary
 
-- Replaced HTML-marker banners and legacy marker compatibility with canonical exact-text Markdown templates and ledger-persisted `injected_text`. Added exact matching, fail-closed duplicate/modified-heading behavior, and byte-preserving stripping and refresh.
+- Replaced HTML-marker banners and legacy marker compatibility with canonical exact-text Markdown templates and ledger-persisted `injected_text`. Added exact matching, fail-closed duplicate/modified-heading behavior, and byte-preserving verified-span stripping and refresh. A PR #72 audit regression verifies an identical banner inside an earlier fenced code block is preserved.
 - GUI snippets generate the same comment-free templates without importing `repo_doc_banner`; custom paths with spaces are URL-encoded. Banner checks look for `00_MAP.md`.
 - Suppressed the redundant root pointer when root-doc injections are active, including reserved-path release, Phase 2 pointer removal/rollback, and orphan recovery behavior.
 - Added LF-normalized source hashes to v2.2 records and indexes while retaining raw hashes for Verify/Join; added the single-symbol over-budget annotation.
@@ -45,6 +45,14 @@ Only these Issue #71 Section 5 paths are intended for staging. Pre-existing unre
 
 ## Commit and push
 
-- Implementation commit: 95a900 (Implement Repository Mode v2.2.2 audit banner, Part of #71).
+- Implementation commit: `a95a900` (Implement Repository Mode v2.2.2 audit banner, Part of #71).
 - Push: succeeded to origin/feat/repo-mode-v2.2.2-audit-banner; branch tracks origin. No merge performed.
 - This final report update is committed separately after the successful implementation push; the final branch tip is reported in the delivery message.
+
+## PR #72 audit follow-up
+
+- Corrected banner removal to slice the scanned, verified line span, preventing an identical fenced-code copy earlier in a document from being removed.
+- Updated the spec to document sha256-lf:<12hex>, (over budget: single symbol), and comment-free banner wording; fixed the report’s malformed commit hash text.
+- Re-ran PYTHONPATH=src py -3 -m compileall -q src/riri_splitter tests — passed.
+- Re-ran PYTHONPATH=src py -3 -m unittest tests.test_repo_doc_banner tests.test_repo_handoff tests.test_riri_gui -v — **104 tests; 0 failures; 0 errors; 1 skipped**.
+- git diff --check — passed.

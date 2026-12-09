@@ -623,14 +623,10 @@ def strip_banner_bytes(
         remove_end += 1
     elif remove_end == len(lines) - 1 and remove_start > 0 and lines[remove_start - 1][0] == "":
         remove_start -= 1
-    needle = "".join(content + eol for content, eol in lines[remove_start:remove_end + 1])
-    body_text = raw_bytes[3:].decode("utf-8") if has_bom else raw_bytes.decode("utf-8")
-    stripped_text = body_text.replace(needle, "", 1)
-    if stripped_text == body_text:
-        raise DocBannerError(
-            _path_b_guidance(rel_path, "The exact template occurrence could not be removed safely.", backup_filename=backup_filename),
-            exit_code=3, path_rel=rel_path,
-        )
+    stripped_text = "".join(
+        content + eol
+        for content, eol in (*lines[:remove_start], *lines[remove_end + 1:])
+    )
     if blk.end_line == len(lines) - 1 and not lines[blk.end_line][1]:
         if stripped_text.endswith("\r\n"):
             stripped_text = stripped_text[:-2]
