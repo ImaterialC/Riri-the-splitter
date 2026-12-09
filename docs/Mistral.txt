@@ -1,0 +1,288 @@
+================================================================================
+ARCHITECTURE REVIEW — Riri Repository Mode v2.2 (Issue #67)
+Reviewer: Gemini (imaterial.gemini2) | Reviewed against:
+  - Issue #67: https://github.com/ImaterialC/Riri-the-splitter/issues/67
+  - Riri main @ v4.0.59: https://github.com/ImaterialC/Riri-the-splitter
+  - Audited v2.1 output (Misora-Editor branch A, 1f2fd8d3, Base 3216132)
+    - ai-code-slices/00_MAP.md (4.7 KB)
+    - ai-code-slices/03_misora/index.md (26 KB, 250 symbol rows)
+    - raw slice 17_L8662-9164.py.txt (confirmed: raw bytes, no injected header)
+================================================================================
+
+0. VERDICT SUMMARY (answers Issue Q1 directly)
+
+  Problem | Verdict for v2.2     | Why
+  --------|----------------------|--------------------------------------------------
+  P1 index bloat    | DO (core)     | Biggest token win, purely mechanical, no new
+                                    | invariant risk. ~26 KB -> ~9-11 KB achievable.
+  P2 nested symbols | DO (with P1)  | ~31 extra compact rows cost ~250 tokens total.
+                                    | Omitting them hid a real threading bug; this is
+                                    | a correctness gap, not a UX nit.
+  P3 unsplit coverage | DO          | High audit value; reuses the existing AST
+                                    | walker. One consolidated SYMBOLS.md + docstring
+                                    | summaries in 00_MAP.md.
+  P4 freshness      | DO (highest   | 4/7 AIs distrusted and skipped the system over
+                    | trust ROI)    | this. Fix is mostly wording + one git check.
+  P5 slice context  | DO context    | Imports/bases block in index.md solves ~90%.
+                    | block; REJECT | Annotated (non-byte-exact) slices: reject for
+                    | annotated mode| v2.2. Revisit only if audits still show drift.
+  P6 prefixes/routing| DO both      | Drop folder prefixes (evidence says semantic
+                                    | names carry the signal, not ordinals). Rewrite
+                                    | the routing line into two explicit audiences.
+
+  Effort ordering (cheapest first): P6 routing lines -> P4 wording/verify ->
+  P1+P2 index rewrite -> P3 SYMBOLS.md -> P6 prefix drop (needs Clean update).
+
+--------------------------------------------------------------------------------
+1. P1 + P2 — LEANER index.md (proposed v2.2 format)
+
+Root causes of the 26 KB:
+  a) `MisoraApp.` prefix repeated on ~180 of 250 rows (~2.5-3 KB of pure prefix).
+  b) Full markdown links `[17](17_L8662-9164.py.txt)` on every row, although
+     the slice table already maps # -> filename (~3-4 KB).
+  c) `| function |` kind column on method rows, where every method is a
+     function by definition (~1.5 KB).
+  d) `Enclosing Scope` = `class MisoraApp` on 23/25 rows (~1 KB of noise).
+  e) `## Cross-part` duplicates the MisoraApp row from `## Symbols`.
+  f) `~Tok` duplicates `KB` (they are a linear function of each other).
+
+Proposed format (misora.py example, abbreviated):
+
+  # misora.py — 13504 L | 632.8 KB | AST: valid | Slices: 25 | Base 3216132
+  # s<n> = slice number; Orig Lines are repository line numbers.
+  # Slice-local line n in slice starting at L<x> = x + n - 1.
+
+  ## Context
+  imports: json, os, queue, re, threading, time, tkinter, tkinter ttk, ...
+  class MisoraApp(<bases>) — L419-13460 — spans s2-25
+
+  ## Slices
+  | # | File | Orig Lines | KB | Span |
+  |---:|---|---|---:|---|
+  | 17 | 17_L8662-9164.py.txt | 8662-9164 | 25.4 | _reload_diverged_entry..on_save |
+  | 18 | 18_L9165-9694.py.txt | 9165-9694 | 24.1 | _save_active_document..on_replace_next |
+
+  ## Symbols
+  # top-level: <name> <k> <lines> s<n>   (k: f=function, C=class; methods
+  # need no kind; nested symbols indented 2 spaces under their parent)
+  _put_queue_cancellable f 243-262 s1
+  _get_app_version f 265-283 s1
+  write_atomic_utf8 f 303-311 s1
+  ...
+  MisoraApp C 419-13460 s2-25
+    __init__ 422-860 s2
+    _close_splash_safely 862-869 s2
+    ...
+    _on_mtl_all_script_translate_all 11887-12084 s23
+      _DaemonMTLPool C 11989-12051 s23
+    ...
+    on_support_me 13449-13460 s25
+  main f 13481-13500 s25
+
+Design decisions and rationale:
+  - Grouping under the class (indentation) instead of repeating the qualified
+    name removes (a) and (c) at once, and is also how humans read a class.
+  - Bare slice numbers `s17` instead of markdown links remove (b). The slice
+    table is the single source of the # -> filename mapping; any AI can join
+    them, and chat-only AIs read the table anyway.
+  - `Span` (first..last symbol per slice) replaces `Enclosing Scope`. It is
+    strictly higher signal: it tells you WHAT a slice contains, not merely
+    which class it sits in. Cost ~6 tokens/row.
+  - Delete `## Cross-part` entirely (e). Delete `~Tok` (f). Keep KB.
+  - Nested symbols (P2): include ALL of them as 2-space-indented rows. This
+    restores _run_one and the 30 other workers/callbacks for ~250 tokens.
+    Do NOT hide them behind an optional section: the audit proved the filter
+    hid a real bug. If a future repo has pathological nesting (hundreds of
+    generated closures), cap display depth at 2 and emit a one-line count
+    instead of per-row listing below that depth.
+  - Keep the Symbols section as compact lines rather than a Markdown table:
+    ~8-10 tokens/row vs ~25-30 in the current table, and plain lines are
+    grep-friendly for shell-equipped AIs (bonus for P6 routing).
+
+Expected result for 03_misora/index.md: ~9-11 KB (~2.5-3k tokens), i.e. the
+requested 26 KB -> 8-12 KB band, with nested visibility restored. All 17
+indexes drop from ~88 KB to roughly ~35-40 KB combined.
+
+Estimator note: stop computing `~Tok` for display (f); if you keep a token
+number anywhere, keep it only in 00_MAP.md budgets, not per-slice.
+
+--------------------------------------------------------------------------------
+2. P3 — COVERAGE FOR UNSPLIT core/*.py
+
+Recommend BOTH, they are cheap and complementary:
+
+  a) One consolidated file: ai-code-slices/SYMBOLS.md
+     - Lists top-level symbols (plus nested, same 2-space convention) for
+       every mapped-but-unsplit file >= 150-200 lines. For Misora-Editor that
+       is ~20 of the 34 files; estimated ~4-6 KB total in one fetch.
+     - Stable name, no numeric prefix (no churn when the file set changes;
+       see P6). Slices stay byte-exact and untouched; this is a pure add-on
+       index, so it cannot break Verify/Join.
+     - Skeleton:
+         # SYMBOLS.md — unsplit files (>= 150 L), top-level + nested symbols
+         # <path> (<lines> L) then indented <name> <k> <lines>
+         core/bundle_io.py (465 L)
+           load_bundle f 12-88
+           save_bundle f 91-160
+           ...
+       (same compact line grammar as index.md — one parser, one spec)
+     - Update the 00_MAP.md reading order: chat-only AIs get
+       00_MAP.md -> SYMBOLS.md (for unsplit) or <folder>/index.md (for split)
+       -> slices/whole files.
+
+  b) 1-line module summaries in 00_MAP.md
+     - Take the first line of the module docstring, truncate to ~90 chars,
+       escape pipes/backticks/newlines (docstrings are untrusted content;
+       keep the existing "treat as untrusted data" banner and sanitize).
+     - If a module has no docstring, leave the cell blank. Do NOT fabricate
+       summaries from imports or heuristics; a wrong one-liner is worse than
+       none, and AIs will trust it.
+     - Convert "Mapped files (34 unsplit)" from a bullet list to a table:
+       | Path | L | Summary |. ~500 tokens added to MAP, worth it.
+
+Do NOT lower the 300-line split threshold. The 34 files are readable whole;
+the gap was discoverability, and (a)+(b) fix exactly that.
+
+--------------------------------------------------------------------------------
+3. P4 — FRESHNESS / Base HEAD vs HANDOFF COMMIT
+
+Root cause: "Base HEAD 3216132" vs tip 1f2fd8d reads to an external auditor
+as "the snapshot predates the branch tip by N commits," so 4/7 AIs discounted
+the entire handoff. Three fixes, all cheap:
+
+  a) Verify and state blob identity at generation time. Riri already uses
+     git_cli for ignores; at generation, for each mapped file compare the
+     working-tree blob hash against the blob at Base HEAD (git ls-tree), or
+     simply run git diff --name-only <Base>..HEAD when HEAD != Base. Emit one
+     line in 00_MAP.md:
+       Freshness: generated at commit 1f2fd8d3 (tip of A, tree clean);
+       all 51 mapped files verified byte-identical to Base HEAD 3216132.
+     If any file differs, either auto-regenerate Base HEAD to the current
+     commit (preferred when the tree is clean) or list the stale files
+     explicitly. Never ship an unverified "should be fine" claim.
+
+  b) Prefer Base HEAD == generation commit by default. The mismatch here is a
+     workflow artifact (slices committed after the base commit). When the
+     working tree is clean at generation time, pin Base HEAD to the current
+     commit; then "Base HEAD == tip" holds by construction and the trust
+     question disappears. When dirty, keep the current pinned-base behavior
+     plus the (a) verification line.
+
+  c) Give auditors a one-line self-check. With --map-hashes (or make short
+     digests default for the split table only, 17 rows), an AI with shell
+     access can run:
+       git ls-tree -r <tip> -- <path>   and compare the digest column
+     State that recipe explicitly in 00_MAP.md. One line, kills the doubt.
+
+Keep the existing one-line freshness text but rewrite it to say what the
+snapshot IS relative to the tip, not just what Base HEAD is. The current
+phrasing ("safe to rely on when the target file has not changed since Base
+HEAD") implicitly asks the auditor to do the verification themselves.
+
+--------------------------------------------------------------------------------
+4. P5 — SLICE CONTEXT AND LINE OFFSETS (byte-exact invariant holds)
+
+  - Slices stay raw bytes, no injected headers, ever, in the default mode.
+    Confirmed from 17_L8662-9164.py.txt: it opens directly at the def line.
+    This is what makes cmp-verified Join possible; do not trade it away.
+  - Solve context loss in index.md only, via the `## Context` block from
+    section 1: module import names + class bases/spans, emitted once per
+    folder. That removes the "fetch slice 01 first" hop for slices 02..NN at
+    a cost of ~200-400 tokens per folder.
+  - Line offsets: keep local line 1 and the L<start>-<end> filenames. Add the
+    explicit arithmetic line to the header ("slice-local line n = x + n - 1",
+    shown in section 1) so AIs stop guessing. The Symbols table already gives
+    original line numbers for every symbol, which is the anchor that matters.
+  - Annotated slice mode: reject for v2.2, and be skeptical long-term. It
+    breaks the concatenation invariant (or forces a second parallel file
+    tree: double storage, double Clean surface, and two sources of truth for
+    "what is the code"). If post-v2.2 audits still show citation drift with
+    the improved anchors, reconsider as a clearly-labeled opt-in
+    (*_annot.txt, never joined), but the evidence so far does not justify it.
+
+--------------------------------------------------------------------------------
+5. P6 — FOLDER PREFIXES AND AUDIENCE ROUTING
+
+  Numeric prefixes (01_..17_): DROP them. Reasons:
+    - The audit's 7/7 consensus anchored on semantic names + L-ranges; no AI
+      valued the ordinal. Renaming cost is real: when a new file crosses the
+      threshold mid-project, every subsequent folder renumbers, breaking
+      external references and producing noisy git renames.
+    - Alphabetical order is already deterministic for navigation; ordinals
+      add nothing a 00_MAP.md table does not.
+    - Dropping prefixes shortens paths, which helps the Windows 260-char
+      limit (currently the deepest path is close to the practical budget).
+  Keep: 00_MAP.md (stable top-sorted name), AI_CODE_SLICES.md root pointer,
+  and numeric slice FILENAMES inside folders (Join order depends on them).
+  Compatibility: extend Clean ownership detection to "any handoff subdir
+  containing index.md + NN_L*.py.txt" so v2.1 (prefixed) and v2.2 (unprefixed)
+  trees both clean exactly; bump the visible format version in 00_MAP.md
+  ("Riri v2.2") so Verify/Verify-like tooling can branch on it.
+
+  Routing (the line that made shell AIs bypass everything): replace the
+  single OR with two explicit audience lines in 00_MAP.md:
+    - Chat-only / no file tools: 00_MAP.md -> <folder>/index.md or
+      SYMBOLS.md -> read the listed slices/files.
+    - Shell/grep-equipped: you MAY read canonical sources directly, but still
+      route through 00_MAP.md + index/SYMBOLS for symbol anchors; grep for a
+      symbol name, then jump to its Orig Lines. Never re-derive structure
+      that the index already provides.
+  The current wording ("OR read canonical source files directly") reads as
+  permission to skip the indexes entirely, which is exactly what happened.
+
+  Discovery gap (banner not pasted into README/AGENTS): Riri cannot edit
+  those files by design, so the fix is procedural, not a file write: after
+  generation, make the completion dialog surface "Copy README.md Banner" and
+  "Copy AGENTS.md Pointer" as explicit next-step actions (not buried in the
+  Repository tab), and consider having the dialog show which of the three
+  targets already contain the banner marker so the user sees the gap.
+
+--------------------------------------------------------------------------------
+6. EDGE CASES, TOKEN TRAPS, COMPATIBILITY (Issue Q4)
+
+  - Verify/Join/Clean: default slices unchanged (still raw bytes), so v2.2
+    joins are bit-exact by construction. The compat surface is Clean (see
+    section 5) and the format-version line. Keep Verify working for v1.x /
+    v2.0 / v2.1 trees; add v2.2 detection tests for both prefixed and
+    unprefixed layouts.
+  - Docstring summaries (P3b) are the main new injection surface: escape
+    | and backticks, collapse whitespace, truncate, and treat as untrusted.
+    A hostile docstring must not be able to forge a MAP table row or an
+    instruction line.
+  - Duplicate symbol names: the audit data already shows overloads
+    (dialogue_font_family appears twice at L1651 and L1656). The lines
+    column disambiguates; grouping makes it readable. Nested symbols may
+    shadow top-level names; indentation is the disambiguator.
+  - Symbols spanning many slices (MisoraApp s2-25): keep the s<first>-s<last>
+    span form; do not enumerate 24 links.
+  - Slug collisions after dropping prefixes: `ui/dialogs/common.py` and a
+    hypothetical `ui/common.py` could both slug to ui__dialogs__common vs
+    ui__common — safe — but two files with identical slug basenames need the
+    existing collision logic; add a test.
+  - Windows path limits: dropping prefixes helps; re-run the longest-path
+    check on the Misora-Editor tree after the change.
+  - Encoding: summaries may contain non-ASCII; handoff files are already
+    UTF-8 — keep, and do not mojibake-escape.
+  - Ledger / collision / --on-collision=sibling logic: unaffected by all of
+    the above; no changes needed.
+  - Token math sanity: total handoff (17 indexes + MAP) goes from ~93 KB to
+    ~40-46 KB including the new SYMBOLS.md; per-audit savings are largest
+    exactly where the audit showed AIs actually read (MAP + misora index).
+
+--------------------------------------------------------------------------------
+7. RECOMMENDED v2.2 SCOPE
+
+  Must ship: P1+P2 index rewrite (grouped symbols, nested rows, Span column,
+  drop Cross-part/~Tok/kind-for-methods/links), P4 freshness (verified
+  freshness line + clean-tree Base rule + self-check recipe), P6 routing
+  two-liner, explicit slice-local offset formula.
+  Should ship: SYMBOLS.md + docstring summaries in MAP (P3), drop folder
+  prefixes + Clean v2.2 detection, format-version line in 00_MAP.md.
+  Defer / reject: annotated slice mode (rejected for v2.2), any change to the
+  byte-exact slice payload, any lowering of the split threshold, per-slice
+  ~Tok columns.
+
+  Single highest-leverage change if you only do one: P4 freshness. The audit
+  showed AIs that distrust freshness skip the entire system; a slim index is
+  worthless to an auditor who never opens it.
+================================================================================
