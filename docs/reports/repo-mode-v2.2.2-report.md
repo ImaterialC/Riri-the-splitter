@@ -45,5 +45,6 @@ Only these Issue #71 Section 5 paths are intended for staging. Pre-existing unre
 
 ## Commit and push
 
-- Commit: pending.
-- Push: pending to `origin/feat/repo-mode-v2.2.2-audit-banner` (no merge performed).
+- Implementation commit: 95a900 (Implement Repository Mode v2.2.2 audit banner, Part of #71).
+- Push: succeeded to origin/feat/repo-mode-v2.2.2-audit-banner; branch tracks origin. No merge performed.
+- This final report update is committed separately after the successful implementation push; the final branch tip is reported in the delivery message.
