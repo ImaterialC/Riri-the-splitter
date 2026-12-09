@@ -4655,6 +4655,8 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         ("--manual-repo-root", getattr(args, "manual_repo_root", False) is True),
         ("--confirm-broad-run", getattr(args, "confirm_broad_run", False) is True),
         ("--recover-orphans", getattr(args, "recover_orphans", False) is True),
+        ("--inject-doc-banner", getattr(args, "inject_doc_banner", None) is not None),
+        ("--yes", getattr(args, "yes", False) is True),
     )
 
     if not repo_mode:
@@ -4710,6 +4712,9 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
     map_hashes = getattr(args, "map_hashes", False) is True
     on_collision = getattr(args, "on_collision", None) or "fail"
     dry_run = getattr(args, "dry_run", False) is True
+    from . import repo_doc_banner
+    doc_banner_mode = repo_doc_banner.normalize_doc_banner_mode(getattr(args, "inject_doc_banner", None))
+    resolved_target: Optional[repo_publish.ResolvedV2Target] = None
 
     detection = detect_repository_root(target)
     status = getattr(detection, "status", "invalid_path")
@@ -4815,6 +4820,26 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         return 2
 
     args.create_gitignore = False
+    effective_handoff_rel = (
+        allocated_rel if not dry_run else scope.handoff_root.relative_to(scope.repository_root).as_posix()
+    )
+    if doc_banner_mode != "off":
+        try:
+            repo_doc_banner.validate_banner_handoff_rel(effective_handoff_rel)
+        except repo_doc_banner.DocBannerError as exc:
+            _emit(str(exc), "ERROR")
+            return exc.exit_code
+    managed_doc_paths: set[str] = set(repo_doc_banner.target_filenames_for_mode(doc_banner_mode))
+    existing_for_managed = (
+        resolved_target.existing_entry
+        if resolved_target is not None
+        else repo_ledger.load_ledger_entry(scope.repository_root, effective_handoff_rel)
+    )
+    if isinstance(existing_for_managed, Mapping) and isinstance(existing_for_managed.get("doc_injections"), Mapping):
+        managed_doc_paths.update(
+            k for k in existing_for_managed["doc_injections"] if k in {"README.md", "AGENTS.md"}
+        )
+    args._managed_doc_banner_paths = sorted(managed_doc_paths)
     try:
         plan = repo_inventory.build_repository_plan(
             scope,
@@ -4895,6 +4920,66 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
         )
         return 3
 
+    # S1: Single-engine doc-banner preflight & always-confirm gate AFTER all other preflight gates.
+    existing_doc_entry = resolved_target.existing_entry if resolved_target is not None else None
+    try:
+        doc_plans, doc_skipped_warnings, _missing_baks = repo_publish._prepare_doc_mutations(
+            Path(scope.repository_root),
+            effective_handoff_rel,
+            doc_banner_mode,
+            existing_doc_entry,
+        )
+    except repo_publish.PublishError as exc:
+        _emit(str(exc), "ERROR")
+        if exc.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=effective_handoff_rel, operation="split",
+            )
+        return exc.exit_code
+    for skip_msg in doc_skipped_warnings:
+        _emit(f"Doc banner: {skip_msg}", "REPO")
+    inject_paths = [p.rel_path for p in doc_plans if p.action == "inject"]
+    strip_paths = [p.rel_path for p in doc_plans if p.action == "strip"]
+    if (inject_paths or strip_paths) and not (getattr(args, "yes", False) is True):
+        readme_publish_warning = "README.md" in inject_paths
+        is_tty = bool(
+            getattr(sys.stdin, "isatty", lambda: False)()
+            and getattr(sys.stdout, "isatty", lambda: False)()
+        )
+        if not is_tty:
+            _emit(
+                "Doc banner modification requires explicit confirmation (--yes) for: "
+                + ", ".join(inject_paths + strip_paths),
+                "ERROR",
+            )
+            _emit_repo_decision(
+                "requires_doc_banner_confirmation",
+                "--yes",
+                handoff_rel=effective_handoff_rel,
+                inject_paths=inject_paths,
+                strip_paths=strip_paths,
+                skipped_paths=list(doc_skipped_warnings),
+                readme_publish_warning=readme_publish_warning,
+            )
+            return 3
+        print("[CONFIRM] Repository Mode doc banner mutation preview:")
+        if inject_paths:
+            print("  Inject/update banner in: " + ", ".join(inject_paths))
+        if strip_paths:
+            print("  Strip banner in-place from: " + ", ".join(strip_paths))
+        if doc_skipped_warnings:
+            print("  Skipped: " + "; ".join(doc_skipped_warnings))
+        if readme_publish_warning:
+            print(
+                "  [WARN] README.md is often displayed on GitHub, PyPI, or npm. "
+                "Confirm you want to add an AI navigation banner to README.md."
+            )
+        answer = input("Proceed with modifying these repository document(s)? [y/N]: ").strip().lower()
+        if answer not in {"y", "yes"}:
+            _emit("Doc banner modification cancelled by user; no files were modified.", "CANCEL")
+            return 0
+
     try:
         from . import repo_handoff
 
@@ -4960,12 +5045,14 @@ def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
                         "full_integrity": full_integrity,
                         "handoff_rel": actual_rel,
                         "handoff_root": str(result.handoff_root),
+                        "injected_docs": list(getattr(result, "injected_docs", ()) or ()),
                         "layout_version": 4,
                         "ledger_path": ledger_path_str,
                         "map_hashes": map_hashes,
                         "pack_manifests_included": pack_manifests_included,
                         "pointer_rel": pointer_rel,
                         "schema_version": 2,
+                        "stripped_docs": list(getattr(result, "stripped_docs", ()) or ()),
                     },
                     ensure_ascii=True, sort_keys=True, separators=(",", ":"),
                 ),
@@ -6802,9 +6889,11 @@ def cmd_clean(args: argparse.Namespace) -> int:
     try:
         _assert_no_reparse_points_in_path(requested_root, "output root")
         if not os.path.lexists(requested_root):
-            if repo_ledger.find_ledger_for_handoff_path(requested_root) is not None:
-                from . import repo_handoff
-                plan = repo_handoff.plan_repository_handoff_clean(requested_root, recycle_bin=recycle_bin)
+            from . import repo_handoff
+            has_ledger = repo_ledger.find_ledger_for_handoff_path(requested_root) is not None
+            mb_plan = repo_handoff.plan_repository_handoff_clean(requested_root, recycle_bin=recycle_bin)
+            if has_ledger or mb_plan.get("restore_in_place"):
+                plan = mb_plan
                 _emit("CleanPlan: " + json.dumps(plan, ensure_ascii=False), "CLEAN")
                 if dry_run:
                     return 0 if plan["status"] in {"ready", "nothing_to_clean"} else (
@@ -6830,6 +6919,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 "target_root": str(requested_root),
                 "will_remove_subfolder": False,
                 "targets": [],
+                "restore_in_place": [],
                 "preserved": [],
                 "message": "The selected output root is absent; nothing was removed.",
             }), "CLEAN")
@@ -7061,6 +7151,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--manual-repo-root", action="store_true", default=False, help="Explicitly allow a non-Git directory as the Repository Mode project root")
     sp.add_argument("--confirm-broad-run", action="store_true", default=False, help="Confirm a Repository Mode run above the broad-run safety thresholds")
     sp.add_argument("--recover-orphans", action="store_true", default=False, help="Recover recognized interrupted Repository Mode publication directories")
+    sp.add_argument(
+        "--inject-doc-banner",
+        choices=("off", "readme", "agents", "both"),
+        default=None,
+        help="Opt-in Repository Mode self-verifying banner injection into existing root README.md and/or AGENTS.md (default: off)",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Confirm opt-in --inject-doc-banner mutations in Repository Mode (does not bypass other safety gates)",
+    )
     sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
     sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
     sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")

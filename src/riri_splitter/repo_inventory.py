@@ -2053,6 +2053,27 @@ def build_repository_plan(
         getattr(args, "_allocated_pointer_rel", None)
         or (ROOT_POINTER_FILENAME if emit_root_pointer else None)
     )
+    managed_doc_paths: set[str] = set()
+    raw_managed_docs = getattr(args, "_managed_doc_banner_paths", None)
+    if raw_managed_docs is not None:
+        managed_doc_paths = {str(p) for p in raw_managed_docs if p in {"README.md", "AGENTS.md"}}
+    else:
+        from . import repo_doc_banner
+        banner_mode = repo_doc_banner.normalize_doc_banner_mode(getattr(args, "inject_doc_banner", "off"))
+        managed_doc_paths.update(repo_doc_banner.target_filenames_for_mode(banner_mode))
+        try:
+            scope_handoff_rel = scope.handoff_root.relative_to(scope.repository_root).as_posix()
+            existing_entry = repo_ledger.load_ledger_entry(
+                scope.repository_root,
+                scope_handoff_rel,
+                ledger_dir=getattr(args, "_ledger_dir", None),
+            )
+            if existing_entry and isinstance(existing_entry.get("doc_injections"), Mapping):
+                managed_doc_paths.update(
+                    k for k in existing_entry["doc_injections"] if k in {"README.md", "AGENTS.md"}
+                )
+        except Exception:
+            pass
 
     if getattr(scope, "is_git_repo", False):
         # Scope detection established that this is a Git repository. Revalidate
@@ -2203,6 +2224,12 @@ def build_repository_plan(
 
     for item in walk["files"]:
         deadline.check()
+        if item.canonical_path in managed_doc_paths:
+            exclusions.append({
+                "path": item.canonical_path,
+                "reason": "doc_banner_managed",
+            })
+            continue
         category = ""
         if sensitive_check and not include_sensitive:
             try:

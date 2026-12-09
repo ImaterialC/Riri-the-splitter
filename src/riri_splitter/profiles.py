@@ -84,6 +84,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "repo_full_integrity": False,
     "repo_emit_root_pointer": True,
     "repo_map_hashes": False,
+    "repo_inject_doc_banner": "off",
     "clean_to_recycle_bin": True,
 }
 
@@ -117,6 +118,7 @@ def make_default_preset(*, source: str = "", name: str = "Project") -> dict[str,
             "repo_full_integrity": False,
             "repo_emit_root_pointer": True,
             "repo_map_hashes": False,
+            "repo_inject_doc_banner": "off",
         },
         1,
     )
@@ -174,6 +176,10 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
         False if profile.get("repo_emit_root_pointer") is False else True
     )
     profile["repo_map_hashes"] = profile.get("repo_map_hashes") is True
+    raw_doc_banner = profile.get("repo_inject_doc_banner")
+    profile["repo_inject_doc_banner"] = (
+        raw_doc_banner if isinstance(raw_doc_banner, str) and raw_doc_banner in {"off", "readme", "agents", "both"} else "off"
+    )
     if isinstance(value, dict) and "repo_ignore_patterns" in value:
         raw_repo_ignore_patterns = value["repo_ignore_patterns"]
         profile["repo_ignore_patterns"] = (
