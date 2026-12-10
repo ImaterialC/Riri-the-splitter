@@ -14,6 +14,7 @@ from pathlib import Path
 import stat
 import sys
 from datetime import datetime
+from collections.abc import Sequence
 from urllib.parse import quote
 
 
@@ -95,12 +96,14 @@ def _registry_value(winreg, hive, key_name: str, value_name: str):
         ) from exc
 
 
-def _windows_preflight(target: Path, entries: list[tuple[Path, os.stat_result]]):
-    raw = os.fspath(target)
-    normalized = raw.replace("/", "\\")
-    if normalized.startswith("\\\\?\\") or normalized.startswith("\\\\") or raw.startswith("//"):
-        raise TrashUnavailableError("Windows Recycle Bin does not accept UNC or extended-length paths.")
-
+def _windows_preflight_many(
+    targets: list[Path], entries: list[tuple[Path, os.stat_result]], *, clear_readonly: bool = True
+) -> list[str]:
+    for target in targets:
+        raw = os.fspath(target)
+        normalized = raw.replace("/", "\\")
+        if normalized.startswith("\\\\?\\") or normalized.startswith("\\\\") or raw.startswith("//"):
+            raise TrashUnavailableError("Windows Recycle Bin does not accept UNC or extended-length paths.")
     for path, _info in entries:
         units = len(os.fspath(path).encode("utf-16-le")) // 2
         if units > 258:
@@ -120,32 +123,6 @@ def _windows_preflight(target: Path, entries: list[tuple[Path, os.stat_result]])
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    volume_buffer = ctypes.create_unicode_buffer(32768)
-    if not kernel32.GetVolumePathNameW(
-        ctypes.c_wchar_p(raw), volume_buffer, len(volume_buffer)
-    ):
-        raise TrashUnavailableError("Could not resolve the target's Windows volume mount path.")
-    volume_root = volume_buffer.value
-    if kernel32.GetDriveTypeW(ctypes.c_wchar_p(volume_root)) != 3:
-        raise TrashUnavailableError("Windows Recycle Bin moves require a fixed local drive.")
-
-    guid_buffer = ctypes.create_unicode_buffer(32768)
-    if not kernel32.GetVolumeNameForVolumeMountPointW(
-        ctypes.c_wchar_p(volume_root), guid_buffer, len(guid_buffer)
-    ):
-        raise TrashUnavailableError("Could not resolve the volume GUID for Recycle Bin policy checks.")
-    guid = guid_buffer.value
-    if guid.startswith("\\\\?\\Volume{") and guid.endswith("}\\"):
-        guid = guid[len("\\\\?\\Volume"):].rstrip("\\")
-    else:
-        guid = guid.rstrip("\\")
-    volume_key = (
-        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume" + "\\"
-        + guid
-    )
-    if _registry_value(winreg, winreg.HKEY_CURRENT_USER, volume_key, "NukeOnDelete") == 1:
-        raise TrashUnavailableError("This volume is configured with NukeOnDelete=1.")
-
     class SHQUERYRBINFO(ctypes.Structure):
         _fields_ = [
             ("cbSize", ctypes.c_ulong),
@@ -153,37 +130,80 @@ def _windows_preflight(target: Path, entries: list[tuple[Path, os.stat_result]])
             ("i64NumItems", ctypes.c_longlong),
         ]
 
-    query = SHQUERYRBINFO()
-    query.cbSize = ctypes.sizeof(SHQUERYRBINFO)
     shell32.SHQueryRecycleBinW.argtypes = [
         ctypes.c_wchar_p, ctypes.POINTER(SHQUERYRBINFO)
     ]
     shell32.SHQueryRecycleBinW.restype = ctypes.c_long
-    result = shell32.SHQueryRecycleBinW(volume_root, ctypes.byref(query))
-    if result != 0:
-        raise TrashUnavailableError(
-            f"Windows could not verify Recycle Bin state (HRESULT {result})."
-        )
+    groups: dict[str, tuple[str, list[Path], str]] = {}
+    for target in targets:
+        volume_buffer = ctypes.create_unicode_buffer(32768)
+        if not kernel32.GetVolumePathNameW(
+            ctypes.c_wchar_p(os.fspath(target)), volume_buffer, len(volume_buffer)
+        ):
+            raise TrashUnavailableError("Could not resolve the target's Windows volume mount path.")
+        volume_root = volume_buffer.value
+        if kernel32.GetDriveTypeW(ctypes.c_wchar_p(volume_root)) != 3:
+            raise TrashUnavailableError("Windows Recycle Bin moves require a fixed local drive.")
+        guid_buffer = ctypes.create_unicode_buffer(32768)
+        if not kernel32.GetVolumeNameForVolumeMountPointW(
+            ctypes.c_wchar_p(volume_root), guid_buffer, len(guid_buffer)
+        ):
+            raise TrashUnavailableError("Could not resolve the volume GUID for Recycle Bin policy checks.")
+        guid = guid_buffer.value
+        if guid.startswith("\\\\?\\Volume{") and guid.endswith("}\\"):
+            guid = guid[len("\\\\?\\Volume"):].rstrip("\\")
+        else:
+            guid = guid.rstrip("\\")
+        key = volume_root.casefold()
+        groups.setdefault(key, (volume_root, [], guid))[1].append(target)
 
-    max_capacity = _registry_value(winreg, winreg.HKEY_CURRENT_USER, volume_key, "MaxCapacity")
-    item_bytes = sum(
-        info.st_size for _path, info in entries if stat.S_ISREG(info.st_mode)
-    )
-    if max_capacity is not None:
-        try:
-            capacity_bytes = int(max_capacity) * 1024 * 1024
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise TrashUnavailableError("The configured Recycle Bin MaxCapacity is invalid.") from exc
-        if item_bytes > capacity_bytes:
+    for volume_root, volume_targets, guid in groups.values():
+        volume_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume" + "\\" + guid
+        if _registry_value(winreg, winreg.HKEY_CURRENT_USER, volume_key, "NukeOnDelete") == 1:
+            raise TrashUnavailableError("This volume is configured with NukeOnDelete=1.")
+        query = SHQUERYRBINFO()
+        query.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        result = shell32.SHQueryRecycleBinW(volume_root, ctypes.byref(query))
+        if result != 0:
             raise TrashUnavailableError(
-                "The target exceeds this volume's configured Recycle Bin MaxCapacity."
+                f"Windows could not verify Recycle Bin state (HRESULT {result})."
             )
-    _clear_windows_readonly(entries)
-    return volume_root
+        target_set = set(volume_targets)
+        item_bytes = sum(
+            info.st_size for path, info in entries
+            if stat.S_ISREG(info.st_mode)
+            and any(path == target or target in path.parents for target in target_set)
+        )
+        max_capacity = _registry_value(winreg, winreg.HKEY_CURRENT_USER, volume_key, "MaxCapacity")
+        if max_capacity is not None:
+            try:
+                capacity_bytes = int(max_capacity) * 1024 * 1024
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TrashUnavailableError("The configured Recycle Bin MaxCapacity is invalid.") from exc
+            if query.i64Size + item_bytes > capacity_bytes:
+                raise TrashUnavailableError(
+                    "The batch exceeds this volume's configured Recycle Bin MaxCapacity."
+                )
+    if clear_readonly:
+        _clear_windows_readonly(entries)
+    return [value[0] for value in groups.values()]
 
 
-def _windows_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Path:
-    _windows_preflight(target, entries)
+def _windows_preflight(
+    target: Path, entries: list[tuple[Path, os.stat_result]], *, clear_readonly: bool = True
+):
+    return _windows_preflight_many([target], entries, clear_readonly=clear_readonly)[0]
+
+
+def _windows_move_many(
+    items: list[tuple[Path, list[tuple[Path, os.stat_result]]]], *, readonly_cleared: bool = False
+) -> list[Path]:
+    targets = [target for target, _entries in items]
+    all_entries = [entry for _target, entries in items for entry in entries]
+    if len(items) == 1:
+        _windows_preflight(targets[0], all_entries, clear_readonly=not readonly_cleared)
+    else:
+        _windows_preflight_many(targets, all_entries, clear_readonly=not readonly_cleared)
 
     class SHFILEOPSTRUCTW(ctypes.Structure):
         if ctypes.sizeof(ctypes.c_void_p) == 4:
@@ -202,7 +222,7 @@ def _windows_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> P
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
     shell32.SHFileOperationW.restype = ctypes.c_int
-    source = ctypes.create_unicode_buffer(os.fspath(target) + "\0\0")
+    source = _windows_source_buffer(targets)
     operation = SHFILEOPSTRUCTW()
     operation.hwnd = None
     operation.wFunc = 3
@@ -214,12 +234,23 @@ def _windows_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> P
     operation.hNameMappings = None
     operation.lpszProgressTitle = None
     result = shell32.SHFileOperationW(ctypes.byref(operation))
-    if result != 0 or operation.fAnyOperationsAborted != 0 or os.path.lexists(target):
+    if result != 0 or operation.fAnyOperationsAborted != 0 or any(os.path.lexists(p) for p in targets):
         raise TrashOperationError(
             "Windows Recycle Bin operation did not complete "
             f"(result={result}, aborted={operation.fAnyOperationsAborted})."
         )
-    return target
+    return targets
+
+
+def _windows_source_buffer(targets: Sequence[Path]):
+    """Build SHFileOperationW's double-null-terminated source list."""
+    return ctypes.create_unicode_buffer("\0".join(os.fspath(path) for path in targets) + "\0\0")
+
+
+def _windows_move(
+    target: Path, entries: list[tuple[Path, os.stat_result]], *, readonly_cleared: bool = False
+) -> Path:
+    return _windows_move_many([(target, entries)], readonly_cleared=readonly_cleared)[0]
 
 
 
@@ -287,12 +318,14 @@ def _linux_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
             f"DeletionDate={datetime.now().astimezone().strftime('%Y-%m-%dT%H:%M:%S')}\n"
         ).encode("utf-8")
         descriptor = None
+        info_created = False
         try:
             descriptor = os.open(
                 os.fspath(info_path),
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
                 0o600,
             )
+            info_created = True
             with os.fdopen(descriptor, "wb") as handle:
                 descriptor = None
                 handle.write(payload)
@@ -301,19 +334,29 @@ def _linux_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
             if os.path.lexists(destination):
                 info_path.unlink()
                 continue
-            os.rename(target, destination)
+            _rename_no_replace(target, destination)
             return destination
         except FileExistsError:
             if descriptor is not None:
                 os.close(descriptor)
+            if info_created:
+                try:
+                    info_path.unlink()
+                except OSError as exc:
+                    raise TrashOperationError(
+                        f"Could not remove this operation's unused Trash metadata: {exc}"
+                    ) from exc
             continue
         except OSError as exc:
             if descriptor is not None:
                 os.close(descriptor)
-            try:
-                info_path.unlink()
-            except OSError:
-                pass
+            if info_created:
+                try:
+                    info_path.unlink()
+                except OSError as cleanup_exc:
+                    raise TrashOperationError(
+                        f"Could not remove this operation's failed Trash metadata: {cleanup_exc}"
+                    ) from exc
             if exc.errno == errno.EXDEV:
                 raise TrashUnavailableError(
                     "The target and FreeDesktop Trash are on different filesystems."
@@ -341,8 +384,10 @@ def _macos_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
         if os.path.lexists(destination):
             continue
         try:
-            os.rename(target, destination)
+            _rename_no_replace(target, destination)
             return destination
+        except FileExistsError:
+            continue
         except OSError as exc:
             if exc.errno == errno.EXDEV:
                 raise TrashUnavailableError(
@@ -352,13 +397,62 @@ def _macos_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
     raise TrashUnavailableError("Could not allocate a collision-free macOS Trash name.")
 
 
-def move_to_trash(path: str | os.PathLike[str]) -> Path:
+def _rename_no_replace(source: Path, destination: Path) -> None:
+    """Atomically rename without replacing a concurrently-created destination."""
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise TrashUnavailableError("This Linux system lacks atomic no-replace Trash moves.")
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        result = renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise TrashUnavailableError("This macOS system lacks atomic no-replace Trash moves.")
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        result = renamex_np(os.fsencode(source), os.fsencode(destination), 4)
+    if result != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), os.fspath(destination))
+        if err in {errno.ENOSYS, getattr(errno, "EINVAL", 22)}:
+            raise TrashUnavailableError("Atomic no-replace Trash moves are unavailable.")
+        raise OSError(err, os.strerror(err), os.fspath(source), os.fspath(destination))
+
+
+def move_many_to_trash(paths: Sequence[str | os.PathLike[str]]) -> list[Path]:
+    """Move multiple existing entries to OS Trash, or fail closed."""
+    targets = [Path(path).expanduser().absolute() for path in paths]
+    if not targets:
+        return []
+    if len(set(targets)) != len(targets):
+        raise TrashUnavailableError("A Trash batch cannot contain duplicate paths.")
+    items = []
+    for target in targets:
+        _assert_existing_components_nonreparse(target)
+        items.append((target, _walk_verified(target)))
+    if os.name == "nt":
+        return _windows_move_many(items)
+    if sys.platform.startswith("linux"):
+        return [_linux_move(target, entries) for target, entries in items]
+    if sys.platform == "darwin":
+        return [_macos_move(target, entries) for target, entries in items]
+    raise TrashUnavailableError(f"No safe Trash implementation exists on {sys.platform}.")
+
+
+def move_to_trash(
+    path: str | os.PathLike[str], *, readonly_cleared: bool = False
+) -> Path:
     """Move one existing file or directory to OS Trash, or fail closed."""
     target = Path(path).expanduser().absolute()
     _assert_existing_components_nonreparse(target)
     entries = _walk_verified(target)
     if os.name == "nt":
-        return _windows_move(target, entries)
+        return _windows_move(target, entries, readonly_cleared=readonly_cleared)
     if sys.platform.startswith("linux"):
         return _linux_move(target, entries)
     if sys.platform == "darwin":

@@ -4516,15 +4516,34 @@ def clean_repository_handoff(
             lock_root = _lock_root_for_clean(folder)
             with repo_publish._publish_lock(lock_root):
                 inspection = repo_publish._inspect_folder(folder)
+                clean_plan = {
+                    "schema_version": 1,
+                    "mode": "repository_handoff",
+                    "status": (
+                        "ready" if inspection.status == "owned_clean"
+                        else "unsafe" if inspection.status == "unsafe_reparse_or_unreadable"
+                        else inspection.status
+                    ),
+                    "delete_mode": "recycle_bin" if recycle_bin else "permanent",
+                    "target_root": str(folder),
+                    "will_remove_subfolder": True,
+                    "targets": [folder.name + "/"] if inspection.status == "owned_clean" else [],
+                    "restore_in_place": [],
+                    "preserved": [],
+                    "message": inspection.message or "Lock-held Repository Mode clean inspection.",
+                }
                 if inspection.status == "modified_or_extra":
+                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     detail = f" ({_scrub_host_text(inspection.message)})" if inspection.message else ""
                     print(f"[ERROR] Refusing to clean a modified or extra Repository Mode handoff{detail}.")
                     return 3
                 if inspection.status in {"unowned_or_corrupt", "unsafe_reparse_or_unreadable"}:
+                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     detail = f": {_scrub_host_text(inspection.message)}" if inspection.message else ""
                     print(f"[ERROR] Refusing to clean an unsafe or unowned handoff: {inspection.status}{detail}.")
                     return 2
                 if inspection.status != "owned_clean":
+                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     print(f"[ERROR] Refusing to clean handoff with status {inspection.status}.")
                     return 2
 
@@ -4545,16 +4564,34 @@ def clean_repository_handoff(
                                 repo_root, handoff_rel, ledger_entry, include_pointer=True, allow_pending_clean=True,
                             )
                             if l_insp.status == "modified_or_extra":
+                                clean_plan.update(status="modified_or_extra", targets=[], preserved=[
+                                    {"path": l_insp.offending_paths[0] if l_insp.offending_paths else folder.name + "/",
+                                     "reason": l_insp.message}
+                                ], message="Modified or extra handoff content was found.")
+                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean modified handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
                                 return 3
                             if l_insp.status != "owned_clean":
+                                clean_plan.update(status="unowned_or_corrupt", targets=[], preserved=[
+                                    {"path": folder.name + "/", "reason": l_insp.message}
+                                ], message="The handoff or root pointer is not safely verifiable.")
+                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean unsafe handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
                                 return 2
+                            clean_plan["targets"] = [folder.name + "/"]
+                            if l_insp.remaining_pointer_path is not None:
+                                clean_plan["targets"].append(l_insp.remaining_pointer_path.name)
                             doc_plans, missing_docs, doc_err = _preflight_ledger_doc_strips(repo_root, ledger_entry)
                             if doc_err is not None:
                                 err_status, err_msg, _offending = doc_err
+                                clean_plan.update(status=err_status, targets=[], message=err_msg)
+                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean: {_scrub_host_text(err_msg, repo_root)}")
                                 return 3 if err_status == "modified_or_extra" else 2
+                            clean_plan["restore_in_place"] = [
+                                {"path": dp.rel_path, "reason": "Strip Riri banner in-place"}
+                                for dp in doc_plans
+                            ]
                             ptr_to_remove = l_insp.remaining_pointer_path
                     else:
                         # Machine B Full-Integrity Clean: check self-verifying banners for exact handoff.
@@ -4569,8 +4606,14 @@ def clean_repository_handoff(
                             strip_root = fi_root
                             for warn in mb_warnings:
                                 print(f"[WARN] {_scrub_host_text(warn, fi_root)}")
+                            clean_plan["restore_in_place"] = [
+                                {"path": dp.rel_path, "reason": "Strip self-verifying Riri banner in-place"}
+                                for dp in doc_plans
+                            ]
                         except Exception:
                             doc_plans = []
+
+                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
 
                     if not yes:
                         prompt = (
@@ -4598,7 +4641,7 @@ def clean_repository_handoff(
                     removed_any = False
                     try:
                         if recycle_bin:
-                            repo_publish.recycle_owned_tree_to_trash(folder)
+                            repo_publish.recycle_owned_tree_to_trash(folder, verified_clean=True)
                             removed_any = True
                             if ptr_to_remove is not None and os.path.lexists(ptr_to_remove):
                                 _recycle_path_strict(ptr_to_remove)

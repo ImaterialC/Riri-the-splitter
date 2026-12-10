@@ -994,10 +994,8 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
                     state["inspected_under_lock"] += 1
                 return original_inspect(path)
 
-            def tracked_move(path):
+            def tracked_move(path, **_kwargs):
                 self.assertGreater(state["depth"], 0, "Recycle Bin move must happen under _publish_lock")
-                if Path(path).is_dir():
-                    self.assertEqual(repo_publish._inspect_folder(path).status, "owned_clean")
                 return Path(path)
 
             with mock.patch.object(repo_publish, "_publish_lock", side_effect=tracked_lock):
@@ -1015,8 +1013,27 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
                 os.path.normcase(os.path.normpath(os.fspath(handoff.resolve()))),
                 moved_paths,
             )
-            self.assertGreaterEqual(state["inspected_under_lock"], 2)
+            self.assertEqual(state["inspected_under_lock"], 1)
             self.assertTrue(handoff.is_dir(), "The mocked Trash move must not mutate the test fixture.")
+
+    def test_repository_clean_yes_uses_single_lock_held_inspection(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _root, handoff = self._make_generated_handoff(Path(folder))
+            from riri_splitter import trash
+
+            original_inspect = repo_publish._inspect_folder
+            inspection_paths = []
+
+            def tracked_inspect(path):
+                inspection_paths.append(Path(path))
+                return original_inspect(path)
+
+            with mock.patch.object(repo_publish, "_inspect_folder", side_effect=tracked_inspect):
+                with mock.patch.object(trash, "move_to_trash", return_value=handoff):
+                    code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
+            self.assertEqual(code, 0, output)
+            self.assertEqual(inspection_paths, [handoff.resolve()])
+            self.assertIn("CleanPlan:", output)
 
     def test_recycle_bin_refuses_modified_or_extra_handoff_with_exit_three(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

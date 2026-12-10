@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -1939,6 +1940,49 @@ class CleanPlanTests(unittest.TestCase):
             self.assertEqual(code, 0, log)
             mover.assert_called_once_with(output)
             permanent_delete.assert_not_called()
+
+    def test_clean_yes_plans_once_and_batches_non_marker_trash_before_marker(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output = self._make_folder_output(base)
+            order: list[str] = []
+            original_plan = riri_engine._build_normal_clean_plan
+            plan, actions = original_plan(output, recycle_bin=False)
+            plan.update(
+                delete_mode="recycle_bin",
+                will_remove_subfolder=False,
+            )
+
+            def fake_batch(paths):
+                paths = list(paths)
+                order.append("batch")
+                for path in paths:
+                    path = Path(path)
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                return paths
+
+            def fake_single(path):
+                order.append(Path(path).name)
+                Path(path).unlink()
+                return Path(path)
+
+            with mock.patch.object(
+                riri_engine, "_build_normal_clean_plan", return_value=(plan, actions)
+            ) as planner:
+                with mock.patch.object(trash, "move_many_to_trash", side_effect=fake_batch) as batch:
+                    with mock.patch.object(trash, "move_to_trash", side_effect=fake_single):
+                        code, output_log = self._run("clean", str(output), "--yes", "--recycle-bin")
+            self.assertEqual(code, 0, output_log)
+            planner.assert_called_once()
+            batch.assert_called_once()
+            self.assertEqual(order[0], "batch")
+            self.assertEqual(order[-1], riri_engine.ROOT_MARKER)
+            self.assertFalse((output / riri_engine.ROOT_MARKER).exists())
 
     def test_recycle_bin_failure_never_falls_back_to_permanent_delete(self) -> None:
         from riri_splitter import trash
