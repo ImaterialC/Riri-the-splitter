@@ -211,10 +211,10 @@ def _absolute_path_patterns(values: Iterable[str]) -> list[re.Pattern[bytes]]:
     """Compile absolute path prefixes with path-component boundaries."""
     patterns = []
     for value in values:
-        encoded = value.encode("utf-8", errors="ignore")
+        encoded = value.rstrip("/\\").encode("utf-8", errors="ignore")
         if len(encoded) >= 3:
             patterns.append(re.compile(
-                rb"(?i)(?<![A-Za-z0-9])" + re.escape(encoded) + rb"(?=[\\/]|$)"
+                rb"(?i)(?<![A-Za-z0-9_.-])" + re.escape(encoded) + rb"(?![A-Za-z0-9_.-])"
             ))
     return patterns
 
@@ -967,6 +967,7 @@ def _build_host_pii_checker(repository_root: Path):
 
     absolute_path_values = {
         os.fspath(root),
+        root.as_posix(),
         str(root_resolved),
         root_resolved.as_posix(),
         os.path.expanduser("~"),
@@ -2824,6 +2825,7 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
 
     absolute_path_values = {
         os.fspath(root),
+        root.as_posix(),
         str(root_resolved),
         root_resolved.as_posix(),
         os.path.expanduser("~"),

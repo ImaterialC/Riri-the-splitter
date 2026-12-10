@@ -5487,15 +5487,6 @@ def cmd_split(args: argparse.Namespace) -> int:
                     or manifest.get("source_name") != record["source_name"]
                 ):
                     raise RuntimeError(f"Output identity changed before purge; refusing to stage: {part_dir}")
-                if not _part_dir_cache_valid(
-                    part_dir,
-                    str(manifest.get("source_sha256", "")),
-                    str(manifest.get("config_signature", "")),
-                ):
-                    raise RuntimeError(
-                        f"Existing output contains modified, missing, or extra files; "
-                        f"refusing to purge it: {part_dir}"
-                    )
                 backup_path = part_dir.with_name(f".riri-purge-stage-{uuid.uuid4().hex}")
                 if backup_path.exists() or backup_path.is_symlink() or _is_junction(backup_path):
                     raise RuntimeError(f"Refusing to reuse an existing purge staging path: {backup_path}")

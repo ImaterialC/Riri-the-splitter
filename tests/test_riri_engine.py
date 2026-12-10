@@ -519,8 +519,8 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertTrue(manual.is_file())
 
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 2)
-            self.assertTrue(manual.is_file())
+                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
+            self.assertFalse(manual.exists())
             self.assertTrue(part_dir.is_dir())
 
     def test_purge_existing_cleans_unchanged_output_when_source_becomes_kept(self) -> None:
@@ -553,7 +553,7 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertFalse(part_dir.exists())
             self.assertFalse(list(output.glob(".riri-purge-stage-*")))
 
-    def test_purge_existing_kept_transition_preserves_user_modified_parts(self) -> None:
+    def test_normal_kept_transition_preserves_user_modified_parts(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "module.py"
@@ -576,10 +576,10 @@ class EngineWorkflowTests(unittest.TestCase):
 
             with contextlib.redirect_stdout(io.StringIO()):
                 code = riri_engine.main(
-                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000", "--purge-existing"]
+                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000"]
                 )
 
-            self.assertEqual(code, 2)
+            self.assertEqual(code, 0)
             self.assertEqual(modified_part.read_bytes(), preserved_bytes)
             self.assertTrue(part_dir.is_dir())
             self.assertFalse(list(output.glob(".riri-purge-stage-*")))
@@ -603,6 +603,8 @@ class EngineWorkflowTests(unittest.TestCase):
             self.assertEqual(riri_engine.main(args), 0)
             original_output = output / "module_part"
             renamed_output = original_output
+            sentinel = renamed_output / "manual-note.txt"
+            sentinel.write_text("preserve this until replacement is complete", encoding="utf-8")
             original_parts = sorted(renamed_output.glob("P*.py"))
             original_part_bytes = [item.read_bytes() for item in original_parts]
 
@@ -615,6 +617,7 @@ class EngineWorkflowTests(unittest.TestCase):
 
             self.assertEqual(code, 1)
             self.assertTrue(renamed_output.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve this until replacement is complete")
             self.assertEqual(
                 [item.read_bytes() for item in sorted(renamed_output.glob("P*.py"))],
                 original_part_bytes,

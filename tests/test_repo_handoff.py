@@ -551,6 +551,15 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
                 self.assertTrue(checker("See /home/src/private/config"))
                 self.assertTrue(checker(r"See C:\Users\src\private\config"))
 
+    def test_absolute_path_pii_boundaries_match_exact_roots_without_relative_false_positives(self) -> None:
+        srv_checker = repo_handoff._build_host_pii_checker(Path("/srv/secret-client/repo"))
+        self.assertTrue(srv_checker("`/srv/secret-client/repo`"))
+        self.assertTrue(srv_checker("/srv/secret-client/repo\n"))
+
+        app_checker = repo_handoff._build_host_pii_checker(Path("/app"))
+        self.assertFalse(app_checker("src/app/foo.py"))
+        self.assertFalse(app_checker("my-pkg/app/bar.py"))
+
     def test_zero_pii_scanner_rejects_host_local_leaks_in_generated_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             parent = Path(folder)
