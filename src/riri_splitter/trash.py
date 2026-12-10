@@ -419,7 +419,12 @@ def _rename_no_replace(source: Path, destination: Path) -> None:
         err = ctypes.get_errno()
         if err == errno.EEXIST:
             raise FileExistsError(err, os.strerror(err), os.fspath(destination))
-        if err in {errno.ENOSYS, getattr(errno, "EINVAL", 22)}:
+        if err in {
+            errno.ENOSYS,
+            getattr(errno, "EINVAL", 22),
+            getattr(errno, "EOPNOTSUPP", 95),
+            getattr(errno, "ENOTSUP", 95),
+        }:
             raise TrashUnavailableError("Atomic no-replace Trash moves are unavailable.")
         raise OSError(err, os.strerror(err), os.fspath(source), os.fspath(destination))
 
@@ -431,6 +436,17 @@ def move_many_to_trash(paths: Sequence[str | os.PathLike[str]]) -> list[Path]:
         return []
     if len(set(targets)) != len(targets):
         raise TrashUnavailableError("A Trash batch cannot contain duplicate paths.")
+    normalized = [os.path.normpath(os.fspath(target)) for target in targets]
+    if os.name == "nt":
+        normalized = [path.casefold() for path in normalized]
+    for index, path in enumerate(normalized):
+        for other in normalized[index + 1:]:
+            try:
+                common = os.path.commonpath((path, other))
+            except ValueError:
+                continue
+            if common == path or common == other:
+                raise TrashUnavailableError("A Trash batch cannot contain an ancestor and its descendant.")
     items = []
     for target in targets:
         _assert_existing_components_nonreparse(target)

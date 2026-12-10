@@ -29,6 +29,7 @@ from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from . import repo_doc_banner, repo_inventory, repo_ledger, repo_publish, repo_scope
+from .log import timestamp_now
 from .version import VERSION
 
 MAX_MAPPED_HASH_BYTES = 128 * 1024 * 1024
@@ -4533,17 +4534,17 @@ def clean_repository_handoff(
                     "message": inspection.message or "Lock-held Repository Mode clean inspection.",
                 }
                 if inspection.status == "modified_or_extra":
-                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                    print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     detail = f" ({_scrub_host_text(inspection.message)})" if inspection.message else ""
                     print(f"[ERROR] Refusing to clean a modified or extra Repository Mode handoff{detail}.")
                     return 3
                 if inspection.status in {"unowned_or_corrupt", "unsafe_reparse_or_unreadable"}:
-                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                    print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     detail = f": {_scrub_host_text(inspection.message)}" if inspection.message else ""
                     print(f"[ERROR] Refusing to clean an unsafe or unowned handoff: {inspection.status}{detail}.")
                     return 2
                 if inspection.status != "owned_clean":
-                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                    print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                     print(f"[ERROR] Refusing to clean handoff with status {inspection.status}.")
                     return 2
 
@@ -4568,14 +4569,14 @@ def clean_repository_handoff(
                                     {"path": l_insp.offending_paths[0] if l_insp.offending_paths else folder.name + "/",
                                      "reason": l_insp.message}
                                 ], message="Modified or extra handoff content was found.")
-                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                                print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean modified handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
                                 return 3
                             if l_insp.status != "owned_clean":
                                 clean_plan.update(status="unowned_or_corrupt", targets=[], preserved=[
                                     {"path": folder.name + "/", "reason": l_insp.message}
                                 ], message="The handoff or root pointer is not safely verifiable.")
-                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                                print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean unsafe handoff or pointer: {_scrub_host_text(l_insp.message, repo_root)}")
                                 return 2
                             clean_plan["targets"] = [folder.name + "/"]
@@ -4585,7 +4586,7 @@ def clean_repository_handoff(
                             if doc_err is not None:
                                 err_status, err_msg, _offending = doc_err
                                 clean_plan.update(status=err_status, targets=[], message=err_msg)
-                                print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                                print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
                                 print(f"[ERROR] Refusing to clean: {_scrub_host_text(err_msg, repo_root)}")
                                 return 3 if err_status == "modified_or_extra" else 2
                             clean_plan["restore_in_place"] = [
@@ -4613,7 +4614,7 @@ def clean_repository_handoff(
                         except Exception:
                             doc_plans = []
 
-                    print("[CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
+                    print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
 
                     if not yes:
                         prompt = (
@@ -4771,6 +4772,28 @@ def clean_repository_handoff(
                     err_status, err_msg, _offending = doc_err
                     print(f"[ERROR] Refusing to clean: {_scrub_host_text(err_msg, repo_root)}")
                     return 3 if err_status == "modified_or_extra" else 2
+
+                clean_plan = {
+                    "schema_version": 1,
+                    "mode": "repository_handoff",
+                    "status": "ready",
+                    "delete_mode": "recycle_bin" if recycle_bin else "permanent",
+                    "target_root": str(insp.handoff_root),
+                    "will_remove_subfolder": True,
+                    "targets": (
+                        [insp.handoff_root.name + "/"] if insp.remaining_handoff_exists else []
+                    ) + (
+                        [insp.remaining_pointer_path.name]
+                        if insp.remaining_pointer_path is not None else []
+                    ),
+                    "restore_in_place": [
+                        {"path": dp.rel_path, "reason": "Strip Riri banner in-place"}
+                        for dp in doc_plans
+                    ],
+                    "preserved": [],
+                    "message": "Lock-held AI-Only Repository Mode clean inspection.",
+                }
+                print(f"[{timestamp_now()}] [CLEAN] CleanPlan: " + json.dumps(clean_plan, ensure_ascii=False))
 
                 if not yes:
                     prompt = (

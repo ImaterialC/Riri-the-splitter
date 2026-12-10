@@ -7082,19 +7082,31 @@ def cmd_clean(args: argparse.Namespace) -> int:
         marker_action: tuple[Path, str] | None = None
         if recycle_bin:
             from . import trash
-            non_marker = [(path, kind) for path, kind in current_actions if kind != "marker"]
+            leaf_actions = [
+                (path, kind) for path, kind in current_actions if kind in {"part", "file"}
+            ]
             try:
-                if len(non_marker) > 1:
-                    moved = trash.move_many_to_trash([path for path, _kind in non_marker])
-                elif non_marker:
-                    moved = [trash.move_to_trash(non_marker[0][0])]
+                if len(leaf_actions) > 1:
+                    moved = trash.move_many_to_trash([path for path, _kind in leaf_actions])
+                elif leaf_actions:
+                    moved = [trash.move_to_trash(leaf_actions[0][0])]
                 else:
                     moved = []
             except trash.TrashError as exc:
                 _emit(f"Recycle Bin unavailable; no permanent deletion fallback was attempted: {exc}", "ERROR")
                 return 2
-            for (path, _kind), _destination in zip(non_marker, moved):
+            for (path, _kind), _destination in zip(leaf_actions, moved):
                 _emit(f"Moved to Recycle Bin: {_clean_relative(root, path)}", "REMOVED")
+            intermediate_actions = [
+                (path, kind) for path, kind in current_actions if kind == "directory"
+            ]
+            for path, kind in intermediate_actions:
+                try:
+                    _clean_remove_one(path, kind, root, recycle_bin=True)
+                    _emit(f"Moved to Recycle Bin: {_clean_relative(root, path)}", "REMOVED")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _emit(f"Clean stopped safely at {_clean_relative(root, path)}: {exc}", "ERROR")
+                    return 1 if isinstance(exc, OSError) else 2
             marker_action = next((item for item in current_actions if item[1] == "marker"), None)
             if marker_action is not None:
                 remaining = [item for item in root.iterdir() if item != marker_action[0]]

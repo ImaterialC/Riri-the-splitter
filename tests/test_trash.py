@@ -20,6 +20,16 @@ def _regular_info(size: int = 0) -> os.stat_result:
 
 
 class TrashTests(unittest.TestCase):
+    def test_batch_rejects_nested_parent_and_child_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "parent"
+            child = parent / "child.txt"
+            parent.mkdir()
+            child.write_text("keep", encoding="utf-8")
+            with self.assertRaises(trash.TrashUnavailableError):
+                trash.move_many_to_trash([parent, child])
+            self.assertTrue(child.is_file())
+
     def test_walk_rejects_symlink_inside_tree(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "target"

@@ -101,10 +101,12 @@ class RepositoryHandoffTestSupport(unittest.TestCase):
         root: Path,
         *,
         extra_args: tuple[str, ...] = (),
+        full_integrity: bool = True,
     ) -> tuple[int, str, Path]:
-        code, output = self._run(
-            "split", root, "--repo-mode", "--include-untracked", "--full-integrity", *extra_args,
-        )
+        args = ["split", root, "--repo-mode", "--include-untracked"]
+        if full_integrity:
+            args.append("--full-integrity")
+        code, output = self._run(*args, *extra_args)
         return code, output, root / "ai-code-slices"
 
     @staticmethod
@@ -1033,7 +1035,25 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
                     code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
             self.assertEqual(code, 0, output)
             self.assertEqual(inspection_paths, [handoff.resolve()])
-            self.assertIn("CleanPlan:", output)
+            plan = self._clean_plan(output)
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["delete_mode"], "recycle_bin")
+
+    def test_ai_only_repository_clean_yes_recycle_bin_emits_parseable_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "src" / "main.py"
+            source.parent.mkdir(parents=True)
+            source.write_text("def main():\n    return 1\n", encoding="utf-8")
+            self._commit_git_files(root, ("src/main.py",))
+            code, split_output, handoff = self._generate(root, full_integrity=False)
+            self.assertEqual(code, 0, split_output)
+            code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
+            self.assertEqual(code, 0, output)
+            plan = self._clean_plan(output)
+            self.assertEqual(plan["mode"], "repository_handoff")
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["delete_mode"], "recycle_bin")
 
     def test_recycle_bin_refuses_modified_or_extra_handoff_with_exit_three(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
