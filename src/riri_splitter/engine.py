@@ -89,7 +89,7 @@ SEMANTIC_LINE_OVERSHOOT_PERCENT = 10
 MAX_EXACT_DP_CELLS = 8_000_000
 MAX_EXACT_DP_TRANSITIONS = 30_000_000
 MAX_BUDGET_DP_TRANSITIONS = 30_000_000
-BOUNDED_BUDGET_DP_ATOM_THRESHOLD = 12_000
+BOUNDED_BUDGET_DP_ATOM_THRESHOLD = 2_048
 MAX_BUDGET_DP_CANDIDATES_PER_END = 80
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_RECONSTRUCTION_BYTES = 4 * 1024 * 1024 * 1024
@@ -196,6 +196,7 @@ DEFAULT_IGNORED_DIRS = {
     ".vscode", "dist", "build", ".eggs", ".next", ".nuxt", "target", "bin",
     "obj", "coverage", ".tox", ".gradle", ".terraform", "vendor",
 }
+_DEFAULT_IGNORED_DIRS_CASEFOLD = {name.casefold() for name in DEFAULT_IGNORED_DIRS}
 
 SENSITIVE_NAMES = {
     ".env", ".env.local", ".env.production", ".npmrc", ".pypirc", ".netrc",
@@ -1120,8 +1121,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
     """Dynamic-programming partition over line/byte/token budgets.
 
     If target_parts is supplied, return exactly that many parts or fail clearly.
-    Every segment respects all budgets unless a single encoded codepoint itself
-    is larger than a configured budget; that exceptional case is flagged later.
+    Every segment respects all budgets except an indivisible single atom, which
+    is emitted alone and marked as over budget for a later diagnostic.
     """
     n = len(atoms)
     if n == 0:
@@ -1171,6 +1172,23 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         return lines_count, byte_count, token_count
 
     soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+    over_budget_atoms = bytearray(n)
+    for index, atom in enumerate(atoms):
+        atom_lines = atom.line_end - atom.line_start + 1
+        if atom_lines > soft_max_lines or len(atom.data) > max_bytes or atom.token_estimate > max_tokens:
+            over_budget_atoms[index] = 1
+    over_budget_prefix = [0]
+    for is_over_budget in over_budget_atoms:
+        over_budget_prefix.append(over_budget_prefix[-1] + is_over_budget)
+    over_budget_indices = [index for index, value in enumerate(over_budget_atoms) if value]
+    if over_budget_indices and progress:
+        shown = ", ".join(str(index + 1) for index in over_budget_indices[:5])
+        remainder = len(over_budget_indices) - 5
+        progress(
+            f"Warning: {len(over_budget_indices):,} indivisible atom(s) exceed configured budgets; "
+            f"each will be emitted alone with source bytes preserved exactly (atom(s) {shown}"
+            f"{f', plus {remainder:,} more' if remainder > 0 else ''})."
+        )
 
     def semantic_edge(index: int) -> bool:
         if index in {0, n}:
@@ -1179,7 +1197,11 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
         return boundary is not None and boundary.tier <= 1
 
     def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
+        if end - start > 1 and over_budget_prefix[end] != over_budget_prefix[start]:
+            return False
         lc, bc, tc = segment_metrics(start, end)
+        if end - start == 1 and over_budget_atoms[start]:
+            return True
         if bc > max_bytes or tc > max_tokens:
             return False
         if lc <= max_lines:
@@ -1407,6 +1429,8 @@ def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
     for i, (start, end) in enumerate(ranges):
         cut_before = "file_start" if i == 0 else boundary_at.get(start, Boundary(3, "line_fallback")).kind
         cut_after = "file_end" if i == len(ranges) - 1 else boundary_at.get(end, Boundary(3, "line_fallback")).kind
+        if end - start == 1 and over_budget_atoms[start]:
+            cut_before = cut_after = "over_budget_single_atom"
         result.append((start, end, cut_before, cut_after))
     return result
 
@@ -1646,13 +1670,24 @@ def _ensure_output_root(root: Path) -> None:
 
 
 def _rmtree_writable(path: Path) -> None:
-    def repair_and_retry(func, name, exc_info):
-        try:
-            os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
-            func(name)
-        except OSError:
-            raise exc_info[1]
-    shutil.rmtree(path, onerror=repair_and_retry)
+    if sys.version_info >= (3, 12):
+        def repair_and_retry(func, name, exc):
+            try:
+                os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+                func(name)
+            except OSError:
+                raise exc
+
+        shutil.rmtree(path, onexc=repair_and_retry)
+    else:
+        def repair_and_retry(func, name, exc_info):
+            try:
+                os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+                func(name)
+            except OSError:
+                raise exc_info[1]
+
+        shutil.rmtree(path, onerror=repair_and_retry)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -2659,7 +2694,15 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
     phase(f"Plan parts from {len(atoms):,} atoms")
     ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
                             target_parts=getattr(args, "target_parts", None), progress=progress)
-    if len(ranges) <= 1:
+    has_over_budget_atom = any(
+        (atoms[end - 1].line_end - atoms[start].line_start + 1)
+        > args.max_lines + (args.max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+        or sum(len(atom.data) for atom in atoms[start:end]) > args.max_bytes
+        or sum(atom.token_estimate for atom in atoms[start:end]) > args.max_tokens
+        for start, end, _before, _after in ranges
+        if end - start == 1
+    )
+    if len(ranges) <= 1 and not has_over_budget_atom:
         # A file can remain whole when one complete semantic unit fits within
         # the explicitly documented line tolerance and hard byte/token budgets.
         stale_note = _remove_stale_owned_parts(part_dir)
@@ -2767,6 +2810,11 @@ def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.
         if secret_count:
             warnings.append(f"Potential secret-like literals detected ({secret_count} pattern matches). Output duplicates source content; review before sharing or committing.")
         for p in parts:
+            if p.cut_before == "over_budget_single_atom" or p.cut_after == "over_budget_single_atom":
+                warnings.append(
+                    f"Part {p.number} contains one indivisible source atom above a configured part budget; "
+                    "it was preserved as a contiguous, byte-exact part."
+                )
             if p.cut_before in {"line_fallback", "inside_line_fallback"} or p.cut_after in {"line_fallback", "inside_line_fallback"}:
                 warnings.append(f"Part {p.number} uses a forced fallback cut; treat it as a source fragment, not a standalone compilation unit.")
             if p.line_count > args.max_lines:
@@ -4401,7 +4449,7 @@ def scan_source_files(
             child = cur / dirname
             if child.is_symlink() or _is_junction(child):
                 continue
-            if dirname in DEFAULT_IGNORED_DIRS or _is_interrupted_part_stage(dirname):
+            if dirname.casefold() in _DEFAULT_IGNORED_DIRS_CASEFOLD or _is_interrupted_part_stage(dirname):
                 continue
             if output_key is not None and path_key(child) == output_key:
                 continue
@@ -5439,6 +5487,15 @@ def cmd_split(args: argparse.Namespace) -> int:
                     or manifest.get("source_name") != record["source_name"]
                 ):
                     raise RuntimeError(f"Output identity changed before purge; refusing to stage: {part_dir}")
+                if not _part_dir_cache_valid(
+                    part_dir,
+                    str(manifest.get("source_sha256", "")),
+                    str(manifest.get("config_signature", "")),
+                ):
+                    raise RuntimeError(
+                        f"Existing output contains modified, missing, or extra files; "
+                        f"refusing to purge it: {part_dir}"
+                    )
                 backup_path = part_dir.with_name(f".riri-purge-stage-{uuid.uuid4().hex}")
                 if backup_path.exists() or backup_path.is_symlink() or _is_junction(backup_path):
                     raise RuntimeError(f"Refusing to reuse an existing purge staging path: {backup_path}")
@@ -5561,7 +5618,7 @@ def cmd_split(args: argparse.Namespace) -> int:
         if purge_backups:
             failed_replacements = [
                 item for item in results
-                if item.get("status") not in {"split", "cached"}
+                if item.get("status") not in {"split", "cached", "kept"}
             ]
             if scan_report.get("errors") or failed_replacements:
                 reasons = ", ".join(

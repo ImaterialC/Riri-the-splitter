@@ -511,37 +511,48 @@ class RepositoryInventoryTests(unittest.TestCase):
             "ignored_directory_with_tracked_descendants",
         )
 
-    def test_cache_directory_rule_prunes_descendant_even_with_negation(self):
+    def test_gitignore_excluded_docs_parent_cannot_be_reincluded_by_child(self):
         root, scope = self.make_scope()
         (root / ".gitignore").write_text(
-            "cache/\n!cache/keep.py\n",
+            "docs/\n!docs/keep.py\n",
             encoding="utf-8",
         )
-        cache = root / "cache"
-        cache.mkdir()
-        (cache / "keep.py").write_text("print('kept?')\n", encoding="utf-8")
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('kept?')\n", encoding="utf-8")
         (root / "main.py").write_text("print('main')\n", encoding="utf-8")
         plan = self.build_fallback(scope, self.args())
         paths = {item["canonical_path"] for item in plan["selected_files"]}
         self.assertEqual(paths, {"main.py"})
         self.assertTrue(any(
-            item.get("reason") == "gitignore_directory" and item.get("path") == "cache"
+            item.get("reason") == "gitignore_directory" and item.get("path") == "docs"
             for item in plan["exclusion_rollups"]
         ))
 
-    def test_cache_star_allows_negated_child_to_be_reincluded(self):
+    def test_gitignore_docs_star_allows_negated_child_to_be_reincluded(self):
         root, scope = self.make_scope()
         (root / ".gitignore").write_text(
-            "cache/*\n!cache/keep.py\n",
+            "docs/*\n!docs/keep.py\n",
             encoding="utf-8",
         )
-        cache = root / "cache"
-        cache.mkdir()
-        (cache / "keep.py").write_text("print('keep')\n", encoding="utf-8")
-        (cache / "drop.py").write_text("print('drop')\n", encoding="utf-8")
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('keep')\n", encoding="utf-8")
+        (docs / "drop.py").write_text("print('drop')\n", encoding="utf-8")
         plan = self.build_fallback(scope, self.args())
         paths = {item["canonical_path"] for item in plan["selected_files"]}
-        self.assertEqual(paths, {"cache/keep.py"})
+        self.assertEqual(paths, {"docs/keep.py"})
+
+    def test_gitignore_docs_parent_can_be_reincluded_and_traversed(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text("docs/\n!docs/\n", encoding="utf-8")
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('keep')\n", encoding="utf-8")
+        (docs / "drop.py").write_text("print('drop')\n", encoding="utf-8")
+        plan = self.build_fallback(scope, self.args())
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"docs/keep.py", "docs/drop.py"})
 
     def test_nested_ignore_precedence_and_supported_escape_syntax(self):
         root, scope = self.make_scope()

@@ -944,13 +944,28 @@ def _is_ignored(
     rules: Iterable[IgnoreRule],
     case_sensitive: bool,
 ) -> tuple[bool, Optional[str]]:
-    ignored = False
-    provenance: Optional[str] = None
-    for rule in rules:
-        if _rule_matches(rule, relative_path, is_dir, case_sensitive):
-            ignored = not rule.negated
-            provenance = f"{rule.source}:{rule.line_number}:{'!' if rule.negated else ''}{rule.pattern}"
-    return ignored, provenance
+    ordered_rules = list(rules)
+
+    def ignored_at(path: str, path_is_dir: bool) -> tuple[bool, Optional[str]]:
+        ignored = False
+        provenance: Optional[str] = None
+        for rule in ordered_rules:
+            if _rule_matches(rule, path, path_is_dir, case_sensitive):
+                ignored = not rule.negated
+                provenance = f"{rule.source}:{rule.line_number}:{'!' if rule.negated else ''}{rule.pattern}"
+        return ignored, provenance
+
+    # Git cannot re-include a descendant while any parent directory remains
+    # excluded. Check each parent independently so a later !child rule cannot
+    # incorrectly undo an earlier directory exclusion.
+    components = relative_path.split("/")
+    for index in range(1, len(components)):
+        parent = "/".join(components[:index])
+        ignored, provenance = ignored_at(parent, True)
+        if ignored:
+            return True, provenance
+
+    return ignored_at(relative_path, is_dir)
 
 
 def _safe_json(path: Path, maximum: int = MAX_MARKER_BYTES) -> Optional[dict[str, Any]]:
