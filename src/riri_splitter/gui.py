@@ -58,7 +58,7 @@ def parse_open_protocol_line(line: str) -> Optional[str]:
     if match is None:
         return None
     target = match.group(1)
-    return target if target and not any(ch in target for ch in "\r\n\x00") else None
+    return target if target.strip() and not any(ch in target for ch in "\r\n\x00") else None
 
 
 def parse_confirm_protocol_line(line: str) -> Optional[dict[str, Any]]:
@@ -77,7 +77,7 @@ def parse_confirm_protocol_line(line: str) -> Optional[dict[str, Any]]:
     paths = payload.get("paths")
     sources = payload.get("sources", [])
     if (not isinstance(paths, list) or any(
-        not isinstance(path, str) or not path or any(ch in path for ch in "\r\n\x00")
+        not isinstance(path, str) or not path.strip() or any(ch in path for ch in "\r\n\x00")
         for path in paths
     )):
         return None
@@ -860,9 +860,6 @@ def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
     )
     if not total_bytes:
         total_bytes = output_bytes
-    if not total_lines:
-        total_lines = sum(int(item.get("line_count", item.get("lines", 0)) or 0)
-                          for item in selected_items if isinstance(item, Mapping))
     tokens_value = plan.get("estimated_tokens", plan.get("tokens"))
     if tokens_value is None and any(
         isinstance(item, Mapping) and "rough_token_estimate" in item for item in selected_items
@@ -2288,7 +2285,10 @@ class RiriDashboard:
             except tk.TclError:
                 pass
         if self.default_preset_button is not None:
-            self.default_preset_button.configure(state=states["default_preset_button"])
+            try:
+                self.default_preset_button.configure(state=states["default_preset_button"])
+            except tk.TclError:
+                pass
         if self.open_generated_button is not None and not self.busy:
             can_open = self.last_generated_folder is not None or (
                 bool(self.repo_mode.get()) and bool(self._repo_view.get("can_run_repo"))
@@ -2809,7 +2809,21 @@ class RiriDashboard:
         self.status.set("Cancellation requested; waiting for the engine to stop...")
         self._apply_widget_states()
         if process is not None:
-            threading.Thread(target=self._terminate_process, args=(process,), daemon=True).start()
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            threading.Thread(target=RiriDashboard._wait_and_kill_process, args=(process,), daemon=True).start()
+
+    @staticmethod
+    def _wait_and_kill_process(process: subprocess.Popen[str]) -> None:
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen[str]) -> None:
@@ -2826,6 +2840,12 @@ class RiriDashboard:
                 pass
 
     def _on_close(self) -> None:
+        if self._log_exporting:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A log export is still running. Wait for it to finish before closing the application.",
+            )
+            return
         if self.busy:
             if not messagebox.askyesno(
                 "Cancel Operation and Close?",
@@ -3726,13 +3746,19 @@ class RiriDashboard:
             if kind in {"repo_protocol", "existing_output_confirmation", "open_folder_target", "process_done", "process_error"}:
                 context = payload[0] if isinstance(payload, tuple) and payload else None
                 if not self._run_context_is_current(context):
-                    if (kind == "process_done" and isinstance(context, tuple)
+                    if (kind in {"process_done", "process_error"} and isinstance(context, tuple)
                             and self._active_run_context == context):
                         self._set_busy(False)
                         self._active_run_context = None
+                        self.pending_split_args = None
+                        self.pending_existing_outputs = None
+                        self.pending_clean = None
                         with self._process_lock:
+                            if self._active_process_run_id == context[0]:
+                                self._active_process = None
+                                self._active_process_run_id = None
                             self._cancelled_runs.discard(context[0])
-                        self.status.set("The operation finished for a workspace that has since changed; no results were applied.")
+                        self.status.set("The operation ended for a workspace that has since changed; no results were applied.")
                     continue
             if kind == "engine_started":
                 if self._run_context_is_current(payload):

@@ -85,13 +85,14 @@ class GuiHardeningTests(unittest.TestCase):
             "noise " + prefix + "[OPEN] Open folder target: C:/out",
             prefix + "[WARN] [OPEN] Open folder target: C:/out",
             prefix + "[OPEN] Open folder target: ",
+            prefix + "[OPEN] Open folder target:   ",
             prefix + "[OPEN] Open folder target: C:/out\x00bad",
         ):
             self.assertIsNone(parse_open_protocol_line(line))
         valid = prefix + '[CONFIRM] Existing Riri output: {"paths":["C:/out"],"sources":["a.py"]}'
         self.assertEqual(parse_confirm_protocol_line(valid), {"paths": ["C:/out"], "sources": ["a.py"]})
         for payload in (
-            "not-json", '{"paths": [3]}', '{"paths": [""]}',
+            "not-json", '{"paths": [3]}', '{"paths": [""]}', '{"paths": ["   "]}',
             '{"paths": ["a"], "sources": "wrong"}', '{"paths": ["a\\nb"]}',
         ):
             self.assertIsNone(parse_confirm_protocol_line(prefix + "[CONFIRM] Existing Riri output: " + payload))
@@ -115,21 +116,24 @@ class GuiHardeningTests(unittest.TestCase):
         process = SimpleNamespace(terminate=mock.Mock(), wait=mock.Mock(return_value=0), poll=lambda: None)
         lock = __import__("threading").Lock()
         dashboard = SimpleNamespace(
-            busy=True, _active_run_context=(5, False, 2, "a.py"), _source_probe_token=2,
+            busy=True, _log_exporting=False, _active_run_context=(5, False, 2, "a.py"), _source_probe_token=2,
             repo_mode=SimpleNamespace(get=lambda: False), source=SimpleNamespace(get=lambda: "a.py"),
             _process_lock=lock, _active_process=process, _active_process_run_id=5,
-            _terminate_process=RiriDashboard._terminate_process,
             _cancel_active_operation=lambda: RiriDashboard._cancel_active_operation(dashboard),
             _cancelled_runs=set(), _log=mock.Mock(), status=SimpleNamespace(set=mock.Mock()),
             _apply_widget_states=mock.Mock(), _destroy_window=mock.Mock(),
         )
-        original_thread = riri_gui.threading.Thread
-        class InlineThread:
+        started = []
+        class DeferredThread:
             def __init__(self, target, args=(), daemon=None): self.target, self.args = target, args
-            def start(self): self.target(*self.args)
-        with mock.patch.object(riri_gui.threading, "Thread", InlineThread):
+            def start(self): started.append(self)
+        dashboard._destroy_window = mock.Mock(side_effect=lambda: process.terminate.assert_called_once())
+        with mock.patch.object(riri_gui.threading, "Thread", DeferredThread):
             RiriDashboard._cancel_active_operation(dashboard)
         process.terminate.assert_called_once()
+        process.wait.assert_not_called()
+        self.assertEqual(len(started), 1)
+        started[0].target(*started[0].args)
         process.wait.assert_called_once_with(timeout=2.0)
         messagebox = mock.patch.object(riri_gui, "messagebox")
         with messagebox as dialogs:
@@ -137,7 +141,43 @@ class GuiHardeningTests(unittest.TestCase):
             RiriDashboard._on_close(dashboard)
         dialogs.askyesno.assert_called_once()
         dashboard._destroy_window.assert_called_once()
-        self.assertIsNotNone(original_thread)
+
+    def test_stale_process_error_releases_busy_and_pending_state(self) -> None:
+        context = (11, False, 4, "source.py")
+        process = mock.Mock()
+        dashboard = SimpleNamespace(
+            messages=queue.Queue(), _active_run_context=context, _source_probe_token=5,
+            repo_mode=SimpleNamespace(get=lambda: False), source=SimpleNamespace(get=lambda: "source.py"),
+            busy=True, pending_split_args=["split"], pending_existing_outputs={"paths": ["x"]},
+            pending_clean={"plan": {}}, _process_lock=__import__("threading").Lock(),
+            _active_process_run_id=11, _active_process=process, _cancelled_runs={11},
+            _set_busy=mock.Mock(), status=SimpleNamespace(set=mock.Mock()),
+            history=SimpleNamespace(read_new=mock.Mock(return_value=[])),
+            _append_log_records=mock.Mock(), root=SimpleNamespace(after=mock.Mock()),
+            _run_context_is_current=lambda _ctx: False, _drain_messages=lambda: None,
+        )
+        dashboard.messages.put(("process_error", (context, "stale worker error")))
+        with mock.patch.object(riri_gui, "messagebox") as dialogs:
+            RiriDashboard._drain_messages(dashboard)
+        dashboard._set_busy.assert_called_once_with(False)
+        self.assertIsNone(dashboard._active_run_context)
+        self.assertIsNone(dashboard.pending_split_args)
+        self.assertIsNone(dashboard.pending_existing_outputs)
+        self.assertIsNone(dashboard.pending_clean)
+        self.assertIsNone(dashboard._active_process)
+        self.assertIsNone(dashboard._active_process_run_id)
+        self.assertNotIn(11, dashboard._cancelled_runs)
+        dialogs.showerror.assert_not_called()
+
+    def test_on_close_refuses_while_log_exporting(self) -> None:
+        dashboard = SimpleNamespace(
+            _log_exporting=True, busy=False, _close=mock.Mock(), _destroy_window=mock.Mock(),
+        )
+        with mock.patch.object(riri_gui, "messagebox") as dialogs:
+            RiriDashboard._on_close(dashboard)
+        dialogs.showwarning.assert_called_once()
+        dashboard._close.assert_not_called()
+        dashboard._destroy_window.assert_not_called()
 
     def test_cancelled_process_completion_clears_pending_state_without_modals(self) -> None:
         context = (7, False, 4, "source.py")
