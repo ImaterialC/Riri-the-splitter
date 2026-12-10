@@ -21,10 +21,12 @@ from riri_splitter.repo_scope import (  # noqa: E402
     RepoDetectionResult,
     RepositoryScope,
     ScopePathError,
+    _assert_no_reparse_points_in_path,
     detect_repository_root,
     find_case_insensitive_collision,
     has_case_insensitive_collision,
     is_nested_repo_boundary,
+    is_verified_macos_root_symlink,
     make_stable_source_id,
     manual_repository_scope,
     promote_scan_scope_to_repository_root,
@@ -445,6 +447,10 @@ class RelativePathAndIdTests(unittest.TestCase):
             "packs.py",
             "00_MAP.md.py",
             ".hidden",
+            "1.py",
+            "2.py",
+            "exclusions.json.py",
+            "README.md.py",
         ])
         self.assertEqual(guarded["core/story_ast.py"], "core__story_ast")
         self.assertEqual(guarded["CON.py"], "s_CON")
@@ -453,6 +459,10 @@ class RelativePathAndIdTests(unittest.TestCase):
         self.assertEqual(guarded["02_mod.py"], "s_02_mod")
         self.assertEqual(guarded["packs.py"], "s_packs")
         self.assertEqual(guarded["00_MAP.md.py"], "s_00_MAP.md")
+        self.assertEqual(guarded["1.py"], "s_1")
+        self.assertEqual(guarded["2.py"], "s_2")
+        self.assertEqual(guarded["exclusions.json.py"], "s_exclusions.json")
+        self.assertEqual(guarded["README.md.py"], "s_README.md")
         self.assertTrue(guarded[".hidden"].startswith("s_") or not guarded[".hidden"].startswith("."))
 
         # Symmetric collision disambiguation: _<ext> first, then _<4hex>
@@ -474,6 +484,21 @@ class RelativePathAndIdTests(unittest.TestCase):
         self.assertNotEqual(trunc[p1].casefold(), trunc[p2].casefold())
         self.assertRegex(trunc[p1], r"_[0-9a-f]{4}$")
         self.assertRegex(trunc[p2], r"_[0-9a-f]{4}$")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system root aliases are platform-specific")
+    def test_verified_macos_os_root_aliases_are_the_only_allowed_symlinks(self) -> None:
+        for path in (Path("/var"), Path("/tmp"), Path("/etc")):
+            self.assertTrue(is_verified_macos_root_symlink(path))
+        _assert_no_reparse_points_in_path("/var/tmp")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            target = base / "target"
+            target.mkdir()
+            alias = base / "user-link"
+            alias.symlink_to(target, target_is_directory=True)
+            self.assertFalse(is_verified_macos_root_symlink(alias))
+            with self.assertRaises(ScopePathError):
+                manual_repository_scope(alias, handoff_rel="ai-code-slices")
 
 
 if __name__ == "__main__":

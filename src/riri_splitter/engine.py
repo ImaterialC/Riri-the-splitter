@@ -54,6 +54,7 @@ from .repo_scope import (
     V2_POINTER_SENTINEL,
     V2_README_SENTINEL,
     detect_repository_root,
+    is_verified_macos_root_symlink,
     manual_repository_scope,
     promote_scan_scope_to_repository_root,
     resolve_handoff_root,
@@ -2176,7 +2177,14 @@ def _assert_no_output_reparse_points(output_root: Path, output_parent: Path) -> 
     for component in ("", *components):
         if component:
             current = current / component
-        if current.is_symlink() or _is_junction(current):
+        try:
+            current_info = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        if (
+            (current.is_symlink() and not is_verified_macos_root_symlink(current, current_info))
+            or _is_junction(current)
+        ):
             raise RuntimeError(
                 f"Refusing to follow a symbolic link or junction in the output path: {current}"
             )
@@ -5900,11 +5908,15 @@ def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
     """Reject symlinks and junctions in every component of a selected path."""
     absolute = Path(os.path.abspath(os.fspath(path)))
     current = Path(absolute.anchor)
-    if current.is_symlink() or _is_junction(current):
+    if current.is_symlink() and not is_verified_macos_root_symlink(current):
+        raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+    if _is_junction(current):
         raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
     for component in absolute.parts[1:]:
         current = current / component
-        if current.is_symlink() or _is_junction(current):
+        if current.is_symlink() and not is_verified_macos_root_symlink(current):
+            raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+        if _is_junction(current):
             raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
 
 

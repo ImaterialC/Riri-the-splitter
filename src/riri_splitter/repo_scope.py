@@ -11,6 +11,7 @@ import ntpath
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -65,7 +66,7 @@ def _as_absolute_path(path: PathLike) -> Path:
 
 def _is_reparse_stat(path: Path, info: os.stat_result) -> bool:
     if stat.S_ISLNK(info.st_mode):
-        return True
+        return not is_verified_macos_root_symlink(path, info)
 
     # pathlib.Path.is_junction() is available on newer Python versions.  The
     # stat attribute check also covers junctions on Python 3.10/3.11.
@@ -80,6 +81,33 @@ def _is_reparse_stat(path: Path, info: os.stat_result) -> bool:
     reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     attributes = getattr(info, "st_file_attributes", 0)
     return bool(attributes & reparse_attribute)
+
+
+def is_verified_macos_root_symlink(path: PathLike, info: Optional[os.stat_result] = None) -> bool:
+    """Allow only Apple's verified OS-owned /var, /tmp, and /etc root aliases."""
+    if sys.platform != "darwin":
+        return False
+    candidate = Path(path)
+    expected = {
+        Path("/var"): ("private/var", Path("/private/var")),
+        Path("/tmp"): ("private/tmp", Path("/private/tmp")),
+        Path("/etc"): ("private/etc", Path("/private/etc")),
+    }.get(candidate)
+    if expected is None:
+        return False
+    try:
+        link_info = info if info is not None else os.lstat(candidate)
+        target = os.stat(candidate)
+        return (
+            stat.S_ISLNK(link_info.st_mode)
+            and getattr(link_info, "st_uid", None) == 0
+            and os.readlink(candidate) == expected[0]
+            and Path(os.path.realpath(os.fspath(candidate))) == expected[1]
+            and stat.S_ISDIR(target.st_mode)
+            and getattr(target, "st_uid", None) == 0
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _assert_no_reparse_points_in_path(path: PathLike) -> None:
@@ -669,8 +697,14 @@ def make_v2_1_folder_name(
 
 _V2_2_RESERVED_SLUGS = frozenset({
     "packs",
+    "exclusions.json",
+    "handoff-manifest.json",
+    "readme.md",
+    "map.md",
+    ".riri-handoff-marker.json",
     "00_map.md",
     "01_unsplit_symbols.md",
+    "ai_code_slices.md",
     "ai-code-slices",
 })
 _V2_2_NUMERIC_PREFIX_RE = re.compile(r"^\d\d_")
@@ -683,6 +717,8 @@ def _v2_2_needs_safety_prefix(slug: str) -> bool:
     if dot_prefix in _WINDOWS_RESERVED_NAMES:
         return True
     if _V2_2_NUMERIC_PREFIX_RE.match(slug) is not None:
+        return True
+    if slug.isdigit():
         return True
     if slug.startswith("."):
         return True

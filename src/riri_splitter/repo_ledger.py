@@ -25,7 +25,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Union
 
-from .repo_scope import MAX_PARENT_WALK, ScopePathError, _validate_repo_relative_parts
+from .repo_scope import (
+    MAX_PARENT_WALK,
+    ScopePathError,
+    _validate_repo_relative_parts,
+    is_verified_macos_root_symlink,
+)
 
 PathLike = Union[str, os.PathLike[str]]
 
@@ -131,7 +136,7 @@ def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> No
             break
         except OSError as exc:
             raise LedgerSafetyError(f"Cannot inspect path component: {current}") from exc
-        if _is_reparse(current, info):
+        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
             raise LedgerSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
         if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
             raise LedgerSafetyError(f"Path component is not a directory: {current}")
@@ -168,8 +173,8 @@ def _default_ledger_base() -> Path:
                 raise LedgerSafetyError("LOCALAPPDATA must be an absolute path.")
             if not Path(raw).is_absolute():
                 raise LedgerSafetyError("LOCALAPPDATA must be an absolute path.")
-            return Path(raw) / "RiriSplitter" / "ledgers"
-        return Path.home() / "AppData" / "Local" / "RiriSplitter" / "ledgers"
+            return Path(os.path.realpath(raw)) / "RiriSplitter" / "ledgers"
+        return Path(os.path.realpath(Path.home())) / "AppData" / "Local" / "RiriSplitter" / "ledgers"
 
     raw_env = os.environ.get("XDG_STATE_HOME")
     if raw_env is not None and raw_env.strip():
@@ -178,8 +183,8 @@ def _default_ledger_base() -> Path:
             raise LedgerSafetyError("XDG_STATE_HOME contains control characters.")
         if not Path(raw).is_absolute():
             raise LedgerSafetyError("XDG_STATE_HOME must be an absolute path.")
-        return Path(raw) / "riri-splitter" / "ledgers"
-    return Path.home() / ".local" / "state" / "riri-splitter" / "ledgers"
+        return Path(os.path.realpath(raw)) / "riri-splitter" / "ledgers"
+    return Path(os.path.realpath(Path.home())) / ".local" / "state" / "riri-splitter" / "ledgers"
 
 
 def resolve_ledger_dir(
@@ -280,6 +285,118 @@ def _ledger_id(repo_key: str, handoff_rel: str) -> str:
 
 def _ledger_file_path(ledger_dir: Path, repo_key: str, handoff_rel: str) -> Path:
     return ledger_dir / f"{_ledger_id(repo_key, handoff_rel)}.json"
+
+
+def _stage_reservation_file_path(ledger_dir: Path, repo_key: str, stage_dir_name: str) -> Path:
+    digest = hashlib.sha256(f"{repo_key}\0{stage_dir_name}".encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
+    return ledger_dir / f"stage-{digest}.json"
+
+
+def _validate_stage_reservation(record: Any) -> dict[str, str]:
+    if not isinstance(record, Mapping):
+        raise LedgerSafetyError("Stage reservation must be a JSON object.")
+    repo_key = record.get("repo_key")
+    stage_name = record.get("stage_dir_name")
+    run_id = record.get("run_id")
+    if not isinstance(repo_key, str) or not repo_key or _has_control_chars(repo_key):
+        raise LedgerSafetyError("Stage reservation repo_key is invalid.")
+    if (
+        not isinstance(stage_name, str)
+        or not stage_name.startswith(".riri-handoff-stage-")
+        or Path(stage_name).name != stage_name
+        or "/" in stage_name
+        or "\\" in stage_name
+    ):
+        raise LedgerSafetyError("Stage reservation stage_dir_name is invalid.")
+    if not isinstance(run_id, str) or _RUN_ID_RE.fullmatch(run_id) is None:
+        raise LedgerSafetyError("Stage reservation run_id is invalid.")
+    return {"repo_key": repo_key, "stage_dir_name": stage_name, "run_id": run_id}
+
+
+def save_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    run_id: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Path:
+    """Durably reserve the exact repository stage name before it is created."""
+    repo_key = canonical_repo_key(repository_root)
+    record = _validate_stage_reservation({
+        "repo_key": repo_key,
+        "stage_dir_name": stage_dir_name,
+        "run_id": run_id,
+    })
+    if stage_dir_name != f".riri-handoff-stage-{run_id}":
+        raise LedgerSafetyError("Stage reservation name does not match run_id.")
+    base = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=True)
+    target = _stage_reservation_file_path(base, repo_key, stage_dir_name)
+    if os.path.lexists(target):
+        current = load_stage_reservation(repository_root, stage_dir_name, ledger_dir=ledger_dir)
+        if current != record:
+            raise LedgerSafetyError("A conflicting stage reservation already exists.")
+        return target
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(base))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _ensure_posix_mode(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        _ensure_posix_mode(target, 0o600)
+        return target
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def load_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Optional[dict[str, str]]:
+    """Load an external stage reservation; mismatched fields remain visible for fail-closed callers."""
+    repo_key = canonical_repo_key(repository_root)
+    base = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    path = _stage_reservation_file_path(base, repo_key, stage_dir_name)
+    if not os.path.lexists(path):
+        return None
+    data = _read_regular_no_follow(path, 16 * 1024, reject_hardlinks=True)
+    record = _validate_stage_reservation(_strict_json_loads(data, label=path.name))
+    if _stage_reservation_file_path(base, record["repo_key"], record["stage_dir_name"]) != path:
+        raise LedgerSafetyError("Stage reservation filename does not match its repository and stage name.")
+    return record
+
+
+def delete_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> bool:
+    """Delete only the reservation bound to this exact repo and stage basename."""
+    record = load_stage_reservation(repository_root, stage_dir_name, ledger_dir=ledger_dir)
+    if record is None:
+        return False
+    repo_key = canonical_repo_key(repository_root)
+    if record["repo_key"] != repo_key or record["stage_dir_name"] != stage_dir_name:
+        raise LedgerSafetyError("Refusing to delete a mismatched stage reservation.")
+    path = _stage_reservation_file_path(
+        resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False), repo_key, stage_dir_name,
+    )
+    _assert_no_reparse_points(path, require_exists=True)
+    info = os.lstat(path)
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+        raise LedgerSafetyError("Refusing to delete an unsafe stage reservation.")
+    os.unlink(path)
+    return True
 
 
 def ledger_file_path(
@@ -579,17 +696,16 @@ def _validate_doc_injections(raw_docs: Any, *, label: str = "doc_injections") ->
             raise LedgerSafetyError(f"{label}[{raw_key}].target is invalid: {target!r}.")
         h_rel = normalize_handoff_rel(record.get("handoff_rel"))
         injected_text = record.get("injected_text")
-        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text or len(injected_text.encode("utf-8")) > 8192:
+        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text:
             raise LedgerSafetyError(f"{label}[{raw_key}].injected_text is invalid.")
+        try:
+            encoded_text = injected_text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text is not valid UTF-8 text.") from exc
+        if len(encoded_text) > 8192 or injected_text.split("\n", 1)[0] != f"## AI Code Audit — Start Here ({h_rel}/00_MAP.md)":
+            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text has an invalid size or heading.")
         if "<!--" in injected_text or "-->" in injected_text or any(line.startswith(">") for line in injected_text.split("\n")):
             raise LedgerSafetyError(f"{label}[{raw_key}].injected_text contains forbidden Markdown content.")
-        try:
-            from . import repo_doc_banner
-            expected_lines, expected_text = repo_doc_banner.render_doc_banner_lines(target, h_rel)
-        except Exception as exc:
-            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text cannot be validated: {exc}") from exc
-        if injected_text != expected_text:
-            raise LedgerSafetyError(f"{label}[{raw_key}].injected_text does not match its target and handoff_rel.")
         orig_sha = record.get("original_sha256")
         expected_stripped_sha = record.get("expected_stripped_sha256", orig_sha)
         post_sha = record.get("post_inject_sha256")
@@ -659,17 +775,16 @@ def _validate_pending_doc_actions(raw_actions: Any, *, label: str = "pending_pub
         if isinstance(post_size, bool) or not isinstance(post_size, int) or post_size < 0:
             raise LedgerSafetyError(f"{label}.post_byte_size is invalid.")
         injected_text = item.get("injected_text")
-        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text or len(injected_text.encode("utf-8")) > 8192:
+        if not isinstance(injected_text, str) or not injected_text or "\r" in injected_text:
             raise LedgerSafetyError(f"{label}.injected_text is invalid.")
+        try:
+            encoded_text = injected_text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise LedgerSafetyError(f"{label}.injected_text is not valid UTF-8 text.") from exc
+        if len(encoded_text) > 8192 or injected_text.split("\n", 1)[0] != f"## AI Code Audit — Start Here ({h_rel}/00_MAP.md)":
+            raise LedgerSafetyError(f"{label}.injected_text has an invalid size or heading.")
         if "<!--" in injected_text or "-->" in injected_text or any(line.startswith(">") for line in injected_text.split("\n")):
             raise LedgerSafetyError(f"{label}.injected_text contains forbidden Markdown content.")
-        try:
-            from . import repo_doc_banner
-            _lines, expected_text = repo_doc_banner.render_doc_banner_lines(target, h_rel)
-        except Exception as exc:
-            raise LedgerSafetyError(f"{label}.injected_text cannot be validated: {exc}") from exc
-        if injected_text != expected_text:
-            raise LedgerSafetyError(f"{label}.injected_text does not match its target and handoff_rel.")
         bak = item.get("backup_filename")
         if bak is not None and bak != "":
             if not isinstance(bak, str) or _BACKUP_FILENAME_RE.fullmatch(bak) is None:
@@ -733,6 +848,9 @@ def validate_ledger_entry(entry: Any) -> dict[str, Any]:
         p_run_id = pending.get("run_id")
         if not isinstance(p_run_id, str) or _RUN_ID_RE.fullmatch(p_run_id) is None:
             raise LedgerSafetyError("Ledger pending_publish.run_id is invalid.")
+        stage_name = pending.get("stage_dir_name")
+        if stage_name is not None and stage_name != f".riri-handoff-stage-{p_run_id}":
+            raise LedgerSafetyError("Ledger pending_publish.stage_dir_name does not match run_id.")
         normalize_handoff_rel(pending.get("handoff_rel", handoff_rel))
         _validate_owned_dirs(pending.get("owned_dirs", []), label="pending_publish.owned_dirs")
         _validate_artifact_map(pending.get("owned_artifacts", {}), label="pending_publish.owned_artifacts")
