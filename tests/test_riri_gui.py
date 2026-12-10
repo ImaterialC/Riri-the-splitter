@@ -24,6 +24,8 @@ from riri_splitter.gui import (
     compute_widget_states,
     detect_manifest_free_pack_error,
     parse_clean_protocol_line,
+    parse_open_protocol_line,
+    parse_confirm_protocol_line,
     parse_repo_protocol_line,
     format_clean_confirmation_text,
     plan_to_estimate_view,
@@ -32,6 +34,149 @@ from riri_splitter.gui import (
 )
 from riri_splitter.paths import normalize_path_text
 from riri_splitter.profiles import make_default_preset, normalize_profile
+
+
+class GuiHardeningTests(unittest.TestCase):
+    def test_busy_widget_state_locks_workspace_and_only_enables_cancel_for_engine(self) -> None:
+        state = compute_widget_states(
+            source_kind="folder", repo_mode=False, subfolder_enabled=True,
+            strategy="max_budget", busy=True, engine_active=True,
+        )
+        for name in (
+            "source_entry", "source_browse_button", "source_folder_browse_button", "output_entry",
+            "output_browse", "repo_mode_check", "profile_save_button", "profile_name_entry",
+        ):
+            self.assertEqual(state[name], "disabled", name)
+        self.assertEqual(state["profile_buttons"], "disabled")
+        self.assertEqual(state["default_preset_button"], "disabled")
+        self.assertEqual(state["cancel_button"], "normal")
+        self.assertEqual(compute_widget_states(
+            source_kind="folder", repo_mode=False, subfolder_enabled=True,
+            strategy="max_budget", busy=True, engine_active=False,
+        )["cancel_button"], "disabled")
+
+    def test_profile_and_drop_handlers_are_noops_while_busy(self) -> None:
+        dashboard = SimpleNamespace(busy=True)
+        for handler, args in (
+            (RiriDashboard._switch_profile, (dashboard, 1)),
+            (RiriDashboard._apply_default_preset, (dashboard,)),
+            (RiriDashboard._save_profile, (dashboard,)),
+            (RiriDashboard._handle_drop, (dashboard, ["/tmp/changed.py"])),
+            (RiriDashboard._browse_file, (dashboard,)),
+            (RiriDashboard._browse_folder, (dashboard,)),
+            (RiriDashboard._browse_output, (dashboard,)),
+        ):
+            with self.subTest(handler=handler.__name__):
+                handler(*args)
+
+    def test_run_context_rejects_stale_workspace_state(self) -> None:
+        dashboard = SimpleNamespace(
+            _active_run_context=(1, False, 2, "source.py"), repo_mode=SimpleNamespace(get=lambda: False),
+            _source_probe_token=3, source=SimpleNamespace(get=lambda: "source.py"),
+        )
+        self.assertFalse(RiriDashboard._run_context_is_current(dashboard, (1, False, 2, "source.py")))
+        dashboard._source_probe_token = 2
+        self.assertTrue(RiriDashboard._run_context_is_current(dashboard, (1, False, 2, "source.py")))
+
+    def test_open_and_confirm_protocol_lines_are_anchored_and_schema_checked(self) -> None:
+        prefix = "[2026-12-11 01:00:00] "
+        self.assertEqual(parse_open_protocol_line(prefix + "[OPEN] Open folder target: C:/out"), "C:/out")
+        for line in (
+            "noise " + prefix + "[OPEN] Open folder target: C:/out",
+            prefix + "[WARN] [OPEN] Open folder target: C:/out",
+            prefix + "[OPEN] Open folder target: ",
+            prefix + "[OPEN] Open folder target: C:/out\x00bad",
+        ):
+            self.assertIsNone(parse_open_protocol_line(line))
+        valid = prefix + '[CONFIRM] Existing Riri output: {"paths":["C:/out"],"sources":["a.py"]}'
+        self.assertEqual(parse_confirm_protocol_line(valid), {"paths": ["C:/out"], "sources": ["a.py"]})
+        for payload in (
+            "not-json", '{"paths": [3]}', '{"paths": [""]}',
+            '{"paths": ["a"], "sources": "wrong"}', '{"paths": ["a\\nb"]}',
+        ):
+            self.assertIsNone(parse_confirm_protocol_line(prefix + "[CONFIRM] Existing Riri output: " + payload))
+        self.assertIsNone(parse_confirm_protocol_line("prefix " + valid))
+
+    def test_cancel_uses_terminate_then_kill_after_timeout(self) -> None:
+        class FakeProcess:
+            def __init__(self):
+                self.terminated = False
+                self.killed = False
+            def terminate(self): self.terminated = True
+            def wait(self, timeout): raise riri_gui.subprocess.TimeoutExpired("engine", timeout)
+            def kill(self): self.killed = True
+
+        process = FakeProcess()
+        RiriDashboard._terminate_process(process)
+        self.assertTrue(process.terminated)
+        self.assertTrue(process.killed)
+
+    def test_cancelled_completion_suppresses_followup_and_on_close_confirms(self) -> None:
+        process = SimpleNamespace(terminate=mock.Mock(), wait=mock.Mock(return_value=0), poll=lambda: None)
+        lock = __import__("threading").Lock()
+        dashboard = SimpleNamespace(
+            busy=True, _active_run_context=(5, False, 2, "a.py"), _source_probe_token=2,
+            repo_mode=SimpleNamespace(get=lambda: False), source=SimpleNamespace(get=lambda: "a.py"),
+            _process_lock=lock, _active_process=process, _active_process_run_id=5,
+            _terminate_process=RiriDashboard._terminate_process,
+            _cancel_active_operation=lambda: RiriDashboard._cancel_active_operation(dashboard),
+            _cancelled_runs=set(), _log=mock.Mock(), status=SimpleNamespace(set=mock.Mock()),
+            _apply_widget_states=mock.Mock(), _destroy_window=mock.Mock(),
+        )
+        original_thread = riri_gui.threading.Thread
+        class InlineThread:
+            def __init__(self, target, args=(), daemon=None): self.target, self.args = target, args
+            def start(self): self.target(*self.args)
+        with mock.patch.object(riri_gui.threading, "Thread", InlineThread):
+            RiriDashboard._cancel_active_operation(dashboard)
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=2.0)
+        messagebox = mock.patch.object(riri_gui, "messagebox")
+        with messagebox as dialogs:
+            dialogs.askyesno.return_value = True
+            RiriDashboard._on_close(dashboard)
+        dialogs.askyesno.assert_called_once()
+        dashboard._destroy_window.assert_called_once()
+        self.assertIsNotNone(original_thread)
+
+    def test_cancelled_process_completion_clears_pending_state_without_modals(self) -> None:
+        context = (7, False, 4, "source.py")
+        dashboard = SimpleNamespace(
+            messages=queue.Queue(), _active_run_context=context, _source_probe_token=4,
+            repo_mode=SimpleNamespace(get=lambda: False), source=SimpleNamespace(get=lambda: "source.py"),
+            busy=True, pending_split_args=["split"], pending_existing_outputs={"paths": ["x"]},
+            pending_clean={"plan": {}}, _process_lock=__import__("threading").Lock(),
+            _active_process_run_id=None, _active_process=None, _cancelled_runs=set(),
+            _run_context_is_current=lambda ctx: ctx == context,
+            _set_busy=mock.Mock(), status=SimpleNamespace(set=mock.Mock()), _log=mock.Mock(),
+            history=SimpleNamespace(read_new=mock.Mock(return_value=[])),
+            _append_log_records=mock.Mock(), root=SimpleNamespace(after=mock.Mock()),
+            _drain_messages=lambda: None,
+        )
+        dashboard.messages.put(("process_done", (context, "split", 1, None, None, None, None, True)))
+        with mock.patch.object(riri_gui, "messagebox") as dialogs:
+            RiriDashboard._drain_messages(dashboard)
+        dashboard._set_busy.assert_called_once_with(False)
+        self.assertIsNone(dashboard.pending_split_args)
+        self.assertIsNone(dashboard.pending_existing_outputs)
+        self.assertIsNone(dashboard.pending_clean)
+        self.assertIn("cancelled", dashboard.status.set.call_args.args[0].lower())
+        dialogs.showerror.assert_not_called()
+        dialogs.askyesno.assert_not_called()
+
+    def test_estimate_view_reports_aggregates_and_heuristic_tokens(self) -> None:
+        view = plan_to_estimate_view({
+            "selected_file_count": 3, "split_file_count": 1, "projected_parts": 4,
+            "projected_output_bytes": 2048, "total_lines": 90, "estimated_tokens": 1200,
+        })
+        self.assertEqual(view["mapped_file_count"], 2)
+        self.assertEqual(view["total_lines"], 90)
+        self.assertIn("3 selected files", view["summary"])
+        self.assertIn("2 mapped", view["summary"])
+        self.assertIn("90 lines", view["summary"])
+        self.assertIn("2.0 KB", view["summary"])
+        self.assertIn("heuristic", view["token_label"])
+        self.assertIn("heuristic", view["summary"])
 
 
 class DialogPlacementTests(unittest.TestCase):
@@ -116,7 +261,7 @@ class RepositoryModePureHelperTests(unittest.TestCase):
 
         assigned_attributes = {
             node.attr
-            for method_name in ("_build_paths", "_build_settings")
+            for method_name in ("__init__", "_build_profiles", "_build_paths", "_build_settings", "_build_actions")
             for node in ast.walk(functions[method_name])
             if (
                 isinstance(node, ast.Attribute)
@@ -1483,6 +1628,9 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
                 _drain_messages=mock.Mock(),
                 _python_executable=lambda: Path("python"),
                 _selected_tabs=selected_tabs,
+                _run_counter=0, _active_run_context=None, _source_probe_token=0,
+                _process_lock=__import__("threading").Lock(), _active_process=None,
+                _active_process_run_id=None, _cancelled_runs=set(), source=FakeVar("repo"),
             )
             dash._select_main_tab = lambda tab: selected_tabs.append(tab)
             dash._show_repo_estimate = lambda plan: RiriDashboard._show_repo_estimate(dash, plan)
@@ -1498,7 +1646,10 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
         # Successful repo_estimate with a valid dict plan switches to Estimate.
         success_dash = make_drain_dashboard()
         success_dash._select_main_tab("log")
-        success_dash.messages.put(("process_done", ("repo_estimate", 0, None, self._sample_repo_plan(), None, None)))
+        success_context = (1, True, 0, "repo")
+        success_dash._active_run_context = success_context
+        success_dash._run_context_is_current = lambda ctx: ctx == success_context
+        success_dash.messages.put(("process_done", (success_context, "repo_estimate", 0, None, self._sample_repo_plan(), None, None, False)))
         with mock.patch.object(riri_gui.messagebox, "showwarning") as warn_mock:
             RiriDashboard._drain_messages(success_dash)
         self.assertEqual(success_dash._selected_tabs, ["log", "estimate"])
@@ -1515,7 +1666,10 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
             with self.subTest(exit_code=exit_code, plan=type(plan).__name__):
                 fail_dash = make_drain_dashboard()
                 fail_dash._select_main_tab("log")
-                fail_dash.messages.put(("process_done", ("repo_estimate", exit_code, None, plan, None, None)))
+                fail_context = (1, True, 0, "repo")
+                fail_dash._active_run_context = fail_context
+                fail_dash._run_context_is_current = lambda ctx: ctx == fail_context
+                fail_dash.messages.put(("process_done", (fail_context, "repo_estimate", exit_code, None, plan, None, None, False)))
                 with mock.patch.object(riri_gui.messagebox, "showwarning") as warn_mock:
                     RiriDashboard._drain_messages(fail_dash)
                 self.assertEqual(fail_dash._selected_tabs, ["log"])
@@ -1720,7 +1874,8 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
                 "handoff_root": str(repo / "ai-code-slices"),
             }
             drain_q: queue.Queue = queue.Queue()
-            drain_q.put(("process_done", ("split", 0, None, None, repo_published, None)))
+            drain_context = (1, True, 0, str(repo))
+            drain_q.put(("process_done", (drain_context, "split", 0, None, None, repo_published, None, False)))
             drain_dash = SimpleNamespace(
                 messages=drain_q,
                 root=SimpleNamespace(after=lambda _ms, _cb: None),
@@ -1740,6 +1895,9 @@ class StartupGreetingAndRepoEstimateTabTests(unittest.TestCase):
                 _append_log_records=lambda _recs: None,
                 _history_error_reported=False,
                 _drain_messages=lambda: None,
+                _active_run_context=drain_context, _run_context_is_current=lambda ctx: ctx == drain_context,
+                _process_lock=__import__("threading").Lock(), _active_process_run_id=None,
+                _cancelled_runs=set(),
             )
             self.assertFalse(hasattr(drain_dash, "_repo_root"))
             RiriDashboard._drain_messages(drain_dash)

@@ -46,6 +46,47 @@ _REPO_PROTOCOL_RE = re.compile(
     r"^\[[^\]\r\n]+\] \[REPO\] "
     r"(RepoDecision|RepositoryPlan|RepoHandoffPublished): (.+)$"
 )
+_OPEN_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[OPEN\] Open folder target: (.+)$")
+_CONFIRM_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[CONFIRM\] Existing Riri output: (.+)$")
+
+
+def parse_open_protocol_line(line: str) -> Optional[str]:
+    """Return a target only from a complete timestamped OPEN protocol line."""
+    if not isinstance(line, str) or any(ch in line for ch in "\r\n\x00"):
+        return None
+    match = _OPEN_PROTOCOL_RE.fullmatch(line)
+    if match is None:
+        return None
+    target = match.group(1)
+    return target if target and not any(ch in target for ch in "\r\n\x00") else None
+
+
+def parse_confirm_protocol_line(line: str) -> Optional[dict[str, Any]]:
+    """Return a validated existing-output confirmation payload."""
+    if not isinstance(line, str) or any(ch in line for ch in "\r\n\x00"):
+        return None
+    match = _CONFIRM_PROTOCOL_RE.fullmatch(line)
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    paths = payload.get("paths")
+    sources = payload.get("sources", [])
+    if (not isinstance(paths, list) or any(
+        not isinstance(path, str) or not path or any(ch in path for ch in "\r\n\x00")
+        for path in paths
+    )):
+        return None
+    if not isinstance(sources, list) or any(
+        not isinstance(source, str) or any(ch in source for ch in "\r\n\x00")
+        for source in sources
+    ):
+        return None
+    return payload
 
 
 def build_repo_engine_args(
@@ -742,6 +783,7 @@ def compute_widget_states(
     subfolder_enabled: bool,
     strategy: str,
     busy: bool,
+    engine_active: bool = False,
 ) -> dict[str, str]:
     """Return the authoritative enabled/disabled state for path and override controls."""
     folder_controls = source_kind == "folder"
@@ -767,6 +809,14 @@ def compute_widget_states(
         "repo_copy_prompt_button": "normal" if repo_mode else "disabled",
         "repo_copy_readme_banner_button": "normal" if repo_mode else "disabled",
         "repo_mode_check": "normal",
+        "cancel_button": "normal" if busy and engine_active else "disabled",
+        "source_entry": "normal",
+        "source_browse_button": "normal",
+        "source_folder_browse_button": "normal",
+        "profile_save_button": "normal",
+        "profile_name_entry": "normal",
+        "profile_buttons": "normal",
+        "default_preset_button": "normal",
         "include_subfolders_check": "normal" if folder_controls else "disabled",
         "filter_extensions_check": "normal" if folder_controls else "disabled",
         "extensions_entry": "normal" if folder_controls else "disabled",
@@ -783,6 +833,9 @@ def compute_widget_states(
     if busy:
         for key in states:
             states[key] = "disabled"
+        states["cancel_button"] = "normal" if engine_active else "disabled"
+        states["profile_buttons"] = "disabled"
+        states["default_preset_button"] = "disabled"
     return states
 
 
@@ -792,11 +845,45 @@ def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
     split = int(plan.get("split_file_count", 0) or 0)
     parts = int(plan.get("projected_parts", 0) or 0)
     output_bytes = int(plan.get("projected_output_bytes", 0) or 0)
+    selected_items = plan.get("selected_files", [])
+    if not isinstance(selected_items, list):
+        selected_items = []
+    total_lines = int(plan.get("total_lines", plan.get("selected_lines", 0)) or 0)
+    if not total_lines:
+        total_lines = sum(
+            int(item.get("lines", item.get("line_count", 0)) or 0)
+            for item in selected_items if isinstance(item, Mapping)
+        )
+    total_bytes = sum(
+        int(item.get("byte_size", item.get("size_bytes", item.get("bytes", 0))) or 0)
+        for item in selected_items if isinstance(item, Mapping)
+    )
+    if not total_bytes:
+        total_bytes = output_bytes
+    if not total_lines:
+        total_lines = sum(int(item.get("line_count", item.get("lines", 0)) or 0)
+                          for item in selected_items if isinstance(item, Mapping))
+    tokens_value = plan.get("estimated_tokens", plan.get("tokens"))
+    if tokens_value is None and any(
+        isinstance(item, Mapping) and "rough_token_estimate" in item for item in selected_items
+    ):
+        tokens_value = sum(
+            int(item.get("rough_token_estimate", 0) or 0)
+            for item in selected_items if isinstance(item, Mapping)
+        )
+    tokens = int(tokens_value or 0) if tokens_value is not None else None
+    mapped = max(0, selected - split)
+    size_kb = total_bytes / 1024
+    size_mb = total_bytes / (1024 * 1024)
     return {
         "selected_file_count": selected,
         "split_file_count": split,
         "projected_parts": parts,
         "projected_output_bytes": output_bytes,
+        "total_lines": total_lines,
+        "total_bytes": total_bytes,
+        "mapped_file_count": mapped,
+        "estimated_tokens": tokens,
         "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
         "inventory_complete": bool(plan.get("inventory_complete", False)),
         "truncation_reasons": list(plan.get("truncation_reasons", []) or []),
@@ -810,11 +897,17 @@ def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
         "files": selected,
         "split_candidates": split,
         "parts": parts,
-        "tokens": 0,
-        "output_mb": output_bytes / (1024 * 1024),
+        "tokens": tokens or 0,
+        "output_mb": size_mb,
+        "output_kb": size_kb,
+        "projected_output_mb": output_bytes / (1024 * 1024),
+        "token_label": "Estimated tokens (heuristic)" if tokens is not None else "Estimated tokens unavailable",
         "summary": (
-            f"{selected:,} selected · {split:,} split candidates · {parts:,} projected parts · "
-            f"{output_bytes:,} projected bytes."
+            f"{selected:,} selected files · {split:,} split · {mapped:,} mapped · "
+            f"{total_lines:,} lines · {size_kb:,.1f} KB ({size_mb:.2f} MB) · "
+            f"{tokens:,} estimated tokens (heuristic)." if tokens is not None else
+            f"{selected:,} selected files · {split:,} split · {mapped:,} mapped · "
+            f"{total_lines:,} lines · {size_kb:,.1f} KB ({size_mb:.2f} MB)."
         ),
     }
 
@@ -967,6 +1060,12 @@ class RiriDashboard:
         self._history_error_reported = False
         self._log_exporting = False
         self._source_probe_token = 0
+        self._run_counter = 0
+        self._active_run_context: tuple[int, bool, int, str] | None = None
+        self._process_lock = threading.Lock()
+        self._active_process: Any = None
+        self._active_process_run_id: int | None = None
+        self._cancelled_runs: set[int] = set()
         self._source_probe_after: str | None = None
         self._source_kind = "missing"
         self._pending_drop_raw: str | None = None
@@ -1028,11 +1127,16 @@ class RiriDashboard:
         }
         self.profile_buttons: list[ttk.Button] = []
         self.default_preset_button: ttk.Button | None = None
+        self.cancel_button: ttk.Button | None = None
+        self.profile_save_button: ttk.Button | None = None
+        self.profile_name_entry: ttk.Entry | None = None
+        self.source_browse_button: ttk.Button | None = None
+        self.source_folder_browse_button: ttk.Button | None = None
         self.action_buttons: list[ttk.Button] = []
         self.estimate_tree: ttk.Treeview | None = None
         self.estimate_note = tk.StringVar(value="No estimate yet. Per-part values are planning estimates.")
         self.tooltips: list[ToolTip] = []
-        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build()
 
     def _startup_root_exists(self) -> bool:
@@ -1196,9 +1300,9 @@ class RiriDashboard:
         self.profile_name_entry = ttk.Entry(name_row, textvariable=self.profile_name, width=18)
         self.profile_name_entry.pack(side="left")
         self._tip(self.profile_name_entry, "Name the active project profile. This label helps distinguish the five independent configurations.")
-        save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
-        save_button.pack(side="left", padx=(5, 0))
-        self._tip(save_button, "Save the active profile's current settings immediately to your user configuration folder.")
+        self.profile_save_button = ttk.Button(name_row, text="💾", command=self._save_profile, style="Utility.TButton", width=3)
+        self.profile_save_button.pack(side="left", padx=(5, 0))
+        self._tip(self.profile_save_button, "Save the active profile's current settings immediately to your user configuration folder.")
 
 
     def _build_paths(self, parent: ttk.Frame) -> None:
@@ -1222,12 +1326,12 @@ class RiriDashboard:
         self.source_entry.grid(row=0, column=1, sticky="ew", pady=2)
         self.source_entry.bind("<FocusOut>", lambda _event: self._normalize_path_field(self.source))
         self._tip(self.source_entry, "Path to one source file or a project folder. Folder scan options apply only when this path is a folder. Drop one file or folder anywhere in the window.")
-        browse_file = ttk.Button(box, text="📄", command=self._browse_file, style="Utility.TButton", width=3)
-        browse_file.grid(row=0, column=2, padx=(4, 0), pady=2)
-        self._tip(browse_file, "Choose one source file. Recursive scan and extension filtering are disabled for single-file input.")
-        browse_folder = ttk.Button(box, text="📁", command=self._browse_folder, style="Utility.TButton", width=3)
-        browse_folder.grid(row=0, column=3, padx=(4, 0), pady=2)
-        self._tip(browse_folder, "Choose a project folder to scan. Include subfolders and Target extensions then control the scan scope.")
+        self.source_browse_button = ttk.Button(box, text="📄", command=self._browse_file, style="Utility.TButton", width=3)
+        self.source_browse_button.grid(row=0, column=2, padx=(4, 0), pady=2)
+        self._tip(self.source_browse_button, "Choose one source file. Recursive scan and extension filtering are disabled for single-file input.")
+        self.source_folder_browse_button = ttk.Button(box, text="📁", command=self._browse_folder, style="Utility.TButton", width=3)
+        self.source_folder_browse_button.grid(row=0, column=3, padx=(4, 0), pady=2)
+        self._tip(self.source_folder_browse_button, "Choose a project folder to scan. Include subfolders and Target extensions then control the scan scope.")
         self.include_subfolders_check = ttk.Checkbutton(
             box, text="Subfolders", variable=self.include_subfolders,
             command=self._source_options_changed,
@@ -1706,6 +1810,7 @@ class RiriDashboard:
             ("Join Parts", self._join, "Reconstruct a source file by concatenating its numbered parts. Modified parts are rejected unless you explicitly allow them in the join dialog."),
             ("Clean Output", self._clean, "Delete only unchanged Riri-owned part directories under the selected output root. Modified parts, added files, and unowned folders are preserved."),
             ("Open Folder", self._open_generated_folder, "Open the folder containing the navigation index from the last Split Now. Single file: its part folder. Multi-file: the effective output folder, including Use subfolder."),
+            ("Cancel", self._cancel_active_operation, "Request cooperative cancellation of the active engine operation."),
         ]
         for index in range(len(actions)):
             bar.columnconfigure(index, weight=1, uniform="actions")
@@ -1719,6 +1824,9 @@ class RiriDashboard:
             self.action_buttons.append(button)
             if label == "Open Folder":
                 self.open_generated_button = button
+                button.configure(state="disabled")
+            elif label == "Cancel":
+                self.cancel_button = button
                 button.configure(state="disabled")
             self._tip(button, tip)
 
@@ -1927,6 +2035,8 @@ class RiriDashboard:
             self.default_preset_button.configure(text=f"6 · Default{default_active}")
 
     def _save_profile(self) -> None:
+        if getattr(self, "busy", False):
+            return
         if not self.profile_store_writable:
             messagebox.showerror(
                 "Profile Store Protected",
@@ -1957,6 +2067,8 @@ class RiriDashboard:
 
     def _apply_default_preset(self) -> None:
         """Apply the built-in baseline without mutating a saved profile slot."""
+        if getattr(self, "busy", False):
+            return
         profile_name = self.profile_name.get().strip() or f"Project {self.active_profile + 1}"
         default_profile = make_default_preset(source=self.source.get(), name=profile_name)
         saved_profile = self.profiles[self.active_profile]
@@ -1971,6 +2083,8 @@ class RiriDashboard:
         self._log(f"[PROFILE] Applied Default preset to slot {self.active_profile + 1}; saved profile remains unchanged.")
 
     def _switch_profile(self, index: int) -> None:
+        if getattr(self, "busy", False):
+            return
         if index == self.active_profile:
             if self.default_preset_active:
                 self.default_preset_active = False
@@ -2106,6 +2220,8 @@ class RiriDashboard:
             self.extensions.set(DEFAULT_EXTENSIONS_TEXT)
 
     def _normalize_path_field(self, variable: tk.StringVar) -> None:
+        if getattr(self, "busy", False):
+            return
         raw = variable.get()
         normalized = normalize_path_text(raw)
         if raw != normalized:
@@ -2122,6 +2238,7 @@ class RiriDashboard:
             subfolder_enabled=bool(self.output_subfolder_enabled.get()),
             strategy=self.strategy.get(),
             busy=bool(self.busy),
+            engine_active=self._engine_process_active(),
         )
         if self._source_kind == "folder" and not self.filter_extensions.get():
             states["extensions_entry"] = "disabled"
@@ -2147,6 +2264,12 @@ class RiriDashboard:
             "repo_copy_prompt_button": getattr(self, "repo_copy_prompt_button", None),
             "repo_copy_readme_banner_button": getattr(self, "repo_copy_readme_banner_button", None),
             "repo_mode_check": getattr(self, "repo_mode_check", None),
+            "source_entry": getattr(self, "source_entry", None),
+            "source_browse_button": self.source_browse_button,
+            "source_folder_browse_button": self.source_folder_browse_button,
+            "profile_save_button": self.profile_save_button,
+            "profile_name_entry": self.profile_name_entry,
+            "cancel_button": self.cancel_button,
             "include_subfolders_check": getattr(self, "include_subfolders_check", None),
             "filter_extensions_check": getattr(self, "filter_extensions_check", None),
             "extensions_entry": getattr(self, "extensions_entry", None),
@@ -2159,6 +2282,13 @@ class RiriDashboard:
                     widget.configure(state=states[name])
                 except tk.TclError:
                     pass
+        for button in self.profile_buttons:
+            try:
+                button.configure(state=states["profile_buttons"])
+            except tk.TclError:
+                pass
+        if self.default_preset_button is not None:
+            self.default_preset_button.configure(state=states["default_preset_button"])
         if self.open_generated_button is not None and not self.busy:
             can_open = self.last_generated_folder is not None or (
                 bool(self.repo_mode.get()) and bool(self._repo_view.get("can_run_repo"))
@@ -2185,6 +2315,8 @@ class RiriDashboard:
         self._apply_widget_states()
 
     def _repo_mode_changed(self) -> None:
+        if getattr(self, "busy", False):
+            return
         settings_notebook = getattr(self, "settings_notebook", None)
         repo_settings_tab = getattr(self, "repo_settings_tab", None)
         if settings_notebook is not None and repo_settings_tab is not None:
@@ -2383,6 +2515,8 @@ class RiriDashboard:
         self.source_mode.set(label)
 
     def _handle_drop(self, items: list[str]) -> None:
+        if getattr(self, "busy", False):
+            return
         try:
             source = single_drop_path(items)
         except ValueError as exc:
@@ -2403,6 +2537,8 @@ class RiriDashboard:
             self.output_is_auto = False
 
     def _browse_file(self) -> None:
+        if getattr(self, "busy", False):
+            return
         chosen = filedialog.askopenfilename(title="Choose a source file")
         if chosen:
             self.source.set(normalize_path_text(chosen))
@@ -2410,6 +2546,8 @@ class RiriDashboard:
             self._update_default_output()
 
     def _browse_folder(self) -> None:
+        if getattr(self, "busy", False):
+            return
         chosen = filedialog.askdirectory(title="Choose a source folder", mustexist=True)
         if chosen:
             self.source.set(normalize_path_text(chosen))
@@ -2417,6 +2555,8 @@ class RiriDashboard:
             self._update_default_output()
 
     def _browse_output(self) -> None:
+        if self.busy:
+            return
         chosen = filedialog.askdirectory(title="Choose an output folder", mustexist=False)
         if chosen:
             self.output.set(normalize_path_text(chosen))
@@ -2636,6 +2776,76 @@ class RiriDashboard:
             button.configure(state="disabled" if busy else "normal")
         self._apply_widget_states()
 
+    def _engine_process_active(self) -> bool:
+        with self._process_lock:
+            return (
+                self._active_process is not None
+                and self._active_process.poll() is None
+                and self._active_process_run_id not in self._cancelled_runs
+            )
+
+    def _run_context_is_current(self, context: Any) -> bool:
+        return bool(
+            isinstance(context, tuple) and len(context) == 4
+            and self._active_run_context == context
+            and context[1] == bool(self.repo_mode.get())
+            and context[2] == self._source_probe_token
+            and context[3] == self.source.get().strip().strip('"')
+        )
+
+    def _cancel_active_operation(self) -> None:
+        if not self.busy:
+            return
+        context = self._active_run_context
+        if context is None:
+            return
+        run_id = context[0]
+        with self._process_lock:
+            if run_id in self._cancelled_runs:
+                return
+            self._cancelled_runs.add(run_id)
+            process = self._active_process if self._active_process_run_id == run_id else None
+        self._log("[CANCEL] Cancellation requested for the running operation.")
+        self.status.set("Cancellation requested; waiting for the engine to stop...")
+        self._apply_widget_states()
+        if process is not None:
+            threading.Thread(target=self._terminate_process, args=(process,), daemon=True).start()
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[str]) -> None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    def _on_close(self) -> None:
+        if self.busy:
+            if not messagebox.askyesno(
+                "Cancel Operation and Close?",
+                "A Riri operation is running. Cancel it and close the application?",
+            ):
+                return
+            self._cancel_active_operation()
+            self._destroy_window()
+            return
+        self._close()
+
+    def _destroy_window(self) -> None:
+        if self.drop_target is not None:
+            try:
+                self.drop_target.close()
+            except Exception as exc:
+                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        self.history.close()
+        self.root.destroy()
+
     def _estimate(self) -> None:
         if self.busy:
             return
@@ -2820,6 +3030,17 @@ class RiriDashboard:
     def _run_engine(self, args: list[str], label: str) -> None:
         if self.busy:
             return
+        self._run_counter += 1
+        run_context = (
+            self._run_counter,
+            bool(self.repo_mode.get()),
+            self._source_probe_token,
+            self.source.get().strip().strip('"'),
+        )
+        self._active_run_context = run_context
+        with self._process_lock:
+            self._active_process = None
+            self._active_process_run_id = run_context[0]
         self._set_busy(True)
         self._select_main_tab("log")
         self.status.set(f"{label.title()} running...")
@@ -2839,6 +3060,13 @@ class RiriDashboard:
                     bufsize=1,
                     creationflags=flags,
                 )
+                with self._process_lock:
+                    self._active_process = process
+                    self._active_process_run_id = run_context[0]
+                    cancelled_before_start = run_context[0] in self._cancelled_runs
+                self.messages.put(("engine_started", run_context))
+                if cancelled_before_start:
+                    threading.Thread(target=self._terminate_process, args=(process,), daemon=True).start()
                 assert process.stdout is not None
                 history_error = ""
                 repo_decision: dict[str, Any] | None = None
@@ -2858,20 +3086,13 @@ class RiriDashboard:
                             repo_plan = protocol_payload
                         elif protocol_kind == "RepoHandoffPublished":
                             repo_published = protocol_payload
-                        self.messages.put(("repo_protocol", (label, protocol_kind, protocol_payload)))
-                    confirm_marker = "[CONFIRM] Existing Riri output: "
-                    if confirm_marker in line:
-                        payload_text = line.split(confirm_marker, 1)[1].strip()
-                        try:
-                            payload = json.loads(payload_text)
-                        except (TypeError, ValueError):
-                            payload = {"paths": []}
-                        self.messages.put(("existing_output_confirmation", payload))
-                    open_marker = "[OPEN] Open folder target: "
-                    if open_marker in line:
-                        target = line.split(open_marker, 1)[1].strip()
-                        if target:
-                            self.messages.put(("open_folder_target", target))
+                        self.messages.put(("repo_protocol", (run_context, label, protocol_kind, protocol_payload)))
+                    confirmation = parse_confirm_protocol_line(line.rstrip("\r\n"))
+                    if confirmation is not None:
+                        self.messages.put(("existing_output_confirmation", (run_context, confirmation)))
+                    target = parse_open_protocol_line(line.rstrip("\r\n"))
+                    if target is not None:
+                        self.messages.put(("open_folder_target", (run_context, target)))
                     if not history_error:
                         try:
                             self.history.append(line.rstrip("\r\n"))
@@ -2880,12 +3101,18 @@ class RiriDashboard:
                             history_error = str(exc)
                 if history_error:
                     self.messages.put(("history_error", history_error))
+                code = process.wait()
+                with self._process_lock:
+                    cancelled = run_context[0] in self._cancelled_runs
+                    if self._active_process_run_id == run_context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
                 self.messages.put((
                     "process_done",
-                    (label, process.wait(), repo_decision, repo_plan, repo_published, clean_plan),
+                    (run_context, label, code, repo_decision, repo_plan, repo_published, clean_plan, cancelled),
                 ))
             except Exception as exc:
-                self.messages.put(("process_error", str(exc)))
+                self.messages.put(("process_error", (run_context, str(exc))))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2895,12 +3122,16 @@ class RiriDashboard:
         self.metrics["files"].set(f"{view['files']:,}")
         self.metrics["split"].set(f"{view['split_candidates']:,}")
         self.metrics["parts"].set(f"~{view['parts']:,}")
-        self.metrics["tokens"].set("—")
+        self.metrics["tokens"].set(
+            f"~{view['estimated_tokens']:,}" if view["estimated_tokens"] is not None else "—"
+        )
         self.metrics["output"].set(f"~{view['output_mb']:.2f} MB")
         self.metrics["time"].set("CLI plan")
         status = "complete" if view["inventory_complete"] else "incomplete"
         notes = [
             view["summary"],
+            "Token counts are heuristic estimates, not exact model tokenizer counts."
+            if view["estimated_tokens"] is not None else "Token estimates are unavailable in this RepositoryPlan.",
             f"Inventory: {status}; ignore evaluation: {view['ignore_evaluation_mode']}.",
             f"Untracked opt-in required: {'yes' if view['requires_untracked_opt_in'] else 'no'}.",
         ]
@@ -3492,6 +3723,21 @@ class RiriDashboard:
                 kind, payload = self.messages.get_nowait()
             except queue.Empty:
                 break
+            if kind in {"repo_protocol", "existing_output_confirmation", "open_folder_target", "process_done", "process_error"}:
+                context = payload[0] if isinstance(payload, tuple) and payload else None
+                if not self._run_context_is_current(context):
+                    if (kind == "process_done" and isinstance(context, tuple)
+                            and self._active_run_context == context):
+                        self._set_busy(False)
+                        self._active_run_context = None
+                        with self._process_lock:
+                            self._cancelled_runs.discard(context[0])
+                        self.status.set("The operation finished for a workspace that has since changed; no results were applied.")
+                    continue
+            if kind == "engine_started":
+                if self._run_context_is_current(payload):
+                    self._apply_widget_states()
+                continue
             if kind == "source_probe_done":
                 token, raw, probed_kind, repo_details = (
                     (*payload, {})[:4] if isinstance(payload, tuple)
@@ -3531,11 +3777,13 @@ class RiriDashboard:
                 if isinstance(payload, Mapping) and payload.get("reminder"):
                     self._log(str(payload["reminder"]))
             elif kind == "open_folder_target":
-                self.last_generated_folder = Path(str(payload))
+                _context, target = payload
+                self.last_generated_folder = Path(str(target))
                 if self.open_generated_button is not None and not self.busy:
                     self.open_generated_button.configure(state="normal")
             elif kind == "existing_output_confirmation":
-                self.pending_existing_outputs = payload if isinstance(payload, dict) else {"paths": []}
+                _context, confirmation = payload
+                self.pending_existing_outputs = confirmation if isinstance(confirmation, dict) else {"paths": []}
 
             elif kind == "repo_action_ready":
                 token, raw, action, handoff_text, _root_text, _scan_text = payload
@@ -3634,11 +3882,21 @@ class RiriDashboard:
                     f"No published handoff directory exists yet:\n\n{payload}\n\nRun Estimate or Split Now after reviewing the detected scope.",
                 )
             elif kind == "process_done":
-                label, code, repo_decision, repo_plan, repo_published, clean_plan = (
-                    (*payload, None, None, None, None)[:6]
-                    if isinstance(payload, tuple) else (str(payload), 2, None, None, None, None)
-                )
+                context, label, code, repo_decision, repo_plan, repo_published, clean_plan, cancelled = payload
                 self._set_busy(False)
+                self._active_run_context = None
+                with self._process_lock:
+                    if self._active_process_run_id == context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
+                    getattr(self, "_cancelled_runs", set()).discard(context[0])
+                if cancelled:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    self.pending_clean = None
+                    self.status.set("Operation cancelled. Any interrupted handoff staging folder remains safe and recoverable.")
+                    self._log("[CANCEL] Operation stopped. Interrupted handoff staging content remains safe and recoverable.")
+                    continue
                 if label == "repo_estimate":
                     if code == 0 and isinstance(repo_plan, dict):
                         self._show_repo_estimate(repo_plan)
@@ -3763,11 +4021,21 @@ class RiriDashboard:
                 self.status.set("Could not open output folder.")
                 messagebox.showerror("Open Output Folder", str(payload))
             elif kind == "process_error":
+                context, error = payload
                 self._set_busy(False)
+                self._active_run_context = None
                 self.pending_clean = None
+                with self._process_lock:
+                    cancelled = context[0] in self._cancelled_runs
+                    self._cancelled_runs.discard(context[0])
+                if cancelled:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    self.status.set("Operation cancelled. Any interrupted handoff staging folder remains safe and recoverable.")
+                    continue
                 self.status.set("The operation could not be started.")
-                self._log(f"[ERROR] Could not start operation: {payload}")
-                messagebox.showerror("Riri Splitter", str(payload))
+                self._log(f"[ERROR] Could not start operation: {error}")
+                messagebox.showerror("Riri Splitter", str(error))
 
         try:
             self._append_log_records(self.history.read_new(limit=500))
@@ -3777,10 +4045,10 @@ class RiriDashboard:
         self.root.after(100, self._drain_messages)
 
     def _close(self) -> None:
-        if self.busy or self._log_exporting:
+        if self._log_exporting:
             messagebox.showwarning(
                 "Operation in Progress",
-                "A Riri operation or log export is still running. Wait for it to finish before closing the application.",
+                "A log export is still running. Wait for it to finish before closing the application.",
             )
             return
         if self.profile_ready and self.profile_store_writable:
@@ -3794,13 +4062,7 @@ class RiriDashboard:
                 ):
                     return
         # Never replace an unreadable/unsupported existing profile store on exit.
-        if self.drop_target is not None:
-            try:
-                self.drop_target.close()
-            except Exception as exc:
-                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
-        self.history.close()
-        self.root.destroy()
+        self._destroy_window()
 
 
 def main() -> None:
