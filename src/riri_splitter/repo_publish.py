@@ -259,9 +259,10 @@ def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> No
             break
         except OSError as exc:
             raise PublishSafetyError(f"Cannot inspect path component: {current}") from exc
-        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise PublishSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
-        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
             raise PublishSafetyError(f"Path component is not a directory: {current}")
 
 
@@ -2045,7 +2046,8 @@ def reclaim_v2_orphans(
                     if stage_dir is not None and os.path.lexists(stage_dir):
                         _remove_unverified_stage_tree(stage_dir)
                         handled_dirs.add(stage_dir)
-                    repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
+                    if stage_name:
+                        repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
                     recovered_any = True
                 else:
                     # Crash happened before swap (or mid-swap before pointer update): zero repo docs
@@ -2061,7 +2063,8 @@ def reclaim_v2_orphans(
                     if stage_dir is not None and os.path.lexists(stage_dir):
                         _remove_unverified_stage_tree(stage_dir)
                         handled_dirs.add(stage_dir)
-                    repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
+                    if stage_name:
+                        repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
                     for act in pending.get("doc_actions", []) or []:
                         if isinstance(act, Mapping) and act.get("created_new_backup") and act.get("backup_filename"):
                             try:
@@ -2474,8 +2477,11 @@ def publish_v2_handoff(
                     _retry_operation(lambda: os.rename(stage_dir, destination))
                     stage_created = False
                     if fault_hook is not None:
-                        crash_after_directory_swap = True
-                        fault_hook("after_directory_swap")
+                        try:
+                            fault_hook("after_directory_swap")
+                        except BaseException:
+                            crash_after_directory_swap = True
+                            raise
                     if allocated_ptr is not None:
                         _write_pointer_atomic(root, allocated_ptr, pointer_bytes, run_id)
                         reserved_ptr_path = None

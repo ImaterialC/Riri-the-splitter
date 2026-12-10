@@ -57,9 +57,10 @@ def _walk_verified(target: Path) -> list[tuple[Path, os.stat_result]]:
             ancestor_info = os.lstat(current)
         except OSError as exc:
             raise TrashUnavailableError(f"Cannot inspect Trash target ancestor {current}: {exc}") from exc
-        if _is_reparse(current, ancestor_info) and not is_verified_macos_root_symlink(current, ancestor_info):
+        is_macos_alias = is_verified_macos_root_symlink(current, ancestor_info)
+        if _is_reparse(current, ancestor_info) and not is_macos_alias:
             raise TrashUnavailableError(f"Trash target crosses a symlink or reparse point: {current}")
-        if not stat.S_ISDIR(ancestor_info.st_mode):
+        if not is_macos_alias and not stat.S_ISDIR(ancestor_info.st_mode):
             raise TrashUnavailableError(f"Trash target ancestor is not a directory: {current}")
     try:
         root_info = os.lstat(target)
@@ -69,8 +70,12 @@ def _walk_verified(target: Path) -> list[tuple[Path, os.stat_result]]:
     pending: list[tuple[Path, os.stat_result]] = [(target, root_info)]
     while pending:
         current, info = pending.pop()
-        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise TrashUnavailableError(f"Trash target contains a symlink, junction, or reparse point: {current}")
+        if is_macos_alias:
+            entries.append((current, info))
+            continue
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise TrashUnavailableError(f"Trash target contains a special filesystem entry: {current}")
         entries.append((current, info))
@@ -280,7 +285,7 @@ def _assert_existing_components_nonreparse(path: Path) -> None:
             continue
         except OSError as exc:
             raise TrashUnavailableError(f"Cannot verify Trash path component {current}: {exc}") from exc
-        if _is_reparse(current, info):
+        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
             raise TrashUnavailableError(f"Trash path contains a symlink or reparse point: {current}")
 
 

@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +60,10 @@ class RepositoryInventoryTests(unittest.TestCase):
         }
         values.update(overrides)
         return SimpleNamespace(**values)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system root aliases are platform-specific")
+    def test_macos_temp_root_alias_passes_inventory_ancestor_preflight(self) -> None:
+        repo_inventory._assert_no_reparse_points(Path("/var/tmp"), require_exists=True)
 
     def build_fallback(self, scope, args=None):
         with mock.patch.object(repo_inventory, "_resolve_git_executable", return_value=None):

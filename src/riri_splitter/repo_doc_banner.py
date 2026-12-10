@@ -234,9 +234,9 @@ def _assert_no_reparse_root(root: Path) -> None:
             info = os.lstat(current)
         except OSError as exc:
             raise DocBannerError(f"Cannot inspect repository_root component: {current}", exit_code=2) from exc
-        if (
-            (_is_reparse(current, info) and not is_verified_macos_root_symlink(current, info))
-            or not stat.S_ISDIR(info.st_mode)
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if (_is_reparse(current, info) and not is_macos_alias) or (
+            not is_macos_alias and not stat.S_ISDIR(info.st_mode)
         ):
             raise DocBannerError(f"repository_root crosses a reparse point or non-directory: {current}", exit_code=2)
 

@@ -32,6 +32,7 @@ from .repo_scope import (
     V2_POINTER_SENTINEL,
     V2_README_SENTINEL,
     is_nested_repo_boundary,
+    is_verified_macos_root_symlink,
 )
 
 SCAN_TIMEOUT_SECONDS = 30.0
@@ -177,9 +178,10 @@ def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> No
             break
         except OSError as exc:
             raise _GitOperationalError(f"Cannot inspect path component: {current}") from exc
-        if _is_reparse(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise _GitOperationalError(f"Path crosses a symlink, junction, or reparse point: {current}")
-        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
             raise _GitOperationalError(f"Path component is not a directory: {current}")
 
 

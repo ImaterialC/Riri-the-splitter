@@ -1116,6 +1116,8 @@ class RepositoryModePureHelperTests(unittest.TestCase):
                     ["git", "init", "-q"],
                     ["git", "config", "user.name", "Test"],
                     ["git", "config", "user.email", "test@example.invalid"],
+                    ["git", "config", "gc.auto", "0"],
+                    ["git", "config", "maintenance.auto", "false"],
                     ["git", "add", "app.py"],
                     ["git", "commit", "-qm", "init"],
                 ):

@@ -136,9 +136,10 @@ def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> No
             break
         except OSError as exc:
             raise LedgerSafetyError(f"Cannot inspect path component: {current}") from exc
-        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise LedgerSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
-        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
             raise LedgerSafetyError(f"Path component is not a directory: {current}")
 
 
@@ -1081,7 +1082,7 @@ def list_entries_for_repo(
     except OSError:
         return []
     for child in children:
-        if not child.name.endswith(".json") or child.name.startswith("."):
+        if not child.name.endswith(".json") or child.name.startswith((".", "stage-")):
             continue
         try:
             payload = _read_regular_no_follow(child, MAX_LEDGER_BYTES, reject_hardlinks=True)
