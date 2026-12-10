@@ -27,6 +27,9 @@ class PackagingAndDocsTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.project_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         cls.readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        cls.ci_mirror_guide = (ROOT / "docs/user/CI_MIRROR_BRANCH.md").read_text(
+            encoding="utf-8"
+        )
         cls.metadata = None
         if sys.version_info >= (3, 11):
             import tomllib
@@ -107,6 +110,46 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("64 hex", self.readme)
         self.assertIn("`handoff-manifest.json` / `1_MANIFEST.json`", self.readme)
         self.assertIn("`pip install -e .`", self.readme)
+
+    def test_ci_mirror_guide_is_linked_and_preserves_generation_only_invariant(
+        self,
+    ) -> None:
+        self.assertTrue((ROOT / "docs/user/CI_MIRROR_BRANCH.md").is_file())
+        self.assertIn(
+            "[CI mirror branch recipe](docs/user/CI_MIRROR_BRANCH.md)", self.readme
+        )
+        self.assertIn("Riri never runs Git commit or staging commands.", self.readme)
+
+    def test_ci_mirror_recipe_documents_hardened_workflow_contract(self) -> None:
+        guide = self.ci_mirror_guide
+        self.assertIn(
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", guide
+        )
+        self.assertIn("RIRI_COMMIT: 52fbf644c5302857f8e3413648d7904370e56a51", guide)
+        self.assertIn('fetch --depth=1 origin "$RIRI_COMMIT"', guide)
+        self.assertIn("    permissions:\n      contents: write", guide)
+        self.assertIn("cancel-in-progress: true", guide)
+        self.assertIn("git status --porcelain", guide)
+        self.assertIn('test "$GITHUB_REF" = "refs/heads/main"', guide)
+        self.assertIn('git check-ignore -q --no-index -- ai-code-slices', guide)
+        self.assertIn("XDG_STATE_HOME", guide)
+        self.assertIn("--repo-mode --use-repo-root", guide)
+        self.assertIn("Generated on ref: refs/heads/main", guide)
+        self.assertIn("Source-Base-HEAD: $BASE_SHA", guide)
+        self.assertIn("Riri-Mirror-Branch: true", guide)
+        self.assertIn("--force-with-lease", guide)
+        self.assertLess(
+            guide.index("git interpret-trailers --parse"),
+            guide.index("--force-with-lease"),
+        )
+        self.assertIn('git add -- "${paths[@]}"', guide)
+        self.assertIn("-c commit.gpgsign=false", guide)
+        self.assertIn("--inject-doc-banner both --yes", guide)
+        self.assertIn("only in the `ai-slices` mirror", guide)
+        self.assertIn("--ignore docs --ignore backups", guide)
+        self.assertIn("!ai-code-slices", guide)
+        self.assertIn("!ai-code-slices/**", guide)
+        self.assertNotRegex(guide, r"(?m)^\s*git add\s+(?:-A|\.)(?:\s|$)")
 
 
 if __name__ == "__main__":

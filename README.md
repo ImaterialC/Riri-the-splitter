@@ -46,6 +46,7 @@ Repository Mode respects source `.gitignore` rules by default and excludes the u
 ## Documentation
 
 - **[Getting started](docs/user/GETTING_STARTED.md):** human-oriented setup and task walkthrough.
+- **[CI mirror branch recipe](docs/user/CI_MIRROR_BRANCH.md):** publish fresh AI slices to a separate GitHub Actions mirror branch.
 - **[Technical specification](docs/technical/SPECIFICATION.md):** behavior, output formats, constraints, and architecture.
 - **[AI contributor instructions](docs/ai/AGENTS.md):** repository rules for coding agents, not a user tutorial.
 - **[Historical archive](archive/README.md):** pre-v4 launchers, feedback, research notes, and original reference images retained for comparison.
