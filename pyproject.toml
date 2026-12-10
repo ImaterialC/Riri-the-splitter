@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "riri-splitter"
+dynamic = ["version"]
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+riri = "riri_splitter.cli:main"
+
+[project.gui-scripts]
+riri-gui = "riri_splitter.bootstrap:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "riri_splitter.version.VERSION"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["riri_splitter*"]
