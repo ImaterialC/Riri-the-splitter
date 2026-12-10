@@ -376,6 +376,7 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
 
             root_entries = [item.name for item in root.iterdir()]
             self.assertFalse(any(name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for name in root_entries))
+            self.assertFalse(any(".riri-staging" in path.parts for path in handoff.rglob("*")))
             self.assertNotIn(".riri-handoff-locks", root_entries)
 
             code, clean_output = self._run("clean", handoff, "--yes")

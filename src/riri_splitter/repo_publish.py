@@ -32,6 +32,7 @@ from .repo_inventory import HANDOFF_MANIFEST_FILENAME, HANDOFF_MARKER_FILENAME
 from .repo_scope import (
     ROOT_POINTER_FILENAME,
     find_case_insensitive_collision,
+    is_verified_macos_root_symlink,
     resolve_handoff_root,
     validate_handoff_parent_and_syntax,
 )
@@ -258,9 +259,10 @@ def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> No
             break
         except OSError as exc:
             raise PublishSafetyError(f"Cannot inspect path component: {current}") from exc
-        if _is_reparse(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise PublishSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
-        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
             raise PublishSafetyError(f"Path component is not a directory: {current}")
 
 
@@ -295,7 +297,11 @@ def _canonical_root_key(root: Path) -> str:
 def _lock_path(root: Path, lock_dir: Optional[Path]) -> Path:
     key = _canonical_root_key(root)
     digest = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
-    directory_input = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir()) / "riri-handoff-locks"
+    directory_input = (
+        Path(lock_dir)
+        if lock_dir is not None
+        else Path(os.path.realpath(tempfile.gettempdir())) / "riri-handoff-locks"
+    )
     _assert_no_reparse_points(directory_input)
     directory = directory_input.resolve(strict=False)
     try:
@@ -1156,6 +1162,20 @@ def _inspect_orphans_unlocked(scope: Any, root: Path, destination: Path) -> Orph
                     and RUN_ID_RE.fullmatch(inspected.run_id) is not None
                 )
             if not valid:
+                if kind == "stage" and inspected.status not in {"owned_clean", "owned_partial_stage"}:
+                    try:
+                        reservation = repo_ledger.load_stage_reservation(root, path.name)
+                    except repo_ledger.LedgerError as exc:
+                        entries.append(OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", str(exc)))
+                        continue
+                    if (
+                        reservation is not None
+                        and reservation.get("repo_key") == repo_ledger.canonical_repo_key(root)
+                        and reservation.get("stage_dir_name") == path.name
+                        and reservation.get("run_id") == suffix
+                    ):
+                        entries.append(OrphanEntry(path, kind, suffix, suffix, "owned_partial_stage", "Externally reserved AI-Only stage."))
+                        continue
                 entries.append(
                     OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", inspected.message or inspected.status)
                 )
@@ -1867,6 +1887,12 @@ def _roll_forward_pending_doc_actions(
                 root,
                 rel,
                 require_writable=True,
+                expected_injected_text=(
+                    str(prev_docs[rel]["injected_text"])
+                    if isinstance(prev_docs.get(rel), Mapping)
+                    and isinstance(prev_docs[rel].get("injected_text"), str)
+                    else None
+                ),
                 backup_filename=bak,
             )
         except repo_doc_banner.DocBannerError as exc:
@@ -1897,6 +1923,11 @@ def _roll_forward_pending_doc_actions(
                     target=insp.target,
                     handoff_rel=handoff_rel,
                     expected_existing_handoff_rel=expected_existing,
+                    expected_injected_text=(
+                        str(prev_rec["injected_text"])
+                        if isinstance(prev_rec, Mapping) and isinstance(prev_rec.get("injected_text"), str)
+                        else None
+                    ),
                     backup_filename=bak,
                 )
             else:
@@ -2015,11 +2046,16 @@ def reclaim_v2_orphans(
                     if stage_dir is not None and os.path.lexists(stage_dir):
                         _remove_unverified_stage_tree(stage_dir)
                         handled_dirs.add(stage_dir)
+                    if stage_name:
+                        repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
                     recovered_any = True
                 else:
                     # Crash happened before swap (or mid-swap before pointer update): zero repo docs
                     # were touched; roll back standard targets and unlink aborted first-run .bak files.
-                    if new_dir_live and prev_dir is not None and os.path.lexists(prev_dir):
+                    if new_dir_live and (
+                        fresh.get("run_id") is None
+                        or (prev_dir is not None and os.path.lexists(prev_dir))
+                    ):
                         _remove_unverified_stage_tree(destination)
                     if not os.path.lexists(destination) and prev_dir is not None and os.path.lexists(prev_dir):
                         _retry_operation(lambda: os.rename(prev_dir, destination))
@@ -2027,6 +2063,8 @@ def reclaim_v2_orphans(
                     if stage_dir is not None and os.path.lexists(stage_dir):
                         _remove_unverified_stage_tree(stage_dir)
                         handled_dirs.add(stage_dir)
+                    if stage_name:
+                        repo_ledger.delete_stage_reservation(root, stage_name, ledger_dir=ledger_dir)
                     for act in pending.get("doc_actions", []) or []:
                         if isinstance(act, Mapping) and act.get("created_new_backup") and act.get("backup_filename"):
                             try:
@@ -2069,12 +2107,39 @@ def reclaim_v2_orphans(
                 insp = _inspect_folder(orphan_path, allow_provisional_stage=(kind == "stage"))
                 if insp.status in {"owned_clean", "owned_partial_stage"}:
                     _remove_owned_tree(orphan_path, verify_clean=(insp.status == "owned_clean"))
+                    if kind == "stage":
+                        repo_ledger.delete_stage_reservation(root, orphan_path.name, ledger_dir=ledger_dir)
                     recovered_any = True
                     continue
-                raise PublishSafetyError(f"Unsafe or unowned orphan directory: {orphan_path.name}")
-            # AI-Only stage dir without marker: only remove if kind == "stage" and safe non-reparse.
+                raise PublishSafetyError(
+                    f"Unsafe or unowned orphan directory preserved for manual inspection: {orphan_path.name}. "
+                    f"{insp.message or insp.status}"
+                )
+            # AI-Only stages have no in-repository marker; require exact
+            # external reservation proof before removing them.
             if kind == "stage":
+                try:
+                    reservation = repo_ledger.load_stage_reservation(
+                        root, orphan_path.name, ledger_dir=ledger_dir,
+                    )
+                except repo_ledger.LedgerError as exc:
+                    raise PublishSafetyError(
+                        f"Invalid stage reservation; stage preserved for manual inspection: {orphan_path.name}."
+                    ) from exc
+                if reservation is None:
+                    raise PublishSafetyError(
+                        f"Unowned markerless stage preserved for manual inspection: {orphan_path.name}. "
+                        "Inspect its contents and remove it manually only after confirming ownership."
+                    )
+                if (
+                    reservation.get("repo_key") != repo_ledger.canonical_repo_key(root)
+                    or reservation.get("run_id") != suffix
+                ):
+                    raise PublishSafetyError(
+                        f"Mismatched stage reservation; stage preserved for manual inspection: {orphan_path.name}."
+                    )
                 _remove_unverified_stage_tree(orphan_path)
+                repo_ledger.delete_stage_reservation(root, orphan_path.name, ledger_dir=ledger_dir)
                 recovered_any = True
             else:
                 raise PublishSafetyError(f"Orphan backup directory without matching ledger recovery state: {orphan_path.name}")
@@ -2146,6 +2211,8 @@ def publish_v2_handoff(
             created_parents: list[Path] = []
             stage_created = False
             preserve_stage = False
+            stage_reserved = False
+            crash_after_directory_swap = False
             created_new_backups: list[str] = []
             try:
                 previous_entry = resolved.existing_entry
@@ -2171,6 +2238,10 @@ def publish_v2_handoff(
                     doc_context["stripped_docs"] = planned_stripped_docs
                     doc_context["doc_warnings"] = tuple(doc_warnings)
 
+                repo_ledger.save_stage_reservation(
+                    root, stage_dir.name, run_id, ledger_dir=ledger_dir,
+                )
+                stage_reserved = True
                 os.mkdir(stage_dir)
                 stage_created = True
                 if full_integrity:
@@ -2405,6 +2476,12 @@ def publish_v2_handoff(
                 try:
                     _retry_operation(lambda: os.rename(stage_dir, destination))
                     stage_created = False
+                    if fault_hook is not None:
+                        try:
+                            fault_hook("after_directory_swap")
+                        except BaseException:
+                            crash_after_directory_swap = True
+                            raise
                     if allocated_ptr is not None:
                         _write_pointer_atomic(root, allocated_ptr, pointer_bytes, run_id)
                         reserved_ptr_path = None
@@ -2415,6 +2492,9 @@ def publish_v2_handoff(
                         if os.path.lexists(old_ptr) and _verify_pointer_matches_record(root, previous_ptr_record):
                             os.unlink(old_ptr)
                 except BaseException as swap_exc:
+                    if crash_after_directory_swap:
+                        preserve_stage = True
+                        raise
                     if os.path.lexists(prev_dir):
                         try:
                             if os.path.lexists(destination) and not os.path.lexists(stage_dir):
@@ -2534,6 +2614,8 @@ def publish_v2_handoff(
                 active_record["pending_publish"] = None
                 active_record["pending_clean"] = False
                 repo_ledger.save_ledger_entry(root, allocated_rel, active_record, ledger_dir=ledger_dir)
+                repo_ledger.delete_stage_reservation(root, stage_dir.name, ledger_dir=ledger_dir)
+                stage_reserved = False
 
                 # Delete backups for any docs stripped/removed in this run AFTER ledger promotion.
                 for act in pending_doc_actions:
@@ -2583,6 +2665,11 @@ def publish_v2_handoff(
                     try:
                         _remove_unverified_stage_tree(stage_dir)
                     except (OSError, PublishError):
+                        preserve_stage = True
+                if stage_reserved and not preserve_stage and not os.path.lexists(stage_dir):
+                    try:
+                        repo_ledger.delete_stage_reservation(root, stage_dir.name, ledger_dir=ledger_dir)
+                    except (OSError, repo_ledger.LedgerError):
                         pass
                 if not preserve_stage:
                     _unwind_created_parents(created_parents)

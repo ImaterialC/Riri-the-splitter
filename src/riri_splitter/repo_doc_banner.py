@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
+from .repo_scope import is_verified_macos_root_symlink
+
 ALLOWED_DOC_TARGETS: dict[str, str] = {
     "README.md": "readme",
     "AGENTS.md": "agents",
@@ -232,7 +234,10 @@ def _assert_no_reparse_root(root: Path) -> None:
             info = os.lstat(current)
         except OSError as exc:
             raise DocBannerError(f"Cannot inspect repository_root component: {current}", exit_code=2) from exc
-        if _is_reparse(current, info) or not stat.S_ISDIR(info.st_mode):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if (_is_reparse(current, info) and not is_macos_alias) or (
+            not is_macos_alias and not stat.S_ISDIR(info.st_mode)
+        ):
             raise DocBannerError(f"repository_root crosses a reparse point or non-directory: {current}", exit_code=2)
 
 
@@ -408,6 +413,7 @@ def inspect_doc_target(
     *,
     require_writable: bool = True,
     expected_handoff_rel: Optional[str] = None,
+    expected_injected_text: Optional[str] = None,
     backup_filename: Optional[str] = None,
 ) -> DocTargetInspection:
     """Inspect one allowlisted root doc via exact-case os.scandir and O_NOFOLLOW."""
@@ -512,6 +518,7 @@ def inspect_doc_target(
         rel_path=rel_path,
         expected_target=target,
         expected_handoff_rel=expected_handoff_rel,
+        expected_injected_text=expected_injected_text,
         backup_filename=backup_filename,
     )
     return DocTargetInspection(
@@ -543,6 +550,7 @@ def inject_banner_bytes(
     target: str,
     handoff_rel: str,
     expected_existing_handoff_rel: Optional[str] = None,
+    expected_injected_text: Optional[str] = None,
     backup_filename: Optional[str] = None,
 ) -> tuple[bytes, str, bool]:
     """Return (new_bytes, canonical injected_text, had_existing_template)."""
@@ -551,6 +559,7 @@ def inject_banner_bytes(
         rel_path=rel_path,
         expected_target=target,
         expected_handoff_rel=expected_existing_handoff_rel,
+        expected_injected_text=expected_injected_text,
         backup_filename=backup_filename,
     )
     banner_lines, injected_text = render_doc_banner_lines(target, handoff_rel)
@@ -667,11 +676,17 @@ def plan_doc_injection(
         if isinstance(previous_record, Mapping) and isinstance(previous_record.get("handoff_rel"), str)
         else None
     )
+    expected_injected_text = (
+        str(previous_record["injected_text"])
+        if isinstance(previous_record, Mapping) and isinstance(previous_record.get("injected_text"), str)
+        else None
+    )
     insp = inspect_doc_target(
         repository_root,
         rel_path,
         require_writable=True,
         expected_handoff_rel=expected_existing_handoff,
+        expected_injected_text=expected_injected_text,
         backup_filename=backup_name or None,
     )
     if insp.status != "ready":
@@ -693,6 +708,7 @@ def plan_doc_injection(
         target=insp.target,
         handoff_rel=safe_handoff,
         expected_existing_handoff_rel=expected_existing_handoff,
+        expected_injected_text=expected_injected_text,
         backup_filename=backup_name or None,
     )
     plan = DocMutationPlan(
@@ -743,6 +759,11 @@ def plan_doc_strip(
         rel_path,
         require_writable=True,
         expected_handoff_rel=handoff_filter,
+        expected_injected_text=(
+            str(record["injected_text"])
+            if isinstance(record, Mapping) and isinstance(record.get("injected_text"), str)
+            else None
+        ),
         backup_filename=backup_name or None,
     )
     if insp.status != "ready":
@@ -839,6 +860,7 @@ def verify_injected_doc(
             rel_path,
             require_writable=False,
             expected_handoff_rel=expected_handoff or None,
+            expected_injected_text=expected_text or None,
             backup_filename=backup_name,
         )
     except DocBannerError as exc:

@@ -20,6 +20,10 @@ def _regular_info(size: int = 0) -> os.stat_result:
 
 
 class TrashTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system root aliases are platform-specific")
+    def test_macos_temp_root_alias_passes_ancestor_preflight(self) -> None:
+        trash._assert_existing_components_nonreparse(Path("/var/tmp"))
+
     def test_batch_rejects_nested_parent_and_child_paths(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             parent = Path(folder) / "parent"

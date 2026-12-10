@@ -2271,6 +2271,8 @@ def _build_v2_stage(
     git_head_sha, git_ref, git_head_status = _read_git_head(scope)
     git_head_short = git_head_sha[:7] if git_head_sha else None
     staged_splits: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] = []
+    staged_pack_root = stage_dir / ".riri-staging"
+    staged_pack_root.mkdir()
 
     for item in selected:
         _check_deadline(deadline)
@@ -2308,10 +2310,10 @@ def _build_v2_stage(
                 root, allocated_handoff_rel, worst_folder, source, engine_module,
             )
             repo_publish._assert_no_reparse_points(stage_dir, require_exists=True)
-            pack_dir = stage_dir / str(candidate_id)
+            pack_dir = staged_pack_root / str(candidate_id)
             result = engine_module.split_one(
                 source,
-                stage_dir,
+                staged_pack_root,
                 root,
                 pack_args,
                 part_dir_override=pack_dir,
@@ -2405,6 +2407,11 @@ def _build_v2_stage(
                 engine_module,
                 part_filename=str(part_rec["filename"]),
             )
+
+    try:
+        staged_pack_root.rmdir()
+    except OSError as exc:
+        raise repo_publish.PublishSafetyError("Temporary pack staging directory is not empty.") from exc
 
     _check_deadline(deadline)
     git_dirty = _probe_git_dirty(

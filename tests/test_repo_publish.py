@@ -150,6 +150,62 @@ class RepositoryPublishTests(unittest.TestCase):
         self.assertFalse((audit / "handoff").exists())
         self.assertFalse((self.root / f".riri-handoff-stage-{RUN_A}").exists())
 
+    def test_v2_markerless_stage_recovery_requires_exact_external_proof(self):
+        from riri_splitter import repo_ledger, repo_publish
+
+        ledger_dir = self.base / "ledgers"
+        cases = (
+            (RUN_A, None),
+            (RUN_B, "run_id"),
+            (RUN_C, "repo_key"),
+            ("20261206T100003Z-dddddddddddd", "forged_marker"),
+        )
+        for run_id, mismatch in cases:
+            with self.subTest(mismatch=mismatch):
+                stage_name = f".riri-handoff-stage-{run_id}"
+                stage = self.root / stage_name
+                stage.mkdir()
+                note = stage / "notes.txt"
+                note.write_bytes(b"keep these bytes\x00\xff\n")
+                if mismatch == "forged_marker":
+                    (stage / ".riri-handoff-marker.json").write_bytes(b'{"run_id":"forged"}\n')
+                elif mismatch in {"run_id", "repo_key"}:
+                    repo_key = repo_ledger.canonical_repo_key(self.root)
+                    base_dir = repo_ledger.resolve_ledger_dir(self.root, ledger_dir=ledger_dir, create=True)
+                    reserve_path = repo_ledger._stage_reservation_file_path(base_dir, repo_key, stage_name)
+                    record = {
+                        "repo_key": repo_key if mismatch == "run_id" else repo_key + "-other",
+                        "stage_dir_name": stage_name,
+                        "run_id": RUN_A if mismatch == "run_id" else run_id,
+                    }
+                    reserve_path.write_text(json.dumps(record), encoding="utf-8")
+
+                if mismatch is None or mismatch in {"run_id", "repo_key", "forged_marker"}:
+                    with self.assertRaises(PublishSafetyError):
+                        repo_publish.reclaim_v2_orphans(self.root, ledger_dir=ledger_dir)
+                    self.assertEqual(note.read_bytes(), b"keep these bytes\x00\xff\n")
+                    self.assertTrue(stage.is_dir())
+                    if mismatch in {"run_id", "repo_key"}:
+                        reserve_path.unlink()
+                    shutil.rmtree(stage)
+
+        run_id = "20261206T100004Z-eeeeeeeeeeee"
+        stage_name = f".riri-handoff-stage-{run_id}"
+        stage = self.root / stage_name
+        stage.mkdir()
+        (stage / "notes.txt").write_bytes(b"interrupted owned stage")
+        repo_ledger.save_stage_reservation(self.root, stage_name, run_id, ledger_dir=ledger_dir)
+        self.assertEqual(repo_publish.reclaim_v2_orphans(self.root, ledger_dir=ledger_dir).status, "recovered")
+        self.assertFalse(stage.exists())
+        self.assertIsNone(repo_ledger.load_stage_reservation(self.root, stage_name, ledger_dir=ledger_dir))
+
+    @unittest.skipUnless(__import__("sys").platform == "darwin", "macOS system temp root aliases are platform-specific")
+    def test_macos_temp_root_alias_does_not_break_publish_lock(self):
+        from riri_splitter.repo_publish import _assert_no_reparse_points, _lock_path
+
+        _assert_no_reparse_points(Path("/var/tmp"), require_exists=True)
+        self.assertTrue(_lock_path(self.root, None).parent.is_dir())
+
     def test_nested_parent_junction_or_symlink_is_rejected(self):
         outside = self.base / "outside"
         outside.mkdir()
@@ -925,6 +981,31 @@ class RepositoryModeV2CollisionTests(unittest.TestCase):
                 [p.name for p in handoff.iterdir() if p.is_dir()],
                 ["src__app"],
             )
+
+    def test_v2_2_numeric_and_metadata_named_sources_publish_without_staging_leaks(self) -> None:
+        from riri_splitter.repo_scope import make_v2_2_folder_names
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            source_names = ("1.py", "2.py", "exclusions.json.py", "README.md.py")
+            source_text = "".join(f"def fn_{i}():\n    return {i}\n\n" for i in range(30))
+            for name in source_names:
+                (repo / name).write_text(source_text, encoding="utf-8")
+
+            code, output = self._run(
+                "split", repo, "--repo-mode", "--include-untracked",
+                "--threshold-lines", "10", "--max-lines", "12",
+            )
+            self.assertEqual(code, 0, output)
+            handoff = repo / "ai-code-slices"
+            expected = make_v2_2_folder_names(source_names)
+            for name in source_names:
+                folder_name = expected[name]
+                self.assertTrue(folder_name.startswith("s_"), (name, folder_name))
+                self.assertTrue((handoff / folder_name / "index.md").is_file(), (name, folder_name))
+            self.assertFalse(any(path.name == ".riri-staging" for path in handoff.rglob("*")))
 
 
 if __name__ == "__main__":

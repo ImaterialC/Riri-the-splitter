@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import io
 import json
 import os
@@ -387,6 +388,48 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
             self.assertNotIn("<!--", injected_text)
             self.assertNotIn("-->", injected_text)
             self.assertFalse(any(line.startswith(">") for line in injected_text.splitlines()))
+
+            # A prior-version banner remains ledger-valid, verifies, refreshes in place,
+            # and can still be stripped by Clean.
+            older_text = injected_text.replace("STOP before reading", "STOP before inspecting", 1)
+            self.assertNotEqual(older_text, injected_text)
+            readme_path = root / "README.md"
+            older_bytes = readme_path.read_bytes().replace(injected_text.encode("utf-8"), older_text.encode("utf-8"), 1)
+            self.assertNotEqual(older_bytes, readme_path.read_bytes())
+            readme_path.write_bytes(older_bytes)
+            old_record = entry["doc_injections"]["README.md"]
+            old_record["injected_text"] = older_text
+            old_record["post_inject_sha256"] = hashlib.sha256(older_bytes).hexdigest()
+            old_record["post_inject_byte_size"] = len(older_bytes)
+            repo_ledger.save_ledger_entry(root, "ai-code-slices", entry, ledger_dir=ledger_dir)
+            entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
+            assert entry is not None
+            self.assertEqual(entry["doc_injections"]["README.md"]["injected_text"], older_text)
+            self.assertEqual(
+                repo_handoff.verify_repository_handoff(root / "ai-code-slices", ledger_dir=ledger_dir),
+                0,
+            )
+            for invalid_text in (
+                older_text.replace("ai-code-slices/00_MAP.md", "elsewhere/00_MAP.md", 1),
+                older_text + "\n<!-- comment -->",
+                older_text + "\n> quote",
+                older_text.replace("\n", "\r\n"),
+            ):
+                malformed = copy.deepcopy(entry)
+                malformed["doc_injections"]["README.md"]["injected_text"] = invalid_text
+                with self.assertRaises(repo_ledger.LedgerSafetyError):
+                    repo_ledger.validate_ledger_entry(malformed)
+
+            old_refresh_plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+            old_refresh_result = repo_handoff.generate_repository_handoff(
+                scope, old_refresh_plan, args, ledger_dir=ledger_dir,
+            )
+            self.assertEqual(old_refresh_result.exit_code, 0)
+            entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
+            assert entry is not None
+            self.assertEqual(entry["doc_injections"]["README.md"]["injected_text"], injected_text)
+            self.assertNotIn(b"STOP before inspecting", readme_path.read_bytes())
+
             self.assertFalse((root / "AI_CODE_SLICES.md").exists())
             self.assertNotIn('":(exclude)AI_CODE_SLICES.md"', map_text)
             owned = repo_ledger.list_owned_paths_for_repo(root, ledger_dir=ledger_dir)
@@ -718,6 +761,7 @@ class RepoDocBannerEndToEndTests(unittest.TestCase):
             self.assertFalse((root / "ai-code-slices").exists())
             self.assertIsNone(repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir))
             self.assertEqual(list(root.glob(".riri-handoff-stage-*")), [])
+            self.assertEqual(list(ledger_dir.glob("stage-*.json")), [])
 
     def test_profiles_and_gui_clean_plan_restore_in_place_formatting(self) -> None:
         # Profile normalization & 6 · Default reset.

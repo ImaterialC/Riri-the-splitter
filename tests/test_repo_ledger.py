@@ -177,6 +177,58 @@ class RepoLedgerSecurityTests(unittest.TestCase):
             self.assertFalse((repo / "ai-code-slices").exists())
             self.assertFalse((repo / "AI_CODE_SLICES.md").exists())
             self.assertIsNone(repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root))
+            self.assertFalse(any(ledger_root.glob("stage-*.json")))
+
+            # 1b) Simulate process death after the first directory rename and before pointer write.
+            run_with_crash("after_directory_swap")
+            pending_entry = repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root)
+            self.assertIsNotNone(pending_entry)
+            stage_name = pending_entry["pending_publish"]["stage_dir_name"]
+            self.assertFalse((repo / stage_name).exists())
+            self.assertTrue((repo / "ai-code-slices").is_dir())
+            reclaimed_initial_swap = repo_publish.reclaim_v2_orphans(repo, ledger_dir=ledger_root)
+            self.assertEqual(reclaimed_initial_swap.status, "recovered")
+            self.assertFalse((repo / "ai-code-slices").exists())
+            self.assertIsNone(repo_ledger.load_ledger_entry(repo, "ai-code-slices", ledger_dir=ledger_root))
+            self.assertFalse(any(ledger_root.glob("stage-*.json")))
+
+            # A fresh first publish remains available after recovery.
+            scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-code-slices")
+            args = engine.build_parser().parse_args([
+                "split", str(repo), "--repo-mode", "--include-untracked",
+            ])
+            args.extensions = {".py"}
+            plan = repo_handoff.repo_inventory.build_repository_plan(scope, args, engine_module=engine)
+            recovered_republish = repo_handoff.generate_repository_handoff(
+                scope, plan, args, engine_module=engine, ledger_dir=ledger_root,
+            )
+            self.assertEqual(recovered_republish.exit_code, 0)
+
+            # A returning after-rename callback is not a simulated process crash:
+            # pointer-write failure must still roll the in-process swap back.
+            previous_map = (repo / "ai-code-slices" / "00_MAP.md").read_bytes()
+            with mock.patch.object(
+                repo_publish,
+                "_write_pointer_atomic",
+                side_effect=OSError("simulated pointer write failure"),
+            ):
+                with self.assertRaises(repo_ledger.LedgerLockError):
+                    repo_handoff.generate_repository_handoff(
+                        scope,
+                        plan,
+                        args,
+                        engine_module=engine,
+                        ledger_dir=ledger_root,
+                        fault_hook=lambda point: None if point == "after_directory_swap" else None,
+                    )
+            self.assertEqual(
+                (repo / "ai-code-slices" / "00_MAP.md").read_bytes(),
+                previous_map,
+            )
+            self.assertFalse(any(p.name.startswith(".riri-handoff-prev-") for p in repo.iterdir()))
+            self.assertFalse(any(ledger_root.glob("stage-*.json")))
+            failed_publish_recovery = repo_publish.reclaim_v2_orphans(repo, ledger_dir=ledger_root)
+            self.assertEqual(failed_publish_recovery.status, "recovered")
 
             # 2) Clean publish, then update crashing at after_swap (after dir+pointer swap, before ledger commit) -> rollforward promotes pending_publish!
             scope = repo_handoff.repo_scope.detect_repository_root(repo).to_scope("ai-code-slices")

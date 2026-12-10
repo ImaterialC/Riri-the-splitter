@@ -17,6 +17,8 @@ from datetime import datetime
 from collections.abc import Sequence
 from urllib.parse import quote
 
+from .repo_scope import is_verified_macos_root_symlink
+
 
 class TrashError(OSError):
     """Base class for safe Trash failures."""
@@ -47,6 +49,19 @@ def _is_reparse(path: Path, info: os.stat_result) -> bool:
 
 def _walk_verified(target: Path) -> list[tuple[Path, os.stat_result]]:
     """Return a complete lstat tree without following links or accepting special entries."""
+    absolute = Path(os.path.abspath(os.fspath(target)))
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:-1]:
+        current /= component
+        try:
+            ancestor_info = os.lstat(current)
+        except OSError as exc:
+            raise TrashUnavailableError(f"Cannot inspect Trash target ancestor {current}: {exc}") from exc
+        is_macos_alias = is_verified_macos_root_symlink(current, ancestor_info)
+        if _is_reparse(current, ancestor_info) and not is_macos_alias:
+            raise TrashUnavailableError(f"Trash target crosses a symlink or reparse point: {current}")
+        if not is_macos_alias and not stat.S_ISDIR(ancestor_info.st_mode):
+            raise TrashUnavailableError(f"Trash target ancestor is not a directory: {current}")
     try:
         root_info = os.lstat(target)
     except OSError as exc:
@@ -55,8 +70,12 @@ def _walk_verified(target: Path) -> list[tuple[Path, os.stat_result]]:
     pending: list[tuple[Path, os.stat_result]] = [(target, root_info)]
     while pending:
         current, info = pending.pop()
-        if _is_reparse(current, info):
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
             raise TrashUnavailableError(f"Trash target contains a symlink, junction, or reparse point: {current}")
+        if is_macos_alias:
+            entries.append((current, info))
+            continue
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise TrashUnavailableError(f"Trash target contains a special filesystem entry: {current}")
         entries.append((current, info))
@@ -266,7 +285,7 @@ def _assert_existing_components_nonreparse(path: Path) -> None:
             continue
         except OSError as exc:
             raise TrashUnavailableError(f"Cannot verify Trash path component {current}: {exc}") from exc
-        if _is_reparse(current, info):
+        if _is_reparse(current, info) and not is_verified_macos_root_symlink(current, info):
             raise TrashUnavailableError(f"Trash path contains a symlink or reparse point: {current}")
 
 
@@ -286,6 +305,7 @@ def _linux_move(target: Path, entries: list[tuple[Path, os.stat_result]]) -> Pat
     ).expanduser()
     if not data_home.is_absolute():
         raise TrashUnavailableError("XDG_DATA_HOME must be an absolute path.")
+    data_home = Path(os.path.realpath(os.fspath(data_home)))
     trash_root = data_home / "Trash"
     _assert_existing_components_nonreparse(data_home)
     files_dir, info_dir = trash_root / "files", trash_root / "info"
