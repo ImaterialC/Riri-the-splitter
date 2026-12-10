@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -1940,6 +1941,53 @@ class CleanPlanTests(unittest.TestCase):
             mover.assert_called_once_with(output)
             permanent_delete.assert_not_called()
 
+    def test_clean_yes_plans_once_and_batches_non_marker_trash_before_marker(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output = self._make_folder_output(base)
+            order: list[str] = []
+            original_plan = riri_engine._build_normal_clean_plan
+            plan, actions = original_plan(output, recycle_bin=False)
+            plan.update(
+                delete_mode="recycle_bin",
+                will_remove_subfolder=False,
+            )
+
+            def fake_batch(paths):
+                paths = list(paths)
+                order.append("batch")
+                for path in paths:
+                    path = Path(path)
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                return paths
+
+            def fake_single(path):
+                order.append(Path(path).name)
+                path = Path(path)
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+                return Path(path)
+
+            with mock.patch.object(
+                riri_engine, "_build_normal_clean_plan", return_value=(plan, actions)
+            ) as planner:
+                with mock.patch.object(trash, "move_many_to_trash", side_effect=fake_batch) as batch:
+                    with mock.patch.object(trash, "move_to_trash", side_effect=fake_single):
+                        code, output_log = self._run("clean", str(output), "--yes", "--recycle-bin")
+            self.assertEqual(code, 0, output_log)
+            planner.assert_called_once()
+            batch.assert_called_once()
+            self.assertEqual(order[0], "batch")
+            self.assertEqual(order[-1], riri_engine.ROOT_MARKER)
+            self.assertFalse((output / riri_engine.ROOT_MARKER).exists())
+
     def test_recycle_bin_failure_never_falls_back_to_permanent_delete(self) -> None:
         from riri_splitter import trash
 
@@ -2119,6 +2167,80 @@ class CleanPlanTests(unittest.TestCase):
                 self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
                 self.assertTrue(output.is_dir())
                 self.assertTrue(output_base.is_dir())
+
+    def test_recycle_bin_batches_part_leaves_before_removing_empty_intermediate_directories(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output = self._make_nested_multi_folder_output(base, no_subpart=False)
+            core = output / "subpart" / "core"
+            ui = output / "subpart" / "ui"
+            beta_part = ui / "beta_part"
+            (core / "user.txt").write_text("preserve", encoding="utf-8")
+            batched: list[Path] = []
+            singles: list[Path] = []
+
+            def fake_batch(paths):
+                batched.extend(Path(path) for path in paths)
+                for path in batched:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                return batched
+
+            def fake_single(path):
+                path = Path(path)
+                singles.append(path)
+                path.rmdir()
+                return path
+
+            with mock.patch.object(trash, "move_many_to_trash", side_effect=fake_batch) as batch:
+                with mock.patch.object(trash, "move_to_trash", side_effect=fake_single):
+                    code, log = self._run(
+                        "clean", str(output), "--yes", "--recycle-bin",
+                        "--output-base", str(output.parent),
+                    )
+            self.assertEqual(code, 0, log)
+            batch.assert_called_once()
+            self.assertIn(beta_part, batched)
+            self.assertNotIn(ui, batched)
+            self.assertIn(ui, singles)
+            self.assertTrue((core / "user.txt").is_file())
+            self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+
+    def test_recycle_bin_refuses_intermediate_directory_that_becomes_nonempty(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            output = self._make_nested_multi_folder_output(base, no_subpart=False)
+            ui = output / "subpart" / "ui"
+            (output / "subpart" / "core" / "user.txt").write_text("preserve", encoding="utf-8")
+            late_file = ui / "arrived-before-removal.txt"
+
+            def trash_leaves(paths):
+                paths = [Path(path) for path in paths]
+                for path in paths:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                late_file.write_text("keep", encoding="utf-8")
+                return paths
+
+            with mock.patch.object(trash, "move_many_to_trash", side_effect=trash_leaves) as batch:
+                with mock.patch.object(trash, "move_to_trash") as single:
+                    code, log = self._run(
+                        "clean", str(output), "--yes", "--recycle-bin",
+                        "--output-base", str(output.parent),
+                    )
+            self.assertEqual(code, 2, log)
+            batch.assert_called_once()
+            single.assert_not_called()
+            self.assertTrue(late_file.is_file())
+            self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
 
     def test_nested_multi_folder_clean_preserves_unrelated_empty_user_directory(self) -> None:
         for no_subpart in (False, True):

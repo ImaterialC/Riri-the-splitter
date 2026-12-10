@@ -1036,18 +1036,31 @@ def _remove_owned_tree(path: Path, *, verify_clean: bool) -> None:
 
 
 
-def clear_readonly_for_owned_tree(folder: Path) -> None:
+def clear_readonly_for_owned_tree(folder: Path, *, verified_clean: bool = False) -> None:
     """Clear READONLY only on entries in a completely manifest-verified tree."""
-    inspection = _inspect_folder(folder)
-    if inspection.status != "owned_clean":
-        raise PublishSafetyError(
-            "Refusing to change attributes on a handoff that is not manifest-verified and clean.",
-            3 if inspection.status == "modified_or_extra" else 2,
-        )
-    _assert_no_reparse_points(folder, require_exists=True)
+    if not verified_clean:
+        inspection = _inspect_folder(folder)
+        if inspection.status != "owned_clean":
+            raise PublishSafetyError(
+                "Refusing to change attributes on a handoff that is not manifest-verified and clean.",
+                3 if inspection.status == "modified_or_extra" else 2,
+            )
+    if not verified_clean:
+        _assert_no_reparse_points(folder, require_exists=True)
     if os.name != "nt":
         return
-    for current, directories, filenames in os.walk(folder, topdown=True, followlinks=False):
+    def walk_error(error: OSError) -> None:
+        raise PublishSafetyError(f"Could not inspect verified handoff tree: {error}") from error
+
+    try:
+        root_info = os.lstat(folder)
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not inspect verified handoff root {folder}: {exc}") from exc
+    if _is_reparse(folder, root_info) or not stat.S_ISDIR(root_info.st_mode):
+        raise PublishSafetyError(f"Refusing READONLY pre-clear on an unsafe handoff root: {folder}")
+    for current, directories, filenames in os.walk(
+        folder, topdown=True, followlinks=False, onerror=walk_error
+    ):
         parent = Path(current)
         for name in [*directories, *filenames]:
             item = parent / name
@@ -1072,24 +1085,19 @@ def clear_readonly_for_owned_tree(folder: Path) -> None:
                     ) from exc
 
 
-def recycle_owned_tree_to_trash(folder: Path) -> Path:
+def recycle_owned_tree_to_trash(folder: Path, *, verified_clean: bool = False) -> Path:
     """Move one fully manifest-verified handoff directory to OS Trash."""
-    before = _inspect_folder(folder)
-    if before.status != "owned_clean":
-        raise PublishSafetyError(
-            "Refusing to recycle a modified, extra, unowned, or corrupt handoff.",
-            3 if before.status == "modified_or_extra" else 2,
-        )
-    clear_readonly_for_owned_tree(folder)
-    after = _inspect_folder(folder)
-    if after.status != "owned_clean":
-        raise PublishSafetyError(
-            "Handoff changed while preparing its Recycle Bin move.",
-            3 if after.status == "modified_or_extra" else 2,
-        )
+    if not verified_clean:
+        before = _inspect_folder(folder)
+        if before.status != "owned_clean":
+            raise PublishSafetyError(
+                "Refusing to recycle a modified, extra, unowned, or corrupt handoff.",
+                3 if before.status == "modified_or_extra" else 2,
+            )
+    clear_readonly_for_owned_tree(folder, verified_clean=verified_clean)
     from . import trash
     try:
-        return trash.move_to_trash(folder)
+        return trash.move_to_trash(folder, readonly_cleared=verified_clean)
     except trash.TrashError as exc:
         raise PublishSafetyError(
             f"Recycle Bin unavailable; handoff was not permanently deleted: {exc}"

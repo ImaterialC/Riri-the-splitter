@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 from pathlib import Path
@@ -19,6 +20,16 @@ def _regular_info(size: int = 0) -> os.stat_result:
 
 
 class TrashTests(unittest.TestCase):
+    def test_batch_rejects_nested_parent_and_child_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "parent"
+            child = parent / "child.txt"
+            parent.mkdir()
+            child.write_text("keep", encoding="utf-8")
+            with self.assertRaises(trash.TrashUnavailableError):
+                trash.move_many_to_trash([parent, child])
+            self.assertTrue(child.is_file())
+
     def test_walk_rejects_symlink_inside_tree(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "target"
@@ -42,7 +53,7 @@ class TrashTests(unittest.TestCase):
             data_home = base / "xdg"
             target = base / "a file 100%.txt"
             target.write_text("payload", encoding="utf-8")
-            original_rename = os.rename
+            original_rename = trash._rename_no_replace
             observed: list[Path] = []
 
             def checked_rename(source, destination):
@@ -53,7 +64,7 @@ class TrashTests(unittest.TestCase):
                 return original_rename(source, destination)
 
             with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(data_home)}):
-                with mock.patch.object(trash.os, "rename", side_effect=checked_rename):
+                with mock.patch.object(trash, "_rename_no_replace", side_effect=checked_rename):
                     moved = trash.move_to_trash(target)
             self.assertFalse(target.exists())
             self.assertTrue(moved.is_file())
@@ -72,8 +83,8 @@ class TrashTests(unittest.TestCase):
             target.write_text("keep", encoding="utf-8")
             with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(data_home)}):
                 with mock.patch.object(
-                    trash.os,
-                    "rename",
+                    trash,
+                    "_rename_no_replace",
                     side_effect=OSError(errno.EXDEV, "cross-device link"),
                 ):
                     with self.assertRaises(trash.TrashUnavailableError):
@@ -159,6 +170,44 @@ class TrashTests(unittest.TestCase):
             self.assertTrue(target.is_file())
             self.assertEqual(target.read_text(encoding="utf-8"), "still here")
 
+    def test_windows_batch_builds_double_null_list_and_dispatches_one_shell_call(self) -> None:
+        targets = [Path(r"C:\first"), Path(r"C:\second")]
+        source = trash._windows_source_buffer(targets)
+        expected = r"C:\first" + "\0" + r"C:\second" + "\0\0"
+        self.assertEqual(ctypes.wstring_at(ctypes.addressof(source), len(expected)), expected)
+
+        class FakeProcedure:
+            argtypes = None
+            restype = None
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, _pointer):
+                self.calls += 1
+                return 0
+
+        procedure = FakeProcedure()
+        shell = types.SimpleNamespace(SHFileOperationW=procedure)
+        with mock.patch.object(trash, "_windows_preflight_many", return_value=["C:\\"]):
+            with mock.patch.object(trash.ctypes, "WinDLL", return_value=shell, create=True):
+                with mock.patch.object(trash.os.path, "lexists", return_value=False):
+                    moved = trash._windows_move_many([(targets[0], []), (targets[1], [])])
+        self.assertEqual(moved, targets)
+        self.assertEqual(procedure.calls, 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux renameat2 behavior is platform-specific")
+    def test_linux_no_replace_rename_preserves_existing_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source"
+            destination = Path(folder) / "destination"
+            source.write_text("source", encoding="utf-8")
+            destination.write_text("existing", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                trash._rename_no_replace(source, destination)
+            self.assertEqual(source.read_text(encoding="utf-8"), "source")
+            self.assertEqual(destination.read_text(encoding="utf-8"), "existing")
+
 
     def _run_fake_windows_preflight(
         self,
@@ -168,6 +217,9 @@ class TrashTests(unittest.TestCase):
         drive_type: int = 3,
         query_result: int = 0,
         item_size: int = 0,
+        batch_paths=None,
+        item_sizes=None,
+        batch_entries=None,
     ):
         values = registry_values or {}
 
@@ -241,7 +293,12 @@ class TrashTests(unittest.TestCase):
             with mock.patch.object(
                 trash.ctypes, "WinDLL", side_effect=fake_windll, create=True
             ):
-                return trash._windows_preflight(path, [(path, _regular_info(item_size))])
+                targets = batch_paths or [path]
+                sizes = item_sizes or [item_size] * len(targets)
+                entries = batch_entries or [
+                    (target, _regular_info(size)) for target, size in zip(targets, sizes)
+                ]
+                return trash._windows_preflight_many(targets, entries)
 
     def test_windows_preflight_rejects_non_fixed_drive(self) -> None:
         with self.assertRaises(trash.TrashUnavailableError):
@@ -262,6 +319,33 @@ class TrashTests(unittest.TestCase):
                 Path(r"C:\target"),
                 registry_values={("HKCU", key, "MaxCapacity"): 1},
                 item_size=1024 * 1024 + 1,
+            )
+
+    def test_windows_preflight_checks_combined_batch_against_existing_bin_size(self) -> None:
+        key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{TEST-GUID}"
+        paths = [Path(r"C:\one"), Path(r"C:\two")]
+        with self.assertRaises(trash.TrashUnavailableError):
+            self._run_fake_windows_preflight(
+                paths[0],
+                registry_values={("HKCU", key, "MaxCapacity"): 1},
+                batch_paths=paths,
+                item_sizes=[600_000, 600_000],
+            )
+
+    def test_windows_batch_capacity_includes_regular_files_inside_directory_targets(self) -> None:
+        key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{TEST-GUID}"
+        root = Path(r"C:\directory")
+        other = Path(r"C:\other")
+        entries = [
+            (root / "nested.txt", _regular_info(600_000)),
+            (other, _regular_info(500_000)),
+        ]
+        with self.assertRaises(trash.TrashUnavailableError):
+            self._run_fake_windows_preflight(
+                root,
+                registry_values={("HKCU", key, "MaxCapacity"): 1},
+                batch_paths=[root, other],
+                batch_entries=entries,
             )
 
     def test_windows_preflight_rejects_paths_over_258_characters(self) -> None:

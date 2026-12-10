@@ -6833,12 +6833,19 @@ def _clean_remove_one(
     *,
     recycle_bin: bool,
     delete_modified: bool = False,
+    verified_part: bool = False,
 ) -> None:
     if kind == "part":
-        if not _owned_part_dir(path) or _contains_reparse_point(path):
+        info = os.lstat(path)
+        if repo_publish._is_reparse(path, info) or not stat.S_ISDIR(info.st_mode):
             raise RuntimeError(f"Part directory changed or is no longer safely owned: {path}")
-        if _owned_directory_has_manual_changes(path)[0] and not delete_modified:
-            raise RuntimeError(f"Part directory contains modified or extra files: {path}")
+        if _contains_reparse_point(path):
+            raise RuntimeError(f"Part directory acquired a reparse point before removal: {path}")
+        if not verified_part:
+            if not _owned_part_dir(path):
+                raise RuntimeError(f"Part directory changed or is no longer safely owned: {path}")
+            if _owned_directory_has_manual_changes(path)[0] and not delete_modified:
+                raise RuntimeError(f"Part directory contains modified or extra files: {path}")
     elif kind == "file":
         info = os.lstat(path)
         if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
@@ -6997,15 +7004,6 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 return 0 if plan["status"] in {"ready", "nothing_to_clean"} else (
                     3 if plan["status"] == "modified_or_extra" else 2
                 )
-            plan = repo_handoff.plan_repository_handoff_clean(root, recycle_bin=recycle_bin)
-            _emit("CleanPlan: " + json.dumps(plan, ensure_ascii=False), "CLEAN")
-            if plan["status"] == "nothing_to_clean":
-                return 0
-            if plan["status"] == "modified_or_extra":
-                _emit_repo_decision("modified_or_extra", None, handoff_rel=root.name, operation="clean")
-                return 3
-            if plan["status"] != "ready":
-                return 2
             clean_code = repo_handoff.clean_repository_handoff(
                 root,
                 yes=bool(getattr(args, "yes", False)),
@@ -7043,16 +7041,18 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 _emit("Clean cancelled; no files were removed.", "CANCEL")
                 return 0
 
-        # Re-plan immediately before execution; never trust a stale preview.
-        current_plan, current_actions = _build_normal_clean_plan(
-            root,
-            recycle_bin=recycle_bin,
-            output_base=output_base,
-            delete_modified=delete_modified,
-        )
-        if current_plan["status"] != "ready" or current_plan["targets"] != plan["targets"]:
-            _emit("Clean ownership changed after preflight; no additional cleanup was attempted.", "ERROR")
-            return 3 if current_plan["status"] == "modified_or_extra" else 2
+        current_plan, current_actions = plan, actions
+        if not bool(getattr(args, "yes", False)):
+            # Interactive confirmation creates a gap; re-plan after the prompt.
+            current_plan, current_actions = _build_normal_clean_plan(
+                root,
+                recycle_bin=recycle_bin,
+                output_base=output_base,
+                delete_modified=delete_modified,
+            )
+            if current_plan["status"] != "ready" or current_plan["targets"] != plan["targets"]:
+                _emit("Clean ownership changed after preflight; no additional cleanup was attempted.", "ERROR")
+                return 3 if current_plan["status"] == "modified_or_extra" else 2
         if current_plan["will_remove_subfolder"]:
             if recycle_bin:
                 from . import trash
@@ -7080,6 +7080,47 @@ def cmd_clean(args: argparse.Namespace) -> int:
             return 0
 
         marker_action: tuple[Path, str] | None = None
+        if recycle_bin:
+            from . import trash
+            leaf_actions = [
+                (path, kind) for path, kind in current_actions if kind in {"part", "file"}
+            ]
+            try:
+                if len(leaf_actions) > 1:
+                    moved = trash.move_many_to_trash([path for path, _kind in leaf_actions])
+                elif leaf_actions:
+                    moved = [trash.move_to_trash(leaf_actions[0][0])]
+                else:
+                    moved = []
+            except trash.TrashError as exc:
+                _emit(f"Recycle Bin unavailable; no permanent deletion fallback was attempted: {exc}", "ERROR")
+                return 2
+            for (path, _kind), _destination in zip(leaf_actions, moved):
+                _emit(f"Moved to Recycle Bin: {_clean_relative(root, path)}", "REMOVED")
+            intermediate_actions = [
+                (path, kind) for path, kind in current_actions if kind == "directory"
+            ]
+            for path, kind in intermediate_actions:
+                try:
+                    _clean_remove_one(path, kind, root, recycle_bin=True)
+                    _emit(f"Moved to Recycle Bin: {_clean_relative(root, path)}", "REMOVED")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _emit(f"Clean stopped safely at {_clean_relative(root, path)}: {exc}", "ERROR")
+                    return 1 if isinstance(exc, OSError) else 2
+            marker_action = next((item for item in current_actions if item[1] == "marker"), None)
+            if marker_action is not None:
+                remaining = [item for item in root.iterdir() if item != marker_action[0]]
+                if remaining:
+                    _emit("Ownership marker preserved because unknown or preserved items remain.", "WARN")
+                else:
+                    try:
+                        _clean_remove_one(marker_action[0], "marker", root, recycle_bin=True)
+                        _emit("Removed final Riri ownership marker.", "REMOVED")
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        _emit(f"Could not remove final Riri ownership marker: {exc}", "ERROR")
+                        return 2
+            _emit("Riri-owned output cleanup completed; unknown or modified user content was preserved.", "OK")
+            return 0
         for path, kind in current_actions:
             if kind == "marker":
                 marker_action = (path, kind)
@@ -7090,6 +7131,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                     path, kind, root,
                     recycle_bin=recycle_bin,
                     delete_modified=delete_modified,
+                    verified_part=bool(getattr(args, "yes", False)),
                 )
                 _emit(f"{'Moved to Recycle Bin' if recycle_bin else 'Removed'}: {_clean_relative(root, path)}", "REMOVED")
             except (OSError, RuntimeError, ValueError) as exc:
