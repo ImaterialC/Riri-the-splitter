@@ -401,9 +401,9 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
                 repo_handoff._scrub_host_text("src/main.py user guide developer login"),
                 "src/main.py user guide developer login",
             )
-            scrubbed = repo_handoff._scrub_host_text("Cannot open /workspace/in/private/file.txt")
-            self.assertIn("<host-identity>", scrubbed)
-            self.assertNotIn("/in/", scrubbed)
+            scrubbed = repo_handoff._scrub_host_text("Cannot open /home/in/private/file.txt")
+            self.assertIn("<local-path>", scrubbed)
+            self.assertNotIn("/home/in/", scrubbed)
 
     def test_threshold_fit_file_maps_and_only_over_budget_file_is_packed(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -496,48 +496,69 @@ class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
 
     def test_split_source_with_path_examples_and_common_username_generates_successfully(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            root = self._make_repo(Path(folder) / "repo")
-            source_dir = root / "src"
-            source_dir.mkdir()
-            source = source_dir / "user_guide.py"
-            source_text = (
-                r'PATHS = (r"C:\example\path", "/tmp/demo", "//server/share")' + "\n"
-                + "".join(
-                    f"def function_{index:03d}():\n"
-                    f"    value = {index}\n"
-                    "    return value\n\n"
-                    for index in range(80)
-                )
-            )
-            source.write_text(source_text, encoding="utf-8")
+            for username in ("root", "app", "runner", "admin"):
+                with self.subTest(username=username):
+                    root = self._make_repo(Path(folder) / username / "repo")
+                    source_dir = root / "src"
+                    source_dir.mkdir()
+                    source = source_dir / "user_guide.py"
+                    source_text = (
+                        r'PATHS = (r"C:\example\path", "/tmp/demo", "//server/share")' + "\n"
+                        + "".join(
+                            f"def function_{index:03d}():\n"
+                            f"    value = {index}\n"
+                            "    return value\n\n"
+                            for index in range(80)
+                        )
+                    )
+                    source.write_text(source_text, encoding="utf-8")
 
-            with mock.patch.dict(
-                os.environ,
-                {"USER": "user", "USERNAME": "user"},
-                clear=False,
-            ):
-                code, output, handoff = self._generate(
-                    root,
-                    extra_args=(
-                        "--threshold-lines", "2",
-                        "--threshold-bytes", "64",
-                        "--max-lines", "12",
-                        "--max-bytes", "65536",
-                        "--max-tokens", "10000",
-                    ),
-                )
+                    with mock.patch.dict(
+                        os.environ,
+                        {"USER": username, "USERNAME": username, "LOGNAME": username},
+                        clear=False,
+                    ):
+                        code, output, handoff = self._generate(
+                            root,
+                            extra_args=(
+                                "--threshold-lines", "2",
+                                "--threshold-bytes", "64",
+                                "--max-lines", "12",
+                                "--max-bytes", "65536",
+                                "--max-tokens", "10000",
+                            ),
+                        )
 
-            self.assertEqual(code, 0, output)
-            manifest = self._load_manifest(handoff)
-            record = next(
-                item for item in manifest["files"]
-                if item["canonical_path"] == "src/user_guide.py"
-            )
-            self.assertTrue(record["split"])
-            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
-            self.assertIn("`src/user_guide.py`", map_text)
-            self.assertNotIn("&#95;", map_text)
-            self.assertNotIn("src/ma<user>.py", map_text)
+                    self.assertEqual(code, 0, output)
+                    manifest = self._load_manifest(handoff)
+                    record = next(
+                        item for item in manifest["files"]
+                        if item["canonical_path"] == "src/user_guide.py"
+                    )
+                    self.assertTrue(record["split"])
+                    map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+                    self.assertIn("`src/user_guide.py`", map_text)
+                    self.assertNotIn("&#95;", map_text)
+                    self.assertNotIn("src/ma<user>.py", map_text)
+
+    def test_docstring_pii_filter_ignores_common_words_but_rejects_absolute_home_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            with mock.patch.dict(os.environ, {"USER": "src", "USERNAME": "src"}, clear=False):
+                checker = repo_handoff._build_host_pii_checker(root)
+                for text in ("src/tests/admin helper", "root/app/runner", "ordinary neutral prose"):
+                    self.assertFalse(checker(text), text)
+                self.assertTrue(checker("See /home/src/private/config"))
+                self.assertTrue(checker(r"See C:\Users\src\private\config"))
+
+    def test_absolute_path_pii_boundaries_match_exact_roots_without_relative_false_positives(self) -> None:
+        srv_checker = repo_handoff._build_host_pii_checker(Path("/srv/secret-client/repo"))
+        self.assertTrue(srv_checker("`/srv/secret-client/repo`"))
+        self.assertTrue(srv_checker("/srv/secret-client/repo\n"))
+
+        app_checker = repo_handoff._build_host_pii_checker(Path("/app"))
+        self.assertFalse(app_checker("src/app/foo.py"))
+        self.assertFalse(app_checker("my-pkg/app/bar.py"))
 
     def test_zero_pii_scanner_rejects_host_local_leaks_in_generated_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1049,7 +1070,12 @@ class RepositoryHandoffCleanPlanTests(RepositoryHandoffTestSupport):
             self._commit_git_files(root, ("src/main.py",))
             code, split_output, handoff = self._generate(root, full_integrity=False)
             self.assertEqual(code, 0, split_output)
-            code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
+            from riri_splitter import trash
+
+            with mock.patch.object(
+                trash, "move_to_trash", return_value=handoff,
+            ):
+                code, output = self._run("clean", handoff, "--yes", "--recycle-bin")
             self.assertEqual(code, 0, output)
             plan = self._clean_plan(output)
             self.assertEqual(plan["mode"], "repository_handoff")

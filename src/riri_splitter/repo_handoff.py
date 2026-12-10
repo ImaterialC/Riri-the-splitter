@@ -18,14 +18,13 @@ import hashlib
 import json
 import os
 import re
-import socket
 import stat
 import subprocess
 import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from . import repo_doc_banner, repo_inventory, repo_ledger, repo_publish, repo_scope
@@ -208,6 +207,18 @@ _UNC_PATH_RE = re.compile(r"(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/][^\s\"'<>|
 _POSIX_LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9])/(?:home|Users|tmp|private|var|Volumes|mnt|run|media)/[^\s\"'<>|,;)]*")
 
 
+def _absolute_path_patterns(values: Iterable[str]) -> list[re.Pattern[bytes]]:
+    """Compile absolute path prefixes with path-component boundaries."""
+    patterns = []
+    for value in values:
+        encoded = value.rstrip("/\\").encode("utf-8", errors="ignore")
+        if len(encoded) >= 3:
+            patterns.append(re.compile(
+                rb"(?i)(?<![A-Za-z0-9_.-])" + re.escape(encoded) + rb"(?![A-Za-z0-9_.-])"
+            ))
+    return patterns
+
+
 def _check_deadline(deadline: float) -> None:
     if time.monotonic() > deadline:
         raise repo_publish.PublishSafetyError(
@@ -237,18 +248,8 @@ def _replace_path_prefix(text: str, value: str, replacement: str) -> str:
     return pattern.sub(replacement, text)
 
 
-def _replace_path_segment(text: str, value: str, replacement: str) -> str:
-    """Replace a username/hostname only when it is a complete path component."""
-    if not value or value in {".", ".."}:
-        return text
-    pattern = re.compile(
-        r"(?i)(?<![^\\/])" + re.escape(value) + r"(?=[\\/]|$)"
-    )
-    return pattern.sub(replacement, text)
-
-
 def _scrub_host_text(value: Any, repository_root: Optional[Path] = None) -> str:
-    """Scrub host paths and path-component identities from untrusted diagnostics.
+    """Scrub host-local absolute paths from untrusted diagnostics.
 
     This function is for error/diagnostic strings only. Validated repository-
     relative paths must be passed directly to _markdown_cell(), never here.
@@ -278,18 +279,6 @@ def _scrub_host_text(value: Any, repository_root: Optional[Path] = None) -> str:
     for candidate in sorted(home_candidates, key=len, reverse=True):
         if candidate and candidate not in {"~", "."}:
             text = _replace_path_prefix(text, candidate, "<home>")
-
-    identities = {
-        os.environ.get("USERNAME", ""),
-        os.environ.get("USER", ""),
-        os.environ.get("LOGNAME", ""),
-    }
-    try:
-        identities.add(socket.gethostname())
-    except OSError:
-        pass
-    for identity in sorted((item for item in identities if item), key=len, reverse=True):
-        text = _replace_path_segment(text, identity, "<host-identity>")
 
     text = _DRIVE_PATH_RE.sub("<local-path>", text)
     text = _UNC_PATH_RE.sub("<network-path>", text)
@@ -969,26 +958,16 @@ _SHELL_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 def _build_host_pii_checker(repository_root: Path):
-    """Build a predicate returning True when text contains host-local paths or identity segments."""
+    """Build a predicate for host-local absolute paths in generated metadata."""
     root = Path(repository_root)
     try:
         root_resolved = root.resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         root_resolved = root.absolute()
 
-    username_values = {
-        os.environ.get("USERNAME", ""),
-        os.environ.get("USER", ""),
-        os.environ.get("LOGNAME", ""),
-    }
-    try:
-        username_values.add(socket.gethostname())
-    except OSError:
-        pass
-    username_values.discard("")
-
     absolute_path_values = {
         os.fspath(root),
+        root.as_posix(),
         str(root_resolved),
         root_resolved.as_posix(),
         os.path.expanduser("~"),
@@ -998,33 +977,18 @@ def _build_host_pii_checker(repository_root: Path):
     except (OSError, RuntimeError):
         pass
     absolute_path_values.discard("")
-    absolute_path_needles = [
-        item.encode("utf-8", errors="ignore").lower()
-        for item in absolute_path_values
-        if len(item) >= 3
-    ]
+    absolute_path_patterns = _absolute_path_patterns(absolute_path_values)
 
     drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
     unc = re.compile(rb"(?i)(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
     posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
-    identity_segment_patterns = [
-        re.compile(
-            rb"(?i)(?<![^\\/])" + re.escape(value.encode("utf-8", errors="ignore")) + rb"(?=[\\/]|$)"
-        )
-        for value in username_values
-        if value
-    ]
-
     def _contains_pii(text: str) -> bool:
         if not text:
             return False
         payload = text.encode("utf-8", errors="ignore")
-        lowered = payload.lower()
-        if any(needle in lowered for needle in absolute_path_needles):
+        if any(pattern.search(payload) for pattern in absolute_path_patterns):
             return True
         if drive.search(payload) or unc.search(payload) or posix_local.search(payload):
-            return True
-        if any(pattern.search(payload) for pattern in identity_segment_patterns):
             return True
         return False
 
@@ -2859,19 +2823,9 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
         repo_inventory.HANDOFF_MANIFEST_FILENAME,
     }
 
-    username_values = {
-        os.environ.get("USERNAME", ""),
-        os.environ.get("USER", ""),
-        os.environ.get("LOGNAME", ""),
-    }
-    try:
-        username_values.add(socket.gethostname())
-    except OSError:
-        pass
-    username_values.discard("")
-
     absolute_path_values = {
         os.fspath(root),
+        root.as_posix(),
         str(root_resolved),
         root_resolved.as_posix(),
         os.path.expanduser("~"),
@@ -2881,23 +2835,11 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
     except (OSError, RuntimeError):
         pass
     absolute_path_values.discard("")
-    absolute_path_needles = [
-        item.encode("utf-8", errors="ignore").lower()
-        for item in absolute_path_values
-        if len(item) >= 3
-    ]
+    absolute_path_patterns = _absolute_path_patterns(absolute_path_values)
 
     drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
     unc = re.compile(rb"(?i)(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
     posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
-    identity_segment_patterns = [
-        re.compile(
-            rb"(?i)(?<![^\\/])" + re.escape(value.encode("utf-8", errors="ignore")) + rb"(?=[\\/]|$)"
-        )
-        for value in username_values
-        if value
-    ]
-
     for path, relative in repo_publish._iter_regular_files(stage_dir):
         parts = relative.split("/")
         is_root_metadata = len(parts) == 1 and parts[0] in metadata_root_files
@@ -2967,18 +2909,13 @@ def _assert_no_host_pii(stage_dir: Path, repository_root: Path) -> None:
                 if marker in payload:
                     payload = payload.split(marker, 1)[0]
                     break
-        lowered = payload.lower()
-        if any(needle in lowered for needle in absolute_path_needles):
+        if any(pattern.search(payload) for pattern in absolute_path_patterns):
             raise repo_publish.PublishSafetyError(
                 "A generated handoff metadata artifact contains a host-local absolute path."
             )
         if drive.search(payload) or unc.search(payload) or posix_local.search(payload):
             raise repo_publish.PublishSafetyError(
                 "A generated handoff metadata artifact contains a drive, UNC, or local POSIX path."
-            )
-        if any(pattern.search(payload) for pattern in identity_segment_patterns):
-            raise repo_publish.PublishSafetyError(
-                "A generated handoff metadata artifact contains a host username or hostname path segment."
             )
 
 

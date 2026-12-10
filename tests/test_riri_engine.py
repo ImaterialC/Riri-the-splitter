@@ -5,8 +5,11 @@ import contextlib
 import io
 import json
 import shutil
+import sys
 import tempfile
+import time
 import unittest
+import warnings
 from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
@@ -66,6 +69,116 @@ class EngineWorkflowTests(unittest.TestCase):
                 riri_engine.make_partition(
                     atoms, analysis, max_lines=1, max_bytes=4096, max_tokens=9000,
                 )
+
+    def test_single_over_budget_atom_is_a_lossless_diagnostic_part(self) -> None:
+        text = "def large_unit():\n    return 'payload'\n"
+        data = text.encode("utf-8")
+        token_count = riri_engine.rough_tokens(text)
+        analysis = riri_engine.analyse_python(text)
+        for reason, limits in (
+            ("bytes", (10, len(data) - 1, 100)),
+            ("tokens", (10, len(data) + 1, token_count - 1)),
+            ("lines", (1, len(data) + 1, token_count + 1)),
+        ):
+            with self.subTest(reason=reason):
+                atom = riri_engine.Atom(
+                    text, data, 1, 2, 1, 1, 0, len(data), token_count,
+                )
+                diagnostics: list[str] = []
+                ranges = riri_engine.make_partition(
+                    [atom], analysis, *limits, progress=diagnostics.append,
+                )
+                self.assertEqual([(start, end) for start, end, _before, _after in ranges], [(0, 1)])
+                self.assertEqual(b"".join(atom.data for atom in [atom]), data)
+                self.assertEqual(ranges[0][2:], ("over_budget_single_atom", "over_budget_single_atom"))
+                self.assertTrue(any("indivisible atom(s) exceed" in item for item in diagnostics))
+
+    def test_split_round_trips_single_unicode_atom_above_byte_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "symbol.txt"
+            output = base / "generated"
+            source_bytes = "😀".encode("utf-8")
+            source.write_bytes(source_bytes)
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "1", "--max-bytes", "1", "--max-tokens", "100",
+                    "--threshold-lines", "0", "--threshold-bytes", "0", "--compact-output",
+                ])
+
+            self.assertEqual(code, 0, log.getvalue())
+            part_dir = output / "symbol_part"
+            source_parts = sorted(part_dir.glob("P*.txt"))
+            self.assertEqual(len(source_parts), 1)
+            self.assertEqual(source_parts[0].read_bytes(), source_bytes)
+            self.assertIn("indivisible source atom above a configured part budget", log.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_twelve_thousand_atom_partition_is_bounded_and_lossless(self) -> None:
+        count = 12_000
+        atoms = [
+            riri_engine.Atom(
+                "x\n", b"x\n", index + 1, index + 1, 1, 2,
+                index * 2, (index + 1) * 2, 1,
+            )
+            for index in range(count)
+        ]
+        analysis = riri_engine.Analysis("text", "ok", "", {}, [], [], [], [], [])
+        started = time.perf_counter()
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=40, max_bytes=512, max_tokens=256,
+        )
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 5.0, f"bounded 12k-atom partition took {elapsed:.2f}s")
+        self.assertGreater(len(ranges), 1)
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[-1][1], count)
+        self.assertTrue(all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])))
+        self.assertEqual(
+            b"".join(atom.data for start, end, _before, _after in ranges for atom in atoms[start:end]),
+            b"x\n" * count,
+        )
+
+    def test_scan_skips_casefolded_default_ignored_directory_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Node_Modules").mkdir()
+            (root / "__PYCACHE__").mkdir()
+            (root / "src").mkdir()
+            (root / "Node_Modules" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "__PYCACHE__" / "ignored.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "src" / "kept.py").write_text("x = 3\n", encoding="utf-8")
+
+            files, _report = riri_engine.scan_source_files(
+                root, None, extensions={".py"}, filter_extensions=True,
+            )
+            self.assertEqual({path.relative_to(root).as_posix() for path in files}, {"src/kept.py"})
+
+    def test_writable_rmtree_uses_version_compatible_callback_without_deprecation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "tree"
+            target.mkdir()
+            (target / "file.txt").write_text("remove", encoding="utf-8")
+            original_rmtree = shutil.rmtree
+            calls: list[dict[str, object]] = []
+
+            def capture_rmtree(path, **kwargs):
+                calls.append(kwargs)
+                return original_rmtree(path, **kwargs)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                with mock.patch.object(riri_engine.shutil, "rmtree", side_effect=capture_rmtree):
+                    riri_engine._rmtree_writable(target)
+
+            self.assertFalse(target.exists())
+            callback_name = "onexc" if sys.version_info >= (3, 12) else "onerror"
+            self.assertIn(callback_name, calls[0])
+            self.assertFalse([item for item in caught if issubclass(item.category, DeprecationWarning)])
 
     def test_collect_targets_reports_incremental_scan_progress(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -409,6 +522,67 @@ class EngineWorkflowTests(unittest.TestCase):
                 self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
             self.assertFalse(manual.exists())
             self.assertTrue(part_dir.is_dir())
+
+    def test_purge_existing_cleans_unchanged_output_when_source_becomes_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dir = output / "module_part"
+            self.assertTrue(part_dir.is_dir())
+
+            source.write_text("value = 1\n", encoding="utf-8")
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main(
+                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000", "--purge-existing"]
+                )
+
+            self.assertEqual(code, 0, log.getvalue())
+            self.assertIn("1 kept", log.getvalue())
+            self.assertFalse(part_dir.exists())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
+
+    def test_normal_kept_transition_preserves_user_modified_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dir = output / "module_part"
+            modified_part = next(part_dir.glob("P*.py"))
+            modified_part.write_bytes(modified_part.read_bytes() + b"# user edit\n")
+            preserved_bytes = modified_part.read_bytes()
+            source.write_text("value = 1\n", encoding="utf-8")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = riri_engine.main(
+                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000"]
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(modified_part.read_bytes(), preserved_bytes)
+            self.assertTrue(part_dir.is_dir())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
 
     def test_purge_restores_previous_output_when_replacement_split_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
