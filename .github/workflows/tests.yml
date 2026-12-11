@@ -16,12 +16,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       PYTHONPATH: src
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile application
-        run: python -m compileall -q src/riri_splitter tests
+        run: python -m compileall -q src/riri_splitter tests .github/scripts
       - name: Run tests
         run: python -m unittest discover -s tests -v

@@ -6,6 +6,49 @@ This recipe keeps `main` as the source branch and publishes generated `ai-code-s
 
 The workflow uses a standard GitHub-hosted Ubuntu runner and no paid third-party service. Standard hosted runner usage is free for public repositories. Private repository usage draws on the account's included compute and can incur charges if it exceeds that allowance. [GitHub Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
 
+## GitHub.com reusable workflow
+
+For GitHub.com repositories, call Riri's reusable workflow from a small trusted workflow on the source repository's default branch. The reusable workflow fetches Riri at the exact commit that supplied the called workflow and performs its own event, source, ownership, and push-lease checks.
+
+```yaml
+name: Refresh AI slices
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish or remove the owned ai-slices mirror
+        type: choice
+        options: [publish, teardown]
+        default: publish
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@<40-char-release-commit-sha> # vX.Y.Z
+    with:
+      mode: ${{ inputs.mode || 'publish' }}
+      inject_doc_banner: both
+      ignore_patterns: |-
+        docs
+        backups
+```
+
+The caller must run only for trusted pushes or manual dispatches from its default branch. Explicit caller restrictions: no top-level `concurrency:` (the reusable workflow serializes the mirror itself), no `secrets: inherit`, and no `pull_request_target`. Keep top-level `permissions: {}` and limit the caller job permission to `contents: write`.
+
+To remove the mirror, manually dispatch the caller from the default branch with `mode: teardown`, then disable or remove the caller workflow. Repository rulesets must permit the workflow token to force-push and delete `ai-slices`; otherwise publishing or teardown fails closed. Keep the `ImaterialC/Riri-the-splitter` repository publicly fetchable so the reusable workflow can fetch the pinned Riri source without caller credentials. Configure Dependabot's `github-actions` ecosystem for the workflow file, review updates, and pin the peeled full commit SHA (with the `vX.Y.Z` version comment) when accepting tag updates.
+
+GitHub's `GITHUB_TOKEN` bot pushes do not start other workflow runs. If your source repository relies on a subsequent bot workflow (for example, `version-bump-after-merge.yml`), account for that behavior separately.
+
+## Standalone manually pinned workflow fallback
+
+The following standalone workflow is a manually pinned snapshot for GitHub Enterprise Server, private Riri forks, or installations that cannot call the public reusable workflow. It must be maintained and reviewed as a local workflow copy.
+
 ## Workflow recipe
 
 Save this as `.github/workflows/riri-ai-slices.yml` in the repository you want to mirror. The workflow only runs for `main`, either after a push or by manual dispatch from `main`.
