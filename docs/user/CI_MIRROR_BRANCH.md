@@ -184,7 +184,10 @@ jobs:
           Source-Base-HEAD: $BASE_SHA
           Riri-Mirror-Branch: true
           EOF
-          git -c commit.gpgsign=false commit --allow-empty -F "$RUNNER_TEMP/mirror-commit.txt"
+          git -c commit.gpgsign=false \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --allow-empty -F "$RUNNER_TEMP/mirror-commit.txt"
           test "$(git rev-parse HEAD^)" = "$BASE_SHA"
           test -z "$(git status --porcelain)"
           git push --force-with-lease="refs/heads/ai-slices:$MIRROR_SHA" \
