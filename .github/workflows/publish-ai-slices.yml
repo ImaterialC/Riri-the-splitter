@@ -1,0 +1,109 @@
+name: Publish AI slices
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: Publish slices or tear down the owned mirror.
+        required: false
+        type: string
+        default: publish
+      inject_doc_banner:
+        description: Riri audit banner injection mode.
+        required: false
+        type: string
+        default: both
+      ignore_patterns:
+        description: Newline-delimited Riri ignore patterns.
+        required: false
+        type: string
+        default: |-
+          docs
+          backups
+    outputs:
+      mirror_sha:
+        description: Resulting or observed ai-slices commit SHA.
+        value: ${{ jobs.publish.outputs.mirror_sha }}
+      source_sha:
+        description: Source default-branch commit SHA.
+        value: ${{ jobs.publish.outputs.source_sha }}
+      tool_sha:
+        description: Pinned Riri tool commit SHA.
+        value: ${{ jobs.publish.outputs.tool_sha }}
+      action_taken:
+        description: Publish, skip, or teardown action performed.
+        value: ${{ jobs.publish.outputs.action_taken }}
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (inputs.mode != 'teardown' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: riri-ai-slices-${{ github.repository }}-ai-slices
+      cancel-in-progress: false
+    outputs:
+      mirror_sha: ${{ steps.publish.outputs.mirror_sha }}
+      source_sha: ${{ steps.publish.outputs.source_sha }}
+      tool_sha: ${{ steps.publish.outputs.tool_sha }}
+      action_taken: ${{ steps.publish.outputs.action_taken }}
+    steps:
+      - name: Validate and fetch pinned Riri source
+        shell: bash
+        env:
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Invalid job.workflow_repository; expected owner/repository." >&2
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid job.workflow_sha; expected a full lowercase commit SHA." >&2
+            exit 1
+          fi
+          riri="$RUNNER_TEMP/riri"
+          git init -q "$riri"
+          git -C "$riri" fetch --depth=1 "${GITHUB_SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$riri" checkout --detach FETCH_HEAD
+          test "$(git -C "$riri" rev-parse HEAD)" = "$WORKFLOW_SHA"
+
+      - name: Check out caller repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish or tear down AI slices
+        id: publish
+        shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_INJECT_DOC_BANNER: ${{ inputs.inject_doc_banner }}
+          INPUT_IGNORE_PATTERNS: ${{ inputs.ignore_patterns }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RIRI_SOURCE: ${{ runner.temp }}/riri
+        run: python "$RUNNER_TEMP/riri/.github/scripts/publish_ai_slices.py"

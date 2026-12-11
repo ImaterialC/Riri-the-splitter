@@ -30,6 +30,14 @@ class PackagingAndDocsTests(unittest.TestCase):
         cls.ci_mirror_guide = (ROOT / "docs/user/CI_MIRROR_BRANCH.md").read_text(
             encoding="utf-8"
         )
+        cls.reusable_workflow_path = ROOT / ".github/workflows/publish-ai-slices.yml"
+        cls.reusable_workflow = cls.reusable_workflow_path.read_text(encoding="utf-8")
+        cls.orchestrator = (ROOT / ".github/scripts/publish_ai_slices.py").read_text(
+            encoding="utf-8"
+        )
+        cls.tests_workflow = (ROOT / ".github/workflows/tests.yml").read_text(
+            encoding="utf-8"
+        )
         cls.metadata = None
         if sys.version_info >= (3, 11):
             import tomllib
@@ -122,6 +130,7 @@ class PackagingAndDocsTests(unittest.TestCase):
 
     def test_ci_mirror_recipe_documents_hardened_workflow_contract(self) -> None:
         guide = self.ci_mirror_guide
+        self.assertIn("## Standalone manually pinned workflow fallback", guide)
         self.assertIn(
             "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", guide
         )
@@ -150,6 +159,78 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("!ai-code-slices", guide)
         self.assertIn("!ai-code-slices/**", guide)
         self.assertNotRegex(guide, r"(?m)^\s*git add\s+(?:-A|\.)(?:\s|$)")
+
+    def test_reusable_workflow_contract_and_primary_caller_docs(self) -> None:
+        workflow = self.reusable_workflow
+        for input_name in ("mode", "inject_doc_banner", "ignore_patterns"):
+            with self.subTest(input=input_name):
+                self.assertRegex(
+                    workflow,
+                    rf"(?ms)^      {input_name}:\n(?:(?!^      [A-Za-z_]).)*?^        type: string$",
+                )
+        self.assertIn("workflow_call:", workflow)
+        self.assertIn("permissions: {}", workflow)
+        self.assertIn("contents: write", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
+        self.assertIn("riri-ai-slices-${{ github.repository }}-ai-slices", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertIn("job.workflow_repository", workflow)
+        self.assertIn("job.workflow_sha", workflow)
+        self.assertIn("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')", workflow)
+        self.assertIn("inputs.mode != 'teardown'", workflow)
+        self.assertIn("github.event.repository.default_branch", workflow)
+        self.assertIn('TARGET_BRANCH = "ai-slices"', self.orchestrator)
+        for output_name in ("mirror_sha", "source_sha", "tool_sha", "action_taken"):
+            with self.subTest(output=output_name):
+                self.assertIn(f"      {output_name}:", workflow)
+        self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertNotIn("secrets: inherit", workflow)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertNotRegex(workflow, r"(?m)^env:")
+        self.assertNotRegex(workflow, r"\$\{\{\s*inputs\.[^}]+\}\}.*run:")
+        self.assertNotIn("${{ github.workflow }}", workflow)
+        self.assertIn(".github/scripts/publish_ai_slices.py", workflow)
+        self.assertIn(".github/scripts", self.tests_workflow)
+        self.assertIn('os: [ubuntu-latest, windows-latest, macos-latest]', self.tests_workflow)
+        self.assertIn('python-version: ["3.10", "3.12", "3.13", "3.15"]', self.tests_workflow)
+
+        guide = self.ci_mirror_guide
+        self.assertLess(guide.index("## GitHub.com reusable workflow"), guide.index("## Standalone manually pinned workflow fallback"))
+        for required in (
+            "mode: ${{ inputs.mode || 'publish' }}",
+            "# v4.0.71",
+            "permissions:",
+            "contents: write",
+            "no top-level `concurrency:`",
+            "no `secrets: inherit`",
+            "no `pull_request_target`",
+            "workflow_dispatch",
+            "teardown",
+            "Dependabot",
+            "force-push",
+            "GITHUB_TOKEN",
+            "version-bump-after-merge.yml",
+            "manually pinned snapshot",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, guide)
+
+    def test_external_orchestrator_is_excluded_from_setuptools_discovery(self) -> None:
+        script = ROOT / ".github/scripts/publish_ai_slices.py"
+        self.assertTrue(script.is_file())
+        self.assertFalse(script.is_relative_to(ROOT / "src"))
+        self.assertFalse(script.is_relative_to(ROOT / "src/riri_splitter"))
+        if self.metadata is not None:
+            find = self.metadata["tool"]["setuptools"]["packages"]["find"]
+            self.assertEqual(find["where"], ["src"])
+            self.assertEqual(find["include"], ["riri_splitter*"])
+        else:
+            package_find = _toml_section(
+                self.project_text, "tool.setuptools.packages.find"
+            )
+            self.assertIn('where = ["src"]', package_find)
+            self.assertIn('include = ["riri_splitter*"]', package_find)
 
 
 if __name__ == "__main__":
