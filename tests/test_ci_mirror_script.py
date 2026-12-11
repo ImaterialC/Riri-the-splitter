@@ -163,7 +163,7 @@ class BareRemotePublisherTests(unittest.TestCase):
             }
             if self.event_mutator is not None:
                 event = self.event_mutator(event)
-            line = "2026-12-11 00:00:00 [REPO] RepoHandoffPublished: " + json.dumps(
+            line = "[2026-12-11 00:00:00] [REPO] RepoHandoffPublished: " + json.dumps(
                 event, separators=(",", ":")
             )
             return subprocess.CompletedProcess(argv, 0, (line + "\n").encode(), b"")
@@ -377,8 +377,15 @@ class BareRemotePublisherTests(unittest.TestCase):
 
     def test_manual_banner_exit_three_hint(self) -> None:
         self.cli_code = 3
-        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "inject_doc_banner: off"):
+        with self.assertRaises(publish_ai_slices.PublisherError) as ctx:
             self.run_publish(INPUT_INJECT_DOC_BANNER="both")
+        self.assertIn("inject_doc_banner: off", str(ctx.exception))
+        self.assertIn("manual audit banner found", str(ctx.exception))
+
+    def test_unanchored_publication_event_line_is_rejected(self) -> None:
+        self.cli_log_override = '2026-12-11 00:00:00 [REPO] RepoHandoffPublished: {"schema_version":2,"layout_version":4}\n'
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "anchored"):
+            self.run_publish()
 
     def test_empty_and_invalid_mode_event_ref_and_workflow_pin_fail_closed(self) -> None:
         cases = (

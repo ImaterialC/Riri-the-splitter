@@ -24,11 +24,13 @@ on:
         options: [publish, teardown]
         default: publish
 
+permissions: {}
+
 jobs:
   publish:
     permissions:
       contents: write
-    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@7d25a4068f2c07a48192d59d16972ce7f323b336 # v4.0.71
+    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@<40-char-release-commit-sha> # vX.Y.Z
     with:
       mode: ${{ inputs.mode || 'publish' }}
       inject_doc_banner: both
@@ -37,7 +39,7 @@ jobs:
         backups
 ```
 
-The caller must run only for trusted pushes or manual dispatches from its default branch. Explicit caller restrictions: no top-level `concurrency:` (the reusable workflow serializes the mirror itself), no `secrets: inherit`, and no `pull_request_target`. Keep the caller job permission limited to `contents: write`.
+The caller must run only for trusted pushes or manual dispatches from its default branch. Explicit caller restrictions: no top-level `concurrency:` (the reusable workflow serializes the mirror itself), no `secrets: inherit`, and no `pull_request_target`. Keep top-level `permissions: {}` and limit the caller job permission to `contents: write`.
 
 To remove the mirror, manually dispatch the caller from the default branch with `mode: teardown`, then disable or remove the caller workflow. Repository rulesets must permit the workflow token to force-push and delete `ai-slices`; otherwise publishing or teardown fails closed. Keep the `ImaterialC/Riri-the-splitter` repository publicly fetchable so the reusable workflow can fetch the pinned Riri source without caller credentials. Configure Dependabot's `github-actions` ecosystem for the workflow file, review updates, and pin the peeled full commit SHA (with the `vX.Y.Z` version comment) when accepting tag updates.
 

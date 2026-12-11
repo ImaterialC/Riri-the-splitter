@@ -176,6 +176,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("job.workflow_repository", workflow)
         self.assertIn("job.workflow_sha", workflow)
+        self.assertIn('rm -rf "$riri"', workflow)
         self.assertIn("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')", workflow)
         self.assertIn("inputs.mode != 'teardown'", workflow)
         self.assertIn("github.event.repository.default_branch", workflow)
@@ -185,6 +186,7 @@ class PackagingAndDocsTests(unittest.TestCase):
                 self.assertIn(f"      {output_name}:", workflow)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", workflow)
         self.assertIn("persist-credentials: false", workflow)
+        self.assertNotIn("actions/setup-python@v5", workflow)
         self.assertNotIn("secrets: inherit", workflow)
         self.assertNotIn("pull_request_target", workflow)
         self.assertNotRegex(workflow, r"(?m)^env:")
@@ -196,10 +198,14 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn('python-version: ["3.10", "3.12", "3.13", "3.15"]', self.tests_workflow)
 
         guide = self.ci_mirror_guide
-        self.assertLess(guide.index("## GitHub.com reusable workflow"), guide.index("## Standalone manually pinned workflow fallback"))
+        reusable_start = guide.index("## GitHub.com reusable workflow")
+        fallback_start = guide.index("## Standalone manually pinned workflow fallback")
+        self.assertLess(reusable_start, fallback_start)
+        reusable_section = guide[reusable_start:fallback_start]
+        self.assertIn("permissions: {}", reusable_section)
         for required in (
             "mode: ${{ inputs.mode || 'publish' }}",
-            "# v4.0.71",
+            "@<40-char-release-commit-sha> # vX.Y.Z",
             "permissions:",
             "contents: write",
             "no top-level `concurrency:`",

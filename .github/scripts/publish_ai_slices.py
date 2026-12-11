@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unicodedata
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Callable, Mapping, MutableMapping, Sequence
 from urllib.parse import urlsplit
 
@@ -426,12 +426,14 @@ class Publisher:
             )
             log = _decode(result.stdout) + _decode(result.stderr)
             if result.returncode:
+                tail = log.strip()[-1200:]
                 if result.returncode == 3:
                     raise PublisherError(
                         "Riri refused publication (exit 3). If a manual audit banner exists on the default branch, "
                         "set inject_doc_banner: off or remove the manual banner before retrying."
+                        + (f"\n{tail}" if tail else "")
                     )
-                raise PublisherError(f"Riri exited with status {result.returncode}.\n{log[-1200:]}")
+                raise PublisherError(f"Riri exited with status {result.returncode}.\n{tail}")
             return log
 
     @staticmethod
@@ -453,8 +455,12 @@ class Publisher:
             raise PublisherError(f"Riri publication event is not valid JSON: {exc}") from exc
 
     def _parse_publication_event(self, log: str) -> tuple[dict[str, Any], list[str]]:
-        pattern = re.compile(r"^.*\[REPO\] RepoHandoffPublished: (\{.*\})$", re.MULTILINE)
-        matches = pattern.findall(log)
+        normalized_log = log.replace("\r\n", "\n").replace("\r", "\n")
+        pattern = re.compile(
+            r"^\[[^\]\r\n]+\] \[REPO\] RepoHandoffPublished: (\{.*\})$",
+            re.MULTILINE,
+        )
+        matches = pattern.findall(normalized_log)
         if len(matches) != 1:
             raise PublisherError("Expected exactly one anchored [REPO] RepoHandoffPublished event.")
         event = self._strict_json(matches[0])
@@ -609,7 +615,7 @@ class Publisher:
             mirror_source = mirror_trailers.get("Source-Base-HEAD", "")
             mirror_tool = mirror_trailers.get("Riri-Commit", "")
             mirror_config = mirror_trailers.get("Riri-Config-Hash", "")
-            if mirror_source == live_default_sha and source_sha != live_default_sha:
+            if live_default_sha and mirror_source == live_default_sha and source_sha != live_default_sha:
                 return PublishResult(mirror_sha, source_sha, tool_sha, "skipped_stale_run")
             if (
                 mirror_source == source_sha
