@@ -162,12 +162,30 @@ class PackagingAndDocsTests(unittest.TestCase):
 
     def test_reusable_workflow_contract_and_primary_caller_docs(self) -> None:
         workflow = self.reusable_workflow
-        for input_name in ("mode", "inject_doc_banner", "ignore_patterns"):
+        input_names = (
+            "mode", "inject_doc_banner", "ignore_patterns", "max_lines", "max_bytes",
+            "max_tokens", "threshold_lines", "threshold_bytes", "max_file_mb",
+        )
+        input_block = workflow.split("    inputs:\n", 1)[1].split("    outputs:", 1)[0]
+        declared_inputs = re.findall(r"(?m)^      ([a-z_]+):$", input_block)
+        self.assertEqual(declared_inputs, list(input_names))
+        for input_name in input_names:
             with self.subTest(input=input_name):
                 self.assertRegex(
-                    workflow,
+                    input_block,
                     rf"(?ms)^      {input_name}:\n(?:(?!^      [A-Za-z_]).)*?^        type: string$",
                 )
+        for input_name in input_names[3:]:
+            with self.subTest(default=input_name):
+                self.assertRegex(
+                    input_block,
+                    rf"(?ms)^      {input_name}:\n(?:(?!^      [A-Za-z_]).)*?^        default: \"\"$",
+                )
+        for forbidden in (
+            "map_hashes", "extensions", "encoding", "include_subfolders", "strategy",
+            "target_parts", "all_extensions", "context_lines",
+        ):
+            self.assertNotRegex(input_block, rf"(?m)^      {forbidden}:")
         self.assertIn("workflow_call:", workflow)
         self.assertIn("permissions: {}", workflow)
         self.assertIn("contents: write", workflow)
@@ -218,6 +236,18 @@ class PackagingAndDocsTests(unittest.TestCase):
             "GITHUB_TOKEN",
             "version-bump-after-merge.yml",
             "manually pinned snapshot",
+            "max_lines",
+            "max_bytes",
+            "max_tokens",
+            "threshold_lines",
+            "threshold_bytes",
+            "max_file_mb",
+            "MiB",
+            "10,485,760 bytes",
+            "one byte",
+            "--no-gitignore",
+            "--include-untracked",
+            "tests/",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, guide)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -39,6 +40,46 @@ CLI_FLAGS = [
 ]
 MAX_IGNORE_PATTERNS = 128
 MAX_IGNORE_PATTERN_CHARS = 512
+INTEGER_BUDGETS = (
+    ("max_lines", "INPUT_MAX_LINES", 50, 50000, 600, "--max-lines"),
+    ("max_bytes", "INPUT_MAX_BYTES", 4096, 10485760, 65536, "--max-bytes"),
+    ("max_tokens", "INPUT_MAX_TOKENS", 500, 500000, 9000, "--max-tokens"),
+    ("threshold_lines", "INPUT_THRESHOLD_LINES", 1, 50000, 300, "--threshold-lines"),
+    ("threshold_bytes", "INPUT_THRESHOLD_BYTES", 1024, 10485760, 32768, "--threshold-bytes"),
+)
+MAX_FILE_MB_ENV = "INPUT_MAX_FILE_MB"
+MAX_FILE_MB_FLAG = "--max-file-mb"
+DEFAULT_MAX_FILE_MB = "128"
+INTEGER_RE = re.compile(r"^[1-9][0-9]*$")
+MAX_FILE_MB_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,9})?$")
+FORBIDDEN_RIRI_FLAGS = frozenset(
+    {
+        "--no-gitignore",
+        "--include-untracked",
+        "--include-sensitive",
+        "--full-integrity",
+        "--no-pack-manifest",
+        "--force",
+        "--on-collision",
+        "--manual-repo-root",
+        "--recover-orphans",
+        "--parts",
+        "--all-extensions",
+        "--extensions",
+        "--encoding",
+        "--context-lines",
+        "--no-recursive",
+        "--no-root-pointer",
+        "--map-hashes",
+        "--purge-existing",
+        "--confirm-existing",
+        "--check-integrity",
+        "--create-gitignore",
+        "--output",
+        "--extended-output",
+        "--group-parts",
+    }
+)
 TRAILERS_FORMAT = (
     "%(trailers:only=true,unfold=true,separator=%x00,key_value_separator=%x1f)"
 )
@@ -54,6 +95,28 @@ class PublishResult:
     source_sha: str
     tool_sha: str
     action_taken: str
+
+
+@dataclass(frozen=True)
+class PublishConfig:
+    mode: str
+    banner: str
+    default_branch: str
+    source_sha: str
+    patterns: tuple[str, ...]
+    tool_sha: str
+    max_lines: int | None
+    max_bytes: int | None
+    max_tokens: int | None
+    threshold_lines: int | None
+    threshold_bytes: int | None
+    max_file_mb: str | None
+    resolved_max_lines: int
+    resolved_max_bytes: int
+    resolved_max_tokens: int
+    resolved_threshold_lines: int
+    resolved_threshold_bytes: int
+    resolved_max_file_mb: str
 
 
 def _decode(value: bytes | str | None) -> str:
@@ -143,18 +206,34 @@ def parse_ignore_patterns(raw: str, warn: Callable[[str], None] | None = None) -
     return patterns
 
 
-def config_hash(default_branch: str, inject_doc_banner: str, patterns: Sequence[str]) -> str:
+def config_hash(config: PublishConfig) -> str:
     payload = {
-        "v": 1,
+        "v": 2,
         "handoff_dir": HANDOFF_DIR,
         "target_branch": TARGET_BRANCH,
-        "default_branch": default_branch,
-        "inject_doc_banner": inject_doc_banner,
-        "ignore_patterns": sorted(set(patterns)),
+        "default_branch": config.default_branch,
+        "inject_doc_banner": config.banner,
+        "ignore_patterns": sorted(set(config.patterns)),
         "cli_flags": CLI_FLAGS,
+        "budgets": {
+            "max_lines": config.resolved_max_lines,
+            "max_bytes": config.resolved_max_bytes,
+            "max_tokens": config.resolved_max_tokens,
+            "threshold_lines": config.resolved_threshold_lines,
+            "threshold_bytes": config.resolved_threshold_bytes,
+            "max_file_mb": config.resolved_max_file_mb,
+        },
     }
     canonical = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _assert_safe_riri_argv(argv: Sequence[str]) -> None:
+    """Fail closed if the publisher ever constructs an unsafe Riri option."""
+    for argument in argv:
+        for flag in FORBIDDEN_RIRI_FLAGS:
+            if argument == flag or argument.startswith(flag + "="):
+                raise PublisherError(f"Publisher argv contains forbidden Riri flag {flag}.")
 
 
 class Publisher:
@@ -210,7 +289,7 @@ class Publisher:
             raise PublisherError(f"{label} must be a lowercase 40-character Git SHA.")
         return value
 
-    def _validate_inputs(self) -> tuple[str, str, str, str, list[str], str]:
+    def _validate_inputs(self) -> PublishConfig:
         mode = self.env.get("INPUT_MODE", "publish")
         if mode == "":
             raise PublisherError(
@@ -248,7 +327,67 @@ class Publisher:
         tool_sha = self._require_sha(self.env.get("WORKFLOW_SHA", ""), "job.workflow_sha")
         source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
         patterns = parse_ignore_patterns(self.env.get("INPUT_IGNORE_PATTERNS", "docs\nbackups"), self.output)
-        return mode, banner, default_branch, source_sha, patterns, tool_sha
+        optional: dict[str, int | str | None] = {}
+        resolved: dict[str, int | str] = {}
+        for name, env_name, minimum, maximum, default, _flag in INTEGER_BUDGETS:
+            raw = self.env.get(env_name, "")
+            if raw == "":
+                optional[name] = None
+                resolved[f"resolved_{name}"] = default
+                continue
+            if raw != raw.strip() or not INTEGER_RE.fullmatch(raw):
+                raise PublisherError(f"{env_name} must be a strict positive decimal integer.")
+            if len(raw) > len(str(maximum)):
+                raise PublisherError(f"{env_name} must be between {minimum} and {maximum} inclusive.")
+            value = int(raw)
+            if not minimum <= value <= maximum:
+                raise PublisherError(f"{env_name} must be between {minimum} and {maximum} inclusive.")
+            optional[name] = value
+            resolved[f"resolved_{name}"] = value
+
+        raw_max_file_mb = self.env.get(MAX_FILE_MB_ENV, "")
+        if raw_max_file_mb == "":
+            max_file_mb = None
+            resolved_max_file_mb = DEFAULT_MAX_FILE_MB
+        else:
+            if raw_max_file_mb != raw_max_file_mb.strip() or not MAX_FILE_MB_RE.fullmatch(raw_max_file_mb):
+                raise PublisherError(
+                    f"{MAX_FILE_MB_ENV} must be a plain decimal with at most 9 fractional digits."
+                )
+            try:
+                decimal_value = Decimal(raw_max_file_mb)
+            except InvalidOperation as exc:
+                raise PublisherError(f"{MAX_FILE_MB_ENV} must be a valid decimal value.") from exc
+            if not Decimal("0") < decimal_value <= Decimal("256"):
+                raise PublisherError(f"{MAX_FILE_MB_ENV} must be greater than 0 and at most 256 MiB.")
+            if int(float(decimal_value) * 1024 * 1024) < 1 or int(decimal_value * 1024 * 1024) < 1:
+                raise PublisherError(f"{MAX_FILE_MB_ENV} is too small to preserve the file-size guard.")
+            canonical = format(decimal_value.normalize(), "f")
+            if "." in canonical:
+                canonical = canonical.rstrip("0").rstrip(".")
+            max_file_mb = canonical
+            resolved_max_file_mb = canonical
+
+        return PublishConfig(
+            mode=mode,
+            banner=banner,
+            default_branch=default_branch,
+            source_sha=source_sha,
+            patterns=tuple(patterns),
+            tool_sha=tool_sha,
+            max_lines=optional["max_lines"],
+            max_bytes=optional["max_bytes"],
+            max_tokens=optional["max_tokens"],
+            threshold_lines=optional["threshold_lines"],
+            threshold_bytes=optional["threshold_bytes"],
+            max_file_mb=max_file_mb,
+            resolved_max_lines=resolved["resolved_max_lines"],
+            resolved_max_bytes=resolved["resolved_max_bytes"],
+            resolved_max_tokens=resolved["resolved_max_tokens"],
+            resolved_threshold_lines=resolved["resolved_threshold_lines"],
+            resolved_threshold_bytes=resolved["resolved_threshold_bytes"],
+            resolved_max_file_mb=resolved_max_file_mb,
+        )
 
     def _ls_remote(self, ref: str) -> str:
         result = self.remote_git("ls-remote", "origin", ref)
@@ -388,7 +527,7 @@ class Publisher:
             )
         return source_sha
 
-    def _run_riri(self, banner: str, patterns: Sequence[str]) -> str:
+    def _run_riri(self, config: PublishConfig) -> str:
         source = Path(self.env.get("RIRI_SOURCE", Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "riri"))
         source = source.resolve()
         if not source.is_dir():
@@ -413,9 +552,16 @@ class Publisher:
                 ".",
                 *CLI_FLAGS,
             ]
-            if banner != "off":
-                argv.extend(["--inject-doc-banner", banner, "--yes"])
-            argv.extend(f"--ignore={pattern}" for pattern in patterns)
+            if config.banner != "off":
+                argv.extend([f"--inject-doc-banner={config.banner}", "--yes"])
+            argv.extend(f"--ignore={pattern}" for pattern in config.patterns)
+            for name, _env_name, _minimum, _maximum, _default, flag in INTEGER_BUDGETS:
+                value = getattr(config, name)
+                if value is not None:
+                    argv.append(f"{flag}={value}")
+            if config.max_file_mb is not None:
+                argv.append(f"{MAX_FILE_MB_FLAG}={config.max_file_mb}")
+            _assert_safe_riri_argv(argv)
             result = self.runner(
                 argv,
                 cwd=str(self.root),
@@ -595,20 +741,17 @@ class Publisher:
         )
         return head
 
-    def publish(
-        self,
-        banner: str,
-        default_branch: str,
-        source_sha: str,
-        tool_sha: str,
-        patterns: Sequence[str],
-    ) -> PublishResult:
+    def publish(self, config: PublishConfig) -> PublishResult:
+        banner = config.banner
+        default_branch = config.default_branch
+        source_sha = config.source_sha
+        tool_sha = config.tool_sha
         self._require_sha(source_sha, "github.sha")
         source_sha = self._validate_publish_source(source_sha, default_branch)
         self._preflight_ignore(banner)
         live_default_sha = self._ls_remote(f"refs/heads/{default_branch}")
         mirror_sha = self._ls_remote(f"refs/heads/{TARGET_BRANCH}")
-        digest = config_hash(default_branch, banner, patterns)
+        digest = config_hash(config)
         mirror_trailers: dict[str, str] = {}
         if mirror_sha:
             mirror_trailers = self._fetch_and_validate_mirror(mirror_sha)
@@ -625,7 +768,7 @@ class Publisher:
             ):
                 return PublishResult(mirror_sha, source_sha, tool_sha, "skipped_up_to_date")
 
-        log = self._run_riri(banner, patterns)
+        log = self._run_riri(config)
         _event, approved = self._parse_publication_event(log)
         self._stage_and_verify(approved)
         published_sha = self._write_commit_and_push(source_sha, tool_sha, digest, mirror_sha)
@@ -649,10 +792,10 @@ class Publisher:
         return PublishResult(mirror_sha, source_sha, tool_sha, "deleted")
 
     def run(self) -> PublishResult:
-        mode, banner, default_branch, source_sha, patterns, tool_sha = self._validate_inputs()
-        if mode == "teardown":
-            return self.teardown(source_sha, tool_sha)
-        return self.publish(banner, default_branch, source_sha, tool_sha, patterns)
+        config = self._validate_inputs()
+        if config.mode == "teardown":
+            return self.teardown(config.source_sha, config.tool_sha)
+        return self.publish(config)
 
 
 def run_workflow(
