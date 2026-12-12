@@ -373,12 +373,13 @@ class BareRemotePublisherTests(unittest.TestCase):
             self.git("checkout", "-B", "legacy-mirror", "FETCH_HEAD", cwd=self.repo)
             self.git("commit", "--amend", "-F", str(message_path), cwd=self.repo)
             self.git("push", "--force", "origin", "HEAD:refs/heads/ai-slices", cwd=self.repo)
+            legacy_sha = self.git_text("rev-parse", "HEAD", cwd=self.repo)
         finally:
             message_path.unlink(missing_ok=True)
 
         upgraded = self.run_publish()
         self.assertEqual(upgraded.action_taken, "published")
-        self.assertNotEqual(upgraded.mirror_sha, first_v2.mirror_sha)
+        self.assertNotEqual(upgraded.mirror_sha, legacy_sha)
         stable = self.run_publish()
         self.assertEqual(stable.action_taken, "skipped_up_to_date")
 
