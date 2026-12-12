@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from riri_splitter import engine
+
 SCRIPT = ROOT / ".github/scripts/publish_ai_slices.py"
 SPEC = importlib.util.spec_from_file_location("publish_ai_slices", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -45,6 +50,8 @@ class BareRemotePublisherTests(unittest.TestCase):
         self.race_ref: str | None = None
         self.race_sha: str | None = None
         self.remote_calls: list[tuple[list[str], dict[str, str]]] = []
+        self.cli_argv: list[str] | None = None
+        self.cli_kwargs: dict[str, Any] | None = None
         self.source_sha = ""
 
         self.git("init", "--bare", "--initial-branch=main", str(self.bare), cwd=self.base)
@@ -113,6 +120,9 @@ class BareRemotePublisherTests(unittest.TestCase):
 
     def _fake_runner(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         cwd = Path(kwargs["cwd"])
+        if argv[:3] == [sys.executable, "-m", "riri_splitter.cli"]:
+            self.cli_argv = list(argv)
+            self.cli_kwargs = dict(kwargs)
         if argv[:2] == ["git", "ls-remote"] or argv[:2] == ["git", "fetch"] or argv[:2] == ["git", "push"]:
             self.remote_calls.append((list(argv), dict(kwargs["env"])))
         if argv[:3] == ["git", "ls-remote", "origin"] and self.remote_ls_error:
@@ -208,6 +218,11 @@ class BareRemotePublisherTests(unittest.TestCase):
         self.messages = []
         return publish_ai_slices.run_workflow(self.env, runner=self._fake_runner, output=self.messages.append)
 
+    def validated_config(self, **changes: str) -> publish_ai_slices.PublishConfig:
+        env = dict(self.env)
+        env.update(changes)
+        return publish_ai_slices.Publisher(env, "test-token-88", runner=self._fake_runner)._validate_inputs()
+
     def push_source_commit(self, path: str = "app.py", content: str = "print('two')\n") -> str:
         self.reset_to_source()
         (self.repo / path).write_text(content, encoding="utf-8")
@@ -241,6 +256,190 @@ class BareRemotePublisherTests(unittest.TestCase):
         self.assertIn("Source-Base-HEAD: " + self.source_sha, raw)
         self.assertIn("Riri-Mirror-Branch: true", raw)
         self.assertIn("::add-mask::" + base64.b64encode(b"x-access-token:test-token-88").decode(), "\n".join(self.messages))
+
+    def test_engine_budget_defaults_match_publisher_effective_defaults(self) -> None:
+        config = self.validated_config()
+        self.assertEqual(
+            (
+                config.resolved_max_lines,
+                config.resolved_max_bytes,
+                config.resolved_max_tokens,
+                config.resolved_threshold_lines,
+                config.resolved_threshold_bytes,
+                int(config.resolved_max_file_mb),
+            ),
+            (
+                engine.DEFAULT_MAX_LINES,
+                engine.DEFAULT_MAX_BYTES,
+                engine.DEFAULT_MAX_TOKENS,
+                engine.DEFAULT_THRESHOLD_LINES,
+                engine.DEFAULT_THRESHOLD_BYTES,
+                engine.DEFAULT_MAX_FILE_MB,
+            ),
+        )
+        payload = {
+            "v": 2,
+            "handoff_dir": "ai-code-slices",
+            "target_branch": "ai-slices",
+            "default_branch": "main",
+            "inject_doc_banner": "off",
+            "ignore_patterns": ["backups", "docs"],
+            "cli_flags": publish_ai_slices.CLI_FLAGS,
+            "budgets": {
+                "max_lines": 600,
+                "max_bytes": 65536,
+                "max_tokens": 9000,
+                "threshold_lines": 300,
+                "threshold_bytes": 32768,
+                "max_file_mb": "128",
+            },
+        }
+        canonical = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        expected_hash = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        self.assertEqual(publish_ai_slices.config_hash(config), expected_hash)
+
+    def test_omitted_budgets_keep_legacy_argv_and_hash_like_explicit_defaults(self) -> None:
+        omitted = self.validated_config()
+        explicit = self.validated_config(
+            INPUT_MAX_LINES="600",
+            INPUT_MAX_BYTES="65536",
+            INPUT_MAX_TOKENS="9000",
+            INPUT_THRESHOLD_LINES="300",
+            INPUT_THRESHOLD_BYTES="32768",
+            INPUT_MAX_FILE_MB="128.00",
+        )
+        self.assertEqual(publish_ai_slices.config_hash(omitted), publish_ai_slices.config_hash(explicit))
+        self.assertTrue(all(getattr(omitted, name) is None for name in (
+            "max_lines", "max_bytes", "max_tokens", "threshold_lines", "threshold_bytes", "max_file_mb"
+        )))
+        self.run_publish()
+        assert self.cli_argv is not None
+        self.assertFalse(any(arg.startswith((
+            "--max-lines=", "--max-bytes=", "--max-tokens=", "--threshold-lines=",
+            "--threshold-bytes=", "--max-file-mb="
+        )) for arg in self.cli_argv))
+        self.assertNotIn("--inject-doc-banner", self.cli_argv)
+        self.assertFalse(self.cli_kwargs["shell"])
+
+    def test_each_budget_changes_hash_and_republishes(self) -> None:
+        self.run_publish()
+        for env_name, value in (
+            ("INPUT_MAX_LINES", "601"),
+            ("INPUT_MAX_BYTES", "65537"),
+            ("INPUT_MAX_TOKENS", "9001"),
+            ("INPUT_THRESHOLD_LINES", "301"),
+            ("INPUT_THRESHOLD_BYTES", "32769"),
+            ("INPUT_MAX_FILE_MB", "128.5"),
+        ):
+            with self.subTest(input=env_name):
+                before = publish_ai_slices.config_hash(self.validated_config())
+                changed = self.validated_config(**{env_name: value})
+                self.assertNotEqual(before, publish_ai_slices.config_hash(changed))
+                result = self.run_publish(**{env_name: value})
+                self.assertEqual(result.action_taken, "published")
+
+    def test_max_file_decimal_canonicalization_skips_equivalent_republish(self) -> None:
+        first = self.run_publish(INPUT_MAX_FILE_MB="128")
+        second = self.run_publish(INPUT_MAX_FILE_MB="128.0")
+        self.assertEqual(second.action_taken, "skipped_up_to_date")
+        self.assertEqual(second.mirror_sha, first.mirror_sha)
+        self.assertEqual(
+            publish_ai_slices.config_hash(self.validated_config(INPUT_MAX_FILE_MB="128")),
+            publish_ai_slices.config_hash(self.validated_config(INPUT_MAX_FILE_MB="128.00")),
+        )
+
+    def test_v1_config_hash_is_republished_once_then_skipped(self) -> None:
+        first_v2 = self.run_publish()
+        legacy_payload = {
+            "v": 1,
+            "handoff_dir": publish_ai_slices.HANDOFF_DIR,
+            "target_branch": publish_ai_slices.TARGET_BRANCH,
+            "default_branch": "main",
+            "inject_doc_banner": "off",
+            "ignore_patterns": ["backups", "docs"],
+            "cli_flags": publish_ai_slices.CLI_FLAGS,
+        }
+        canonical = json.dumps(legacy_payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        legacy_hash = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        message = self.git_text(
+            "--git-dir", str(self.bare), "show", "-s", "--format=%B", first_v2.mirror_sha, cwd=self.base
+        )
+        message = re.sub(r"(?m)^Riri-Config-Hash: .*$", f"Riri-Config-Hash: {legacy_hash}", message)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", delete=False) as stream:
+            stream.write(message)
+            message_path = Path(stream.name)
+        try:
+            self.git("fetch", "origin", "refs/heads/ai-slices", cwd=self.repo)
+            self.git("checkout", "-B", "legacy-mirror", "FETCH_HEAD", cwd=self.repo)
+            self.git("commit", "--amend", "-F", str(message_path), cwd=self.repo)
+            self.git("push", "--force", "origin", "HEAD:refs/heads/ai-slices", cwd=self.repo)
+            legacy_sha = self.git_text("rev-parse", "HEAD", cwd=self.repo)
+        finally:
+            message_path.unlink(missing_ok=True)
+
+        upgraded = self.run_publish()
+        self.assertEqual(upgraded.action_taken, "published")
+        self.assertNotEqual(upgraded.mirror_sha, legacy_sha)
+        stable = self.run_publish()
+        self.assertEqual(stable.action_taken, "skipped_up_to_date")
+
+    def test_budget_validation_boundaries_and_adversarial_values(self) -> None:
+        integer_cases = (
+            ("INPUT_MAX_LINES", "50", "50000", "49", "50001"),
+            ("INPUT_MAX_BYTES", "4096", "10485760", "4095", "10485761"),
+            ("INPUT_MAX_TOKENS", "500", "500000", "499", "500001"),
+            ("INPUT_THRESHOLD_LINES", "1", "50000", "0", "50001"),
+            ("INPUT_THRESHOLD_BYTES", "1024", "10485760", "1023", "10485761"),
+        )
+        for env_name, minimum, maximum, below, above in integer_cases:
+            with self.subTest(input=env_name):
+                self.validated_config(**{env_name: minimum})
+                self.validated_config(**{env_name: maximum})
+                for invalid in (below, above, "   ", "\t", " 600 ", "+600", "-1", "0600", "600.5", "1e3", "0x258", "1_000"):
+                    with self.subTest(value=invalid):
+                        with self.assertRaises(publish_ai_slices.PublisherError):
+                            self.validated_config(**{env_name: invalid})
+        with self.assertRaises(publish_ai_slices.PublisherError):
+            self.validated_config(INPUT_MAX_LINES="9" * 5000)
+
+        self.assertEqual(self.validated_config(INPUT_MAX_FILE_MB="0.000001").max_file_mb, "0.000001")
+        self.assertEqual(self.validated_config(INPUT_MAX_FILE_MB="256").max_file_mb, "256")
+        self.assertEqual(self.validated_config(INPUT_MAX_FILE_MB="128.50").max_file_mb, "128.5")
+        for invalid in (
+            "0", "0.0", "0.0000001", "256.01", "1e-7", "1e2", "+128", "-1",
+            "0128", ".5", "128.", "NaN", "Infinity", "   ", " 128 ",
+        ):
+            with self.subTest(max_file_mb=invalid):
+                with self.assertRaises(publish_ai_slices.PublisherError):
+                    self.validated_config(INPUT_MAX_FILE_MB=invalid)
+
+    def test_cli_uses_flag_equals_values_and_forbidden_flags_are_rejected(self) -> None:
+        self.run_publish(
+            INPUT_INJECT_DOC_BANNER="both",
+            INPUT_MAX_LINES="601",
+            INPUT_MAX_BYTES="65537",
+            INPUT_MAX_TOKENS="9001",
+            INPUT_THRESHOLD_LINES="301",
+            INPUT_THRESHOLD_BYTES="32769",
+            INPUT_MAX_FILE_MB="128.50",
+        )
+        assert self.cli_argv is not None
+        self.assertIn("--inject-doc-banner=both", self.cli_argv)
+        self.assertIn("--max-lines=601", self.cli_argv)
+        self.assertIn("--max-bytes=65537", self.cli_argv)
+        self.assertIn("--max-tokens=9001", self.cli_argv)
+        self.assertIn("--threshold-lines=301", self.cli_argv)
+        self.assertIn("--threshold-bytes=32769", self.cli_argv)
+        self.assertIn("--max-file-mb=128.5", self.cli_argv)
+        self.assertIn("--yes", self.cli_argv)
+        self.assertFalse(any(arg in publish_ai_slices.FORBIDDEN_RIRI_FLAGS or any(
+            arg.startswith(flag + "=") for flag in publish_ai_slices.FORBIDDEN_RIRI_FLAGS
+        ) for arg in self.cli_argv))
+        for flag in sorted(publish_ai_slices.FORBIDDEN_RIRI_FLAGS):
+            for argument in (flag, flag + "=value"):
+                with self.subTest(argument=argument):
+                    with self.assertRaises(publish_ai_slices.PublisherError):
+                        publish_ai_slices._assert_safe_riri_argv(["riri", argument])
 
     def test_owned_republish_idempotent_skip_and_config_change(self) -> None:
         first = self.run_publish()

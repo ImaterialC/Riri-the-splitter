@@ -20,6 +20,36 @@ on:
         default: |-
           docs
           backups
+      max_lines:
+        description: Optional maximum line budget per part.
+        required: false
+        type: string
+        default: ""
+      max_bytes:
+        description: Optional maximum encoded-byte budget per part.
+        required: false
+        type: string
+        default: ""
+      max_tokens:
+        description: Optional maximum estimated-token budget per part.
+        required: false
+        type: string
+        default: ""
+      threshold_lines:
+        description: Optional minimum line threshold before splitting.
+        required: false
+        type: string
+        default: ""
+      threshold_bytes:
+        description: Optional minimum byte threshold before splitting.
+        required: false
+        type: string
+        default: ""
+      max_file_mb:
+        description: Optional maximum input file size in MiB; must stay above zero.
+        required: false
+        type: string
+        default: ""
     outputs:
       mirror_sha:
         description: Resulting or observed ai-slices commit SHA.
@@ -92,6 +122,12 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_INJECT_DOC_BANNER: ${{ inputs.inject_doc_banner }}
           INPUT_IGNORE_PATTERNS: ${{ inputs.ignore_patterns }}
+          INPUT_MAX_LINES: ${{ inputs.max_lines }}
+          INPUT_MAX_BYTES: ${{ inputs.max_bytes }}
+          INPUT_MAX_TOKENS: ${{ inputs.max_tokens }}
+          INPUT_THRESHOLD_LINES: ${{ inputs.threshold_lines }}
+          INPUT_THRESHOLD_BYTES: ${{ inputs.threshold_bytes }}
+          INPUT_MAX_FILE_MB: ${{ inputs.max_file_mb }}
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}

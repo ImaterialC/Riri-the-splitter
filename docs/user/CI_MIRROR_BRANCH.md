@@ -41,6 +41,16 @@ jobs:
 
 The caller must run only for trusted pushes or manual dispatches from its default branch. Explicit caller restrictions: no top-level `concurrency:` (the reusable workflow serializes the mirror itself), no `secrets: inherit`, and no `pull_request_target`. Keep top-level `permissions: {}` and limit the caller job permission to `contents: write`.
 
+### Optional safe split budgets
+
+The reusable workflow accepts six optional string inputs: `max_lines` (50–50,000 lines; engine default 600), `max_bytes` (4,096–10,485,760 bytes; default 65,536 bytes), `max_tokens` (500–500,000 estimated tokens; default 9,000), `threshold_lines` (1–50,000 lines; default 300), `threshold_bytes` (1,024–10,485,760 bytes; default 32,768 bytes), and `max_file_mb` (greater than 0 through 256 MiB; default 128 MiB). The byte budgets use bytes, while `max_file_mb` uses MiB (1 MiB = 1,048,576 bytes).
+
+Leave a budget input empty or omit it to use the engine default. The publisher omits that CLI flag, preserving the v4.0.72 invocation for callers that set only the original three inputs. Integer inputs accept only strict positive decimal integers within the listed bounds. `max_file_mb` accepts a plain decimal with up to nine fractional digits and rejects values that would truncate the engine's effective file-size guard below one byte.
+
+The publisher locks unsafe options off. Do not pass `--no-gitignore`, `--include-untracked`, `--include-sensitive`, `--full-integrity`, `--no-pack-manifest`, `--force`, `--on-collision`, `--manual-repo-root`, `--recover-orphans`, `--parts`, `--all-extensions`, `--extensions`, `--encoding`, `--context-lines`, `--no-recursive`, `--no-root-pointer`, `--map-hashes`, `--purge-existing`, `--confirm-existing`, `--check-integrity`, `--create-gitignore`, `--output`, `--extended-output`, or `--group-parts`; the reusable workflow rejects any attempt to construct them.
+
+The default `ignore_patterns` excludes `docs` and `backups`; it does not exclude `tests/`, so tests stay included in the generated map unless the caller explicitly adds that pattern.
+
 To remove the mirror, manually dispatch the caller from the default branch with `mode: teardown`, then disable or remove the caller workflow. Repository rulesets must permit the workflow token to force-push and delete `ai-slices`; otherwise publishing or teardown fails closed. Keep the `ImaterialC/Riri-the-splitter` repository publicly fetchable so the reusable workflow can fetch the pinned Riri source without caller credentials. Configure Dependabot's `github-actions` ecosystem for the workflow file, review updates, and pin the peeled full commit SHA (with the `vX.Y.Z` version comment) when accepting tag updates.
 
 GitHub's `GITHUB_TOKEN` bot pushes do not start other workflow runs. If your source repository relies on a subsequent bot workflow (for example, `version-bump-after-merge.yml`), account for that behavior separately.
