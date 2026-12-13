@@ -1,0 +1,26 @@
+name: Publish AI Code Slices Mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish or remove the owned ai-slices mirror
+        type: choice
+        options: [publish, teardown]
+        default: publish
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@97549811df0987dc9c6c6df9344dcd8d604e1d53 # v4.0.73
+    with:
+      mode: ${{ inputs.mode || 'publish' }}
+      inject_doc_banner: both
+      ignore_patterns: |-
+        docs
+        backups
