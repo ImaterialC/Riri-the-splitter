@@ -30,6 +30,8 @@ HANDOFF_DIR = "ai-code-slices"
 ALLOWED_DOCS = frozenset({"README.md", "AGENTS.md"})
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+PR_NUMBER_RE = re.compile(r"^[1-9][0-9]{0,8}$")
+PR_BRANCH_RE = re.compile(r"^pr[1-9][0-9]{0,8}-ai-slices$")
 VALID_MODES = frozenset({"publish", "teardown"})
 VALID_BANNERS = frozenset({"both", "readme", "agents", "off"})
 CLI_FLAGS = [
@@ -89,12 +91,29 @@ class PublisherError(RuntimeError):
     """A fail-closed workflow refusal or failed Git/Riri operation."""
 
 
+def parse_pr_number(value: str, label: str = "PR number") -> int:
+    """Parse a positive, canonical PR number of at most nine digits."""
+    if not PR_NUMBER_RE.fullmatch(value):
+        raise PublisherError(f"{label} must match ^[1-9][0-9]{0,8}$.")
+    return int(value)
+
+
+def mirror_branch_for_pr(pr_number: int | None) -> str:
+    """Return the mirror ref for the default branch or one PR."""
+    if pr_number is None:
+        return TARGET_BRANCH
+    if isinstance(pr_number, bool) or not 1 <= pr_number <= 999_999_999:
+        raise PublisherError("PR number must be between 1 and 999999999.")
+    return f"pr{pr_number}-ai-slices"
+
+
 @dataclass(frozen=True)
 class PublishResult:
     mirror_sha: str
     source_sha: str
     tool_sha: str
     action_taken: str
+    target_branch: str = TARGET_BRANCH
 
 
 @dataclass(frozen=True)
@@ -103,6 +122,10 @@ class PublishConfig:
     banner: str
     default_branch: str
     source_sha: str
+    target_branch: str
+    pr_number: int | None
+    live_source_ref: str
+    checkout_branch: str
     patterns: tuple[str, ...]
     tool_sha: str
     max_lines: int | None
@@ -210,7 +233,7 @@ def config_hash(config: PublishConfig) -> str:
     payload = {
         "v": 2,
         "handoff_dir": HANDOFF_DIR,
-        "target_branch": TARGET_BRANCH,
+        "target_branch": config.target_branch,
         "default_branch": config.default_branch,
         "inject_doc_banner": config.banner,
         "ignore_patterns": sorted(set(config.patterns)),
@@ -315,17 +338,88 @@ class Publisher:
         event_name = self.env.get("GITHUB_EVENT_NAME", "")
         ref = self.env.get("GITHUB_REF", "")
         expected_ref = f"refs/heads/{default_branch}"
-        if event_name not in {"push", "workflow_dispatch"}:
+        raw_input_pr = self.env.get("INPUT_PR_NUMBER", "")
+        if raw_input_pr:
+            input_pr_number = parse_pr_number(raw_input_pr, "INPUT_PR_NUMBER")
+        else:
+            input_pr_number = None
+
+        target_branch = TARGET_BRANCH
+        pr_number: int | None = None
+        live_source_ref = expected_ref
+        checkout_branch = default_branch
+        source_sha: str
+
+        if event_name == "push":
+            if ref != expected_ref:
+                raise PublisherError(
+                    f"Refusing non-default branch ref {ref!r}; expected {expected_ref!r}."
+                )
+            if mode != "publish":
+                raise PublisherError("mode: teardown is allowed only for workflow_dispatch.")
+            if input_pr_number is not None:
+                raise PublisherError("INPUT_PR_NUMBER is not allowed on push events.")
+            source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+        elif event_name == "workflow_dispatch":
+            if ref != expected_ref:
+                raise PublisherError(
+                    f"Refusing non-default branch ref {ref!r}; expected {expected_ref!r}."
+                )
+            if input_pr_number is None:
+                source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+            else:
+                if mode != "teardown":
+                    raise PublisherError(
+                        "workflow_dispatch with INPUT_PR_NUMBER is allowed only with mode: teardown."
+                    )
+                pr_number = input_pr_number
+                target_branch = mirror_branch_for_pr(pr_number)
+                live_source_ref = f"refs/pull/{pr_number}/head"
+                checkout_branch = f"riri-pr-source-{pr_number}"
+                source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+        elif event_name == "pull_request":
+            if input_pr_number is not None:
+                raise PublisherError("INPUT_PR_NUMBER must be empty for pull_request events.")
+            action = self.env.get("PR_ACTION", "")
+            if action not in {"opened", "synchronize", "reopened", "closed"}:
+                raise PublisherError(f"Refusing unsupported pull_request action: {action or '(empty)'}.")
+            repository = self.env.get("GITHUB_REPOSITORY", "")
+            head_repository = self.env.get("PR_HEAD_REPO", "")
+            if not REPOSITORY_RE.fullmatch(repository) or head_repository != repository:
+                raise PublisherError("Refusing pull_request from a fork or missing repository metadata.")
+            pr_number = parse_pr_number(self.env.get("PR_NUMBER", ""), "PR_NUMBER")
+            accepted_refs = {
+                f"refs/pull/{pr_number}/merge",
+                f"refs/pull/{pr_number}/head",
+            }
+            if ref not in accepted_refs:
+                raise PublisherError("GITHUB_REF does not match the validated pull request number.")
+            head_ref = self.env.get("PR_HEAD_REF", "")
+            if (
+                head_ref == TARGET_BRANCH
+                or PR_BRANCH_RE.fullmatch(head_ref)
+                or head_ref.endswith("-ai-slices")
+            ):
+                raise PublisherError("Refusing recursive PR mirror source branch.")
+            source_sha = self._require_sha(
+                self.env.get("PR_HEAD_SHA", ""), "pull_request.head.sha"
+            )
+            target_branch = mirror_branch_for_pr(pr_number)
+            live_source_ref = f"refs/pull/{pr_number}/head"
+            checkout_branch = f"riri-pr-source-{pr_number}"
+            if action == "closed":
+                mode = "teardown"
+            elif mode == "teardown":
+                raise PublisherError("pull_request teardown is allowed only for the closed action.")
+            else:
+                mode = "publish"
+        else:
             raise PublisherError(f"Refusing unsupported event: {event_name or '(empty)'}.")
-        if ref != expected_ref:
-            raise PublisherError(f"Refusing non-default branch ref {ref!r}; expected {expected_ref!r}.")
-        if mode == "teardown" and event_name != "workflow_dispatch":
-            raise PublisherError("teardown is allowed only for workflow_dispatch on the default branch.")
+
         workflow_repo = self.env.get("WORKFLOW_REPOSITORY", "")
         if not REPOSITORY_RE.fullmatch(workflow_repo):
             raise PublisherError("job.workflow_repository is missing or malformed.")
         tool_sha = self._require_sha(self.env.get("WORKFLOW_SHA", ""), "job.workflow_sha")
-        source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
         patterns = parse_ignore_patterns(self.env.get("INPUT_IGNORE_PATTERNS", "docs\nbackups"), self.output)
         optional: dict[str, int | str | None] = {}
         resolved: dict[str, int | str] = {}
@@ -373,6 +467,10 @@ class Publisher:
             banner=banner,
             default_branch=default_branch,
             source_sha=source_sha,
+            target_branch=target_branch,
+            pr_number=pr_number,
+            live_source_ref=live_source_ref,
+            checkout_branch=checkout_branch,
             patterns=tuple(patterns),
             tool_sha=tool_sha,
             max_lines=optional["max_lines"],
@@ -401,14 +499,16 @@ class Publisher:
             raise PublisherError(f"Malformed ls-remote response for {ref}.")
         return parts[0]
 
-    def _fetch_mirror(self, expected_sha: str) -> None:
+    def _fetch_mirror(self, target_branch: str, expected_sha: str) -> None:
         self.remote_git(
             "fetch",
             "--depth=1",
             "origin",
-            f"refs/heads/{TARGET_BRANCH}:refs/remotes/origin/{TARGET_BRANCH}",
+            f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
         )
-        fetched = _decode(self.git("rev-parse", f"refs/remotes/origin/{TARGET_BRANCH}").stdout).strip()
+        fetched = _decode(
+            self.git("rev-parse", f"refs/remotes/origin/{target_branch}").stdout
+        ).strip()
         if fetched != expected_sha:
             raise PublisherError("The mirror moved during fetch; refusing to use a mismatched snapshot.")
 
@@ -460,7 +560,7 @@ class Publisher:
             seen_keys.add(normalized_key)
             trailers[key] = value
         if trailers.get("Riri-Mirror-Branch") != "true":
-            raise PublisherError("Refusing to overwrite/delete ai-slices without Riri-Mirror-Branch: true ownership trailer.")
+            raise PublisherError("Refusing to overwrite/delete a mirror without Riri-Mirror-Branch: true ownership trailer.")
         return trailers
 
     def _single_parent_is(self, commit_sha: str, source_sha: str) -> bool:
@@ -468,9 +568,42 @@ class Publisher:
         parents = [line[7:] for line in raw.splitlines() if line.startswith("parent ")]
         return parents == [source_sha]
 
-    def _fetch_and_validate_mirror(self, mirror_sha: str) -> dict[str, str]:
-        self._fetch_mirror(mirror_sha)
-        return self._trailers(mirror_sha)
+    def _fetch_and_validate_mirror(
+        self,
+        mirror_sha: str,
+        target_branch: str,
+        expected_pr_number: int | None,
+    ) -> dict[str, str]:
+        self._fetch_mirror(target_branch, mirror_sha)
+        trailers = self._trailers(mirror_sha)
+        pr_trailers = [
+            (key, value) for key, value in trailers.items()
+            if key.casefold() == "riri-mirror-pr"
+        ]
+        if expected_pr_number is None and pr_trailers:
+            raise PublisherError(
+                "Refusing an ai-slices mirror carrying a PR-scoped Riri-Mirror-PR trailer."
+            )
+        if expected_pr_number is not None and pr_trailers != [
+            ("Riri-Mirror-PR", str(expected_pr_number))
+        ]:
+            raise PublisherError(
+                f"Refusing {target_branch}: expected exactly Riri-Mirror-PR: {expected_pr_number}."
+            )
+        expected_keys = {
+            "Source-Base-HEAD",
+            "Riri-Commit",
+            "Riri-Config-Hash",
+            "Riri-Mirror-Branch",
+        }
+        if expected_pr_number is not None:
+            expected_keys.add("Riri-Mirror-PR")
+        if set(trailers) != expected_keys:
+            raise PublisherError(
+                f"Refusing {target_branch}: ownership trailer keys do not match "
+                f"the expected scope ({sorted(expected_keys)!r})."
+            )
+        return trailers
 
     def _preflight_ignore(self, banner: str) -> None:
         targets = [
@@ -508,14 +641,14 @@ class Publisher:
             return False
         return stat.S_ISREG(mode)
 
-    def _validate_publish_source(self, source_sha: str, default_branch: str) -> str:
+    def _validate_publish_source(self, source_sha: str, checkout_branch: str) -> str:
         head = _decode(self.git("rev-parse", "HEAD").stdout).strip()
         if head != source_sha:
             raise PublisherError("Checked-out HEAD does not match github.sha; refusing to publish.")
         status = _decode(self.git("status", "--porcelain").stdout)
         if status:
             raise PublisherError("Expected a clean caller worktree before generation.")
-        self.git("checkout", "-B", default_branch, source_sha)
+        self.git("checkout", "-B", checkout_branch, source_sha)
         source_sha = _decode(self.git("rev-parse", "HEAD").stdout).strip()
         status = _decode(self.git("status", "--porcelain").stdout)
         if status:
@@ -667,8 +800,11 @@ class Publisher:
                 raise PublisherError("Riri event points to a missing AI_CODE_SLICES.md.") from exc
         return event, list(dict.fromkeys(approved))
 
-    def _stage_and_verify(self, approved: Sequence[str]) -> None:
-        self.git("switch", "-C", TARGET_BRANCH, _decode(self.git("rev-parse", "HEAD").stdout).strip())
+    def _stage_and_verify(self, approved: Sequence[str], target_branch: str) -> None:
+        self.git(
+            "switch", "-C", target_branch,
+            _decode(self.git("rev-parse", "HEAD").stdout).strip()
+        )
         self.git("add", "-A", "--", *approved)
         raw_paths = self.git("diff", "--cached", "--name-only", "-z").stdout
         staged = {item.decode("utf-8", errors="strict") for item in raw_paths.split(b"\x00") if item}
@@ -702,15 +838,27 @@ class Publisher:
             )
 
     def _write_commit_and_push(
-        self, source_sha: str, tool_sha: str, digest: str, expected_mirror_sha: str
+        self,
+        config: PublishConfig,
+        source_sha: str,
+        tool_sha: str,
+        digest: str,
+        expected_mirror_sha: str,
     ) -> str:
-        message = (
-            f"chore(ai-slices): publish Riri AI code slices for {source_sha[:12]}\n\n"
+        subject = (
+            f"chore({config.target_branch}): publish Riri AI code slices for {source_sha[:12]}"
+            if config.pr_number is not None
+            else f"chore(ai-slices): publish Riri AI code slices for {source_sha[:12]}"
+        )
+        trailers = (
             f"Source-Base-HEAD: {source_sha}\n"
             f"Riri-Commit: {tool_sha}\n"
             f"Riri-Config-Hash: {digest}\n"
             "Riri-Mirror-Branch: true\n"
         )
+        if config.pr_number is not None:
+            trailers += f"Riri-Mirror-PR: {config.pr_number}\n"
+        message = f"{subject}\n\n{trailers}"
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", newline="\n", prefix="riri-mirror-", suffix=".txt", delete=False
         ) as stream:
@@ -731,70 +879,86 @@ class Publisher:
             raise PublisherError("Mirror commit is not a single child of source_sha.")
         if _decode(self.git("status", "--porcelain").stdout):
             raise PublisherError("Worktree is not clean after creating the mirror commit.")
-        lease = f"refs/heads/{TARGET_BRANCH}:{expected_mirror_sha}"
+        target_ref = f"refs/heads/{config.target_branch}"
+        lease = f"{target_ref}:{expected_mirror_sha}"
         self.remote_git(
             "push",
             f"--force-with-lease={lease}",
             "origin",
             "--",
-            f"HEAD:refs/heads/{TARGET_BRANCH}",
+            f"HEAD:{target_ref}",
         )
         return head
 
     def publish(self, config: PublishConfig) -> PublishResult:
         banner = config.banner
-        default_branch = config.default_branch
         source_sha = config.source_sha
         tool_sha = config.tool_sha
-        self._require_sha(source_sha, "github.sha")
-        source_sha = self._validate_publish_source(source_sha, default_branch)
+        self._require_sha(source_sha, "source SHA")
+        source_sha = self._validate_publish_source(source_sha, config.checkout_branch)
         self._preflight_ignore(banner)
-        live_default_sha = self._ls_remote(f"refs/heads/{default_branch}")
-        mirror_sha = self._ls_remote(f"refs/heads/{TARGET_BRANCH}")
+        live_source_sha = self._ls_remote(config.live_source_ref)
+        mirror_ref = f"refs/heads/{config.target_branch}"
+        mirror_sha = self._ls_remote(mirror_ref)
         digest = config_hash(config)
-        mirror_trailers: dict[str, str] = {}
         if mirror_sha:
-            mirror_trailers = self._fetch_and_validate_mirror(mirror_sha)
+            mirror_trailers = self._fetch_and_validate_mirror(
+                mirror_sha, config.target_branch, config.pr_number
+            )
             mirror_source = mirror_trailers.get("Source-Base-HEAD", "")
             mirror_tool = mirror_trailers.get("Riri-Commit", "")
             mirror_config = mirror_trailers.get("Riri-Config-Hash", "")
-            if live_default_sha and mirror_source == live_default_sha and source_sha != live_default_sha:
-                return PublishResult(mirror_sha, source_sha, tool_sha, "skipped_stale_run")
+            if live_source_sha and mirror_source == live_source_sha and source_sha != live_source_sha:
+                return PublishResult(
+                    mirror_sha, source_sha, tool_sha, "skipped_stale_run", config.target_branch
+                )
             if (
                 mirror_source == source_sha
                 and mirror_tool == tool_sha
                 and mirror_config == digest
                 and self._single_parent_is(mirror_sha, source_sha)
             ):
-                return PublishResult(mirror_sha, source_sha, tool_sha, "skipped_up_to_date")
+                return PublishResult(
+                    mirror_sha, source_sha, tool_sha, "skipped_up_to_date", config.target_branch
+                )
 
         log = self._run_riri(config)
         _event, approved = self._parse_publication_event(log)
-        self._stage_and_verify(approved)
-        published_sha = self._write_commit_and_push(source_sha, tool_sha, digest, mirror_sha)
-        return PublishResult(published_sha, source_sha, tool_sha, "published")
+        self._stage_and_verify(approved, config.target_branch)
+        published_sha = self._write_commit_and_push(
+            config, source_sha, tool_sha, digest, mirror_sha
+        )
+        return PublishResult(
+            published_sha, source_sha, tool_sha, "published", config.target_branch
+        )
 
-    def teardown(self, source_sha: str, tool_sha: str) -> PublishResult:
-        mirror_sha = self._ls_remote(f"refs/heads/{TARGET_BRANCH}")
+    def teardown(self, config: PublishConfig) -> PublishResult:
+        source_sha = config.source_sha
+        tool_sha = config.tool_sha
+        target_ref = f"refs/heads/{config.target_branch}"
+        mirror_sha = self._ls_remote(target_ref)
         if not mirror_sha:
-            return PublishResult("", source_sha, tool_sha, "already_absent")
-        trailers = self._fetch_and_validate_mirror(mirror_sha)
-        # Parse the complete trailer block and require exactly one ownership marker.
-        if sum(key == "Riri-Mirror-Branch" for key in trailers) != 1:
-            raise PublisherError("Mirror ownership trailer is not unique.")
+            return PublishResult(
+                "", source_sha, tool_sha, "already_absent", config.target_branch
+            )
+        self._fetch_and_validate_mirror(
+            mirror_sha, config.target_branch, config.pr_number
+        )
         self.remote_git(
             "push",
-            f"--force-with-lease=refs/heads/{TARGET_BRANCH}:{mirror_sha}",
+            f"--force-with-lease={target_ref}:{mirror_sha}",
             "origin",
             "--",
-            f":refs/heads/{TARGET_BRANCH}",
+            f":{target_ref}",
         )
-        return PublishResult(mirror_sha, source_sha, tool_sha, "deleted")
+        return PublishResult(
+            mirror_sha, source_sha, tool_sha, "deleted", config.target_branch
+        )
 
     def run(self) -> PublishResult:
         config = self._validate_inputs()
         if config.mode == "teardown":
-            return self.teardown(config.source_sha, config.tool_sha)
+            return self.teardown(config)
         return self.publish(config)
 
 
@@ -822,6 +986,7 @@ def write_github_outputs(result: PublishResult, output_path: str) -> None:
         "source_sha": result.source_sha,
         "tool_sha": result.tool_sha,
         "action_taken": result.action_taken,
+        "target_branch": result.target_branch,
     }
     with open(output_path, "a", encoding="utf-8", newline="\n") as stream:
         for key, value in values.items():
