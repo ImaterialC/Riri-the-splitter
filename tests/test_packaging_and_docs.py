@@ -164,7 +164,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         workflow = self.reusable_workflow
         input_names = (
             "mode", "inject_doc_banner", "ignore_patterns", "max_lines", "max_bytes",
-            "max_tokens", "threshold_lines", "threshold_bytes", "max_file_mb",
+            "max_tokens", "threshold_lines", "threshold_bytes", "max_file_mb", "pr_number",
         )
         input_block = workflow.split("    inputs:\n", 1)[1].split("    outputs:", 1)[0]
         declared_inputs = re.findall(r"(?m)^      ([a-z_]+):$", input_block)
@@ -195,11 +195,19 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("job.workflow_repository", workflow)
         self.assertIn("job.workflow_sha", workflow)
         self.assertIn('rm -rf "$riri"', workflow)
-        self.assertIn("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')", workflow)
+        self.assertIn("github.event_name == 'push'", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch'", workflow)
+        self.assertIn("github.event_name == 'pull_request'", workflow)
         self.assertIn("inputs.mode != 'teardown'", workflow)
+        self.assertIn("inputs.pr_number == ''", workflow)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
+        self.assertIn("github.event.pull_request.head.ref", workflow)
+        self.assertIn("riri-ai-slices-{0}-pr{1}-ai-slices", workflow)
+        self.assertIn("github.event.pull_request.head.sha", workflow)
+        self.assertIn("github.event.action == 'closed'", workflow)
         self.assertIn("github.event.repository.default_branch", workflow)
         self.assertIn('TARGET_BRANCH = "ai-slices"', self.orchestrator)
-        for output_name in ("mirror_sha", "source_sha", "tool_sha", "action_taken"):
+        for output_name in ("mirror_sha", "source_sha", "tool_sha", "action_taken", "target_branch"):
             with self.subTest(output=output_name):
                 self.assertIn(f"      {output_name}:", workflow)
         self.assertIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", workflow)
@@ -208,6 +216,13 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertNotIn("secrets: inherit", workflow)
         self.assertNotIn("pull_request_target", workflow)
         self.assertNotRegex(workflow, r"(?m)^env:")
+        self.assertEqual(len(declared_inputs), 10)
+        run_blocks = re.findall(r"(?ms)^        run:.*?(?=^      - name:|\Z)", workflow)
+        for run_block in run_blocks:
+            self.assertNotRegex(run_block, r"\$\{\{\s*inputs\.")
+        self.assertIn("      pr_number:\n        description: Optional PR number for manual teardown of pr<N>-ai-slices (empty targets ai-slices).\n        required: false\n        type: string\n        default: \"\"", input_block)
+        self.assertIn("      target_branch:", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
         self.assertNotRegex(workflow, r"\$\{\{\s*inputs\.[^}]+\}\}.*run:")
         self.assertNotIn("${{ github.workflow }}", workflow)
         self.assertIn(".github/scripts/publish_ai_slices.py", workflow)
@@ -220,6 +235,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         fallback_start = guide.index("## Standalone manually pinned workflow fallback")
         self.assertLess(reusable_start, fallback_start)
         reusable_section = guide[reusable_start:fallback_start]
+        self.assertIn("pr_number: ${{ inputs.pr_number", reusable_section)
         self.assertIn("permissions: {}", reusable_section)
         for required in (
             "mode: ${{ inputs.mode || 'publish' }}",
@@ -248,6 +264,12 @@ class PackagingAndDocsTests(unittest.TestCase):
             "--no-gitignore",
             "--include-untracked",
             "tests/",
+            "### Optional PR mirror branches (pr<N>-ai-slices)",
+            "types: [opened, synchronize, reopened, closed]",
+            "blob/pr<N>-ai-slices/ai-code-slices/00_MAP.md",
+            "same-repository pull requests",
+            "Fork PRs",
+            "automatically tears down",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, guide)

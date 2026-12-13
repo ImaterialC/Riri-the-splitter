@@ -41,6 +41,45 @@ jobs:
 
 The caller must run only for trusted pushes or manual dispatches from its default branch. Explicit caller restrictions: no top-level `concurrency:` (the reusable workflow serializes the mirror itself), no `secrets: inherit`, and no `pull_request_target`. Keep top-level `permissions: {}` and limit the caller job permission to `contents: write`.
 
+### Optional PR mirror branches (pr<N>-ai-slices)
+
+PR mirrors are opt-in. Add the `pull_request` trigger to the caller to publish a separate mirror for same-repository pull requests and tear it down automatically when the PR is closed or merged:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish or tear down the selected mirror
+        type: choice
+        options: [publish, teardown]
+        default: publish
+      pr_number:
+        description: PR number for manual PR-mirror teardown (leave empty for ai-slices)
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@<40-char-release-commit-sha> # vX.Y.Z
+    with:
+      mode: ${{ inputs.mode || 'publish' }}
+      pr_number: ${{ inputs.pr_number || '' }}
+```
+
+The caller's normal `push` trigger may remain enabled for the default-branch `ai-slices` mirror. The PR workflow publishes to `pr<N>-ai-slices` (for example, PR 32 uses `pr32-ai-slices`) and never changes `ai-slices`. Browse the map at `blob/pr<N>-ai-slices/ai-code-slices/00_MAP.md`. Each PR mirror is serialized independently from the default mirror and other PR mirrors.
+
+Only same-repository pull requests are eligible. Fork PRs, including PRs whose head repository has been deleted, are skipped cleanly by the reusable workflow's job gate; the publisher independently verifies the head repository. Never use `pull_request_target`: the publisher checks out the PR head SHA and only grants write permission after the same-repository gate. The `closed` event automatically tears down the matching PR mirror on close or merge, even if GitHub has already deleted the PR source branch.
+
+To recover manually, dispatch the caller from its default branch with `mode: teardown` and `pr_number: "<N>"`. Leave `pr_number` empty to tear down the default `ai-slices` mirror instead. A PR number with `mode: publish` is rejected: manual dispatch is a teardown-only escape hatch for PR mirrors.
+
 ### Optional safe split budgets
 
 The reusable workflow accepts six optional string inputs: `max_lines` (50–50,000 lines; engine default 600), `max_bytes` (4,096–10,485,760 bytes; default 65,536 bytes), `max_tokens` (500–500,000 estimated tokens; default 9,000), `threshold_lines` (1–50,000 lines; default 300), `threshold_bytes` (1,024–10,485,760 bytes; default 32,768 bytes), and `max_file_mb` (greater than 0 through 256 MiB; default 128 MiB). The byte budgets use bytes, while `max_file_mb` uses MiB (1 MiB = 1,048,576 bytes).

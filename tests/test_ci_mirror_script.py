@@ -83,6 +83,7 @@ class BareRemotePublisherTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_SHA": self.source_sha,
+            "GITHUB_REPOSITORY": "ImaterialC/Riri-the-splitter",
             "DEFAULT_BRANCH": "main",
             "WORKFLOW_REPOSITORY": "ImaterialC/Riri-the-splitter",
             "WORKFLOW_SHA": "a" * 40,
@@ -202,6 +203,7 @@ class BareRemotePublisherTests(unittest.TestCase):
                 "WORKFLOW_REPOSITORY": "ImaterialC/Riri-the-splitter",
                 "WORKFLOW_SHA": "a" * 40,
                 "INPUT_MODE": "publish",
+                "INPUT_PR_NUMBER": "",
                 "INPUT_INJECT_DOC_BANNER": "off",
                 "INPUT_IGNORE_PATTERNS": "docs\nbackups",
             }
@@ -213,7 +215,14 @@ class BareRemotePublisherTests(unittest.TestCase):
 
     def run_teardown(self, **changes: str) -> publish_ai_slices.PublishResult:
         self.reset_to_source()
-        self.env.update({"INPUT_MODE": "teardown", "GITHUB_EVENT_NAME": "workflow_dispatch", **changes})
+        self.env.update({
+            "INPUT_MODE": "teardown",
+            "INPUT_PR_NUMBER": "",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "DEFAULT_BRANCH": "main",
+            **changes,
+        })
         self.env["GITHUB_TOKEN"] = "test-token-88"
         self.messages = []
         return publish_ai_slices.run_workflow(self.env, runner=self._fake_runner, output=self.messages.append)
@@ -255,6 +264,8 @@ class BareRemotePublisherTests(unittest.TestCase):
         self.assertIn(f"parent {self.source_sha}", raw)
         self.assertIn("Source-Base-HEAD: " + self.source_sha, raw)
         self.assertIn("Riri-Mirror-Branch: true", raw)
+        self.assertNotIn("Riri-Mirror-PR:", raw)
+        self.assertEqual(result.target_branch, "ai-slices")
         self.assertIn("::add-mask::" + base64.b64encode(b"x-access-token:test-token-88").decode(), "\n".join(self.messages))
 
     def test_engine_budget_defaults_match_publisher_effective_defaults(self) -> None:
@@ -539,12 +550,72 @@ class BareRemotePublisherTests(unittest.TestCase):
                 if self.has_remote_ref():
                     self.git("--git-dir", str(self.bare), "update-ref", "-d", "refs/heads/ai-slices", cwd=self.base, env=self.git_env)
 
-    def has_remote_ref(self) -> bool:
+    def has_remote_ref(self, branch: str = "ai-slices") -> bool:
         result = subprocess.run(
-            ["git", "--git-dir", str(self.bare), "show-ref", "--verify", "--quiet", "refs/heads/ai-slices"],
+            [
+                "git", "--git-dir", str(self.bare), "show-ref", "--verify", "--quiet",
+                f"refs/heads/{branch}",
+            ],
             cwd=str(self.base), env=self.git_env, capture_output=True,
         )
         return result.returncode == 0
+
+    def run_pr_event(
+        self,
+        action: str = "opened",
+        *,
+        pr_number: str = "32",
+        head_sha: str | None = None,
+        head_ref: str = "feature/change",
+        head_repo: str = "ImaterialC/Riri-the-splitter",
+        update_live: bool = True,
+        **changes: str,
+    ) -> publish_ai_slices.PublishResult:
+        selected_head_sha = head_sha or self.source_sha
+        checkout_sha = self.source_sha if action == "closed" else selected_head_sha
+        self.reset_to_source(checkout_sha)
+        if update_live and action != "closed" and re.fullmatch(r"[0-9]+", pr_number):
+            self.git(
+                "--git-dir", str(self.bare), "update-ref",
+                f"refs/pull/{pr_number}/head", selected_head_sha, cwd=self.base,
+            )
+        self.env.update({
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": f"refs/pull/{pr_number}/merge",
+            "GITHUB_REPOSITORY": "ImaterialC/Riri-the-splitter",
+            "PR_NUMBER": pr_number,
+            "PR_ACTION": action,
+            "PR_HEAD_SHA": selected_head_sha,
+            "PR_HEAD_REF": head_ref,
+            "PR_HEAD_REPO": head_repo,
+            "INPUT_PR_NUMBER": "",
+            "INPUT_MODE": "publish",
+            "INPUT_INJECT_DOC_BANNER": "off",
+            "INPUT_IGNORE_PATTERNS": "docs\nbackups",
+        })
+        self.env.update(changes)
+        self.env["GITHUB_TOKEN"] = "test-token-88"
+        self.messages = []
+        return publish_ai_slices.run_workflow(
+            self.env, runner=self._fake_runner, output=self.messages.append
+        )
+
+    def rewrite_mirror_message(self, branch: str, transform) -> None:
+        mirror = self.remote_sha(branch)
+        self.git("checkout", "-B", "tamper-mirror", mirror, cwd=self.repo)
+        message = self.git_text("show", "-s", "--format=%B", "HEAD")
+        rewritten = transform(message)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="\n", delete=False
+        ) as stream:
+            stream.write(rewritten)
+            message_path = Path(stream.name)
+        try:
+            self.git("commit", "--amend", "--cleanup=verbatim", "-F", str(message_path), cwd=self.repo)
+            self.git("push", "--force", "origin", f"HEAD:refs/heads/{branch}", cwd=self.repo)
+        finally:
+            message_path.unlink(missing_ok=True)
+        self.reset_to_source()
 
     def test_root_pointer_is_staged_when_banner_injection_is_off(self) -> None:
         result = self.run_publish()
@@ -590,7 +661,7 @@ class BareRemotePublisherTests(unittest.TestCase):
         cases = (
             ({"INPUT_MODE": ""}, "mode input is empty"),
             ({"INPUT_MODE": "publish-now"}, "mode must be exactly"),
-            ({"GITHUB_EVENT_NAME": "pull_request"}, "unsupported event"),
+            ({"GITHUB_EVENT_NAME": "pull_request"}, "unsupported pull_request action"),
             ({"GITHUB_EVENT_NAME": "workflow_run"}, "unsupported event"),
             ({"GITHUB_REF": "refs/tags/v4.0.71"}, "non-default branch ref"),
             ({"DEFAULT_BRANCH": "-main"}, "not a safe Git branch"),
@@ -627,6 +698,193 @@ class BareRemotePublisherTests(unittest.TestCase):
         self.env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         result = self.run_teardown(GITHUB_EVENT_NAME="workflow_dispatch")
         self.assertEqual(result.action_taken, "deleted")
+
+    def test_pr_publish_lifecycle_is_scoped_idempotent_and_updates(self) -> None:
+        default = self.run_publish()
+        first = self.run_pr_event("opened")
+        self.assertEqual(first.action_taken, "published")
+        self.assertEqual(first.target_branch, "pr32-ai-slices")
+        self.assertEqual(self.remote_sha("pr32-ai-slices"), first.mirror_sha)
+        self.assertEqual(self.remote_sha("ai-slices"), default.mirror_sha)
+        raw = self.git_text(
+            "--git-dir", str(self.bare), "show", "-s", "--format=%B",
+            first.mirror_sha, cwd=self.base,
+        )
+        self.assertIn(f"Source-Base-HEAD: {self.source_sha}", raw)
+        self.assertIn("Riri-Mirror-Branch: true", raw)
+        self.assertIn("Riri-Mirror-PR: 32", raw)
+        self.assertEqual(
+            self.git_text("--git-dir", str(self.bare), "show", "-s", "--format=%s",
+                          first.mirror_sha, cwd=self.base),
+            f"chore(pr32-ai-slices): publish Riri AI code slices for {self.source_sha[:12]}",
+        )
+        repeated = self.run_pr_event("synchronize")
+        reopened = self.run_pr_event("reopened")
+        self.assertEqual(repeated.action_taken, "skipped_up_to_date")
+        self.assertEqual(reopened.action_taken, "skipped_up_to_date")
+        self.assertEqual(repeated.mirror_sha, first.mirror_sha)
+        self.assertEqual(reopened.target_branch, "pr32-ai-slices")
+        updated_source = self.push_source_commit(content="print('PR update')\n")
+        updated = self.run_pr_event("synchronize", head_sha=updated_source)
+        self.assertEqual(updated.action_taken, "published")
+        self.assertNotEqual(updated.mirror_sha, first.mirror_sha)
+        self.assertEqual(self.remote_sha("ai-slices"), default.mirror_sha)
+
+    def test_pr_stale_run_uses_refs_pull_head_not_default_branch(self) -> None:
+        old_source = self.source_sha
+        live_source = self.push_source_commit(content="print('new PR head')\n")
+        current = self.run_pr_event("synchronize", head_sha=live_source)
+        stale = self.run_pr_event(
+            "synchronize", head_sha=old_source, update_live=False
+        )
+        self.assertEqual(current.action_taken, "published")
+        self.assertEqual(stale.action_taken, "skipped_stale_run")
+        self.assertEqual(stale.mirror_sha, current.mirror_sha)
+        self.assertIn(
+            "refs/pull/32/head",
+            [argv[-1] for argv, _env in self.remote_calls if argv[:3] == ["git", "ls-remote", "origin"]],
+        )
+
+    def test_pr_close_teardown_works_from_main_with_global_gitignore(self) -> None:
+        default = self.run_publish()
+        pr32 = self.run_pr_event("opened")
+        pr32_head = self.source_sha
+        pr33 = self.run_pr_event("opened", pr_number="33")
+        self.reset_to_source()
+        (self.repo / ".gitignore").write_text("*\n", encoding="utf-8")
+        self.git("add", "-f", "--", ".gitignore", cwd=self.repo)
+        self.git("commit", "-m", "ignore all files", cwd=self.repo)
+        ignored_source = self.git_text("rev-parse", "HEAD")
+        self.git("push", "origin", "HEAD:refs/heads/main", cwd=self.repo)
+        self.source_sha = ignored_source
+        self.env["GITHUB_SHA"] = ignored_source
+        self.assertEqual(
+            self.git_text("branch", "--show-current", cwd=self.repo), "main"
+        )
+        deleted = self.run_pr_event(
+            "closed", head_sha=pr32_head, update_live=False
+        )
+        self.assertEqual(deleted.action_taken, "deleted")
+        self.assertFalse(self.has_remote_ref("pr32-ai-slices"))
+        self.assertTrue(self.has_remote_ref("pr33-ai-slices"))
+        self.assertEqual(self.remote_sha("pr33-ai-slices"), pr33.mirror_sha)
+        self.assertEqual(self.remote_sha("ai-slices"), default.mirror_sha)
+        self.assertEqual(pr32.target_branch, "pr32-ai-slices")
+        self.assertEqual(
+            self.git_text("branch", "--show-current", cwd=self.repo), "main"
+        )
+        self.assertEqual(self.git_text("rev-parse", "HEAD", cwd=self.repo), ignored_source)
+
+    def test_pr_close_before_first_publish_returns_already_absent(self) -> None:
+        result = self.run_pr_event("closed")
+        self.assertEqual(result.action_taken, "already_absent")
+        self.assertEqual(result.target_branch, "pr32-ai-slices")
+        self.assertEqual(result.mirror_sha, "")
+        self.assertFalse(self.has_remote_ref("pr32-ai-slices"))
+
+    def test_manual_dispatch_tears_down_pr_mirror_but_cannot_publish_it(self) -> None:
+        created = self.run_pr_event("opened")
+        deleted = self.run_teardown(INPUT_PR_NUMBER="32")
+        self.assertEqual(deleted.action_taken, "deleted")
+        self.assertEqual(deleted.target_branch, "pr32-ai-slices")
+        self.assertEqual(deleted.mirror_sha, created.mirror_sha)
+        self.assertFalse(self.has_remote_ref("pr32-ai-slices"))
+        with self.assertRaisesRegex(
+            publish_ai_slices.PublisherError, "allowed only with mode: teardown"
+        ):
+            self.validated_config(
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_REF="refs/heads/main",
+                INPUT_MODE="publish",
+                INPUT_PR_NUMBER="32",
+            )
+
+    def test_pr_fail_closed_for_forks_bad_actions_numbers_and_recursive_sources(self) -> None:
+        cases = (
+            ({"head_repo": "fork-owner/Riri-the-splitter"}, "fork"),
+            ({"head_repo": ""}, "fork"),
+            ({"PR_ACTION": "edited"}, "unsupported pull_request action"),
+            ({"PR_ACTION": "labeled"}, "unsupported pull_request action"),
+            ({"PR_NUMBER": "0"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": "032"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": "-1"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": "abc"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": " 32"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": "+32"}, "PR_NUMBER must match"),
+            ({"PR_NUMBER": "1234567890"}, "PR_NUMBER must match"),
+            ({"PR_HEAD_REF": "ai-slices"}, "recursive"),
+            ({"PR_HEAD_REF": "pr32-ai-slices"}, "recursive"),
+            ({"PR_HEAD_REF": "feature/pr32-ai-slices"}, "recursive"),
+            ({"INPUT_PR_NUMBER": "32"}, "must be empty"),
+            ({"INPUT_MODE": "teardown"}, "only for the closed action"),
+        )
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                kwargs = dict(changes)
+                head_ref = kwargs.pop("PR_HEAD_REF", "feature/change")
+                action = kwargs.pop("PR_ACTION", "opened")
+                pr_number = kwargs.pop("PR_NUMBER", "32")
+                head_repo = kwargs.pop("head_repo", "ImaterialC/Riri-the-splitter")
+                with self.assertRaisesRegex(publish_ai_slices.PublisherError, message):
+                    self.run_pr_event(
+                        action, pr_number=pr_number, head_ref=head_ref,
+                        head_repo=head_repo, **kwargs,
+                    )
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "INPUT_PR_NUMBER"):
+            self.run_publish(INPUT_PR_NUMBER="32")
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "INPUT_PR_NUMBER"):
+            self.run_publish(INPUT_PR_NUMBER=" 32")
+
+    def test_scope_bound_ownership_rejects_wrong_missing_and_cross_scope_pr_trailers(self) -> None:
+        self.run_pr_event("opened")
+        self.rewrite_mirror_message(
+            "pr32-ai-slices",
+            lambda message: re.sub(
+                r"(?m)^Riri-Mirror-PR: 32$", "Riri-Mirror-PR: 31", message
+            ),
+        )
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "expected exactly"):
+            self.run_pr_event("synchronize")
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "expected exactly"):
+            self.run_pr_event("closed")
+
+        # A PR mirror copied from the default branch is missing the required PR trailer.
+        self.git("--git-dir", str(self.bare), "update-ref", "-d",
+                 "refs/heads/pr32-ai-slices", cwd=self.base)
+        self.run_publish()
+        default_sha = self.remote_sha("ai-slices")
+        self.git(
+            "push", "--force", "origin",
+            f"{default_sha}:refs/heads/pr32-ai-slices", cwd=self.repo,
+        )
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "expected exactly"):
+            self.run_pr_event("closed")
+
+        # The default mirror must reject an otherwise-owned commit with a PR trailer.
+        self.rewrite_mirror_message(
+            "ai-slices",
+            lambda message: message.rstrip() + "\nRiri-Mirror-PR: 32\n",
+        )
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "PR-scoped"):
+            self.run_publish()
+
+    def test_pr_publish_and_teardown_lease_races_are_rejected(self) -> None:
+        self.run_pr_event("opened")
+        original_mirror = self.remote_sha("pr32-ai-slices")
+        self.race_ref = "refs/heads/pr32-ai-slices"
+        self.race_sha = self.source_sha
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "Command failed"):
+            self.run_pr_event(
+                "synchronize", INPUT_IGNORE_PATTERNS="docs\nbackups\nchanged"
+            )
+        self.git(
+            "--git-dir", str(self.bare), "update-ref",
+            "refs/heads/pr32-ai-slices", original_mirror, cwd=self.base,
+        )
+        self.race_ref = "refs/heads/pr32-ai-slices"
+        self.race_sha = self.source_sha
+        with self.assertRaisesRegex(publish_ai_slices.PublisherError, "Command failed"):
+            self.run_pr_event("closed")
 
     def test_ignore_pattern_normalization_warnings_and_rejections(self) -> None:
         warnings: list[str] = []
