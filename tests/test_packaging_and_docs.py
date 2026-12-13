@@ -202,7 +202,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("inputs.pr_number == ''", workflow)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
         self.assertIn("github.event.pull_request.head.ref", workflow)
-        self.assertIn("riri-ai-slices-{0}-pr{1}-ai-slices", workflow)
+        self.assertIn("pr{0}-ai-slices", workflow)
         self.assertIn("github.event.pull_request.head.sha", workflow)
         self.assertIn("github.event.action == 'closed'", workflow)
         self.assertIn("github.event.repository.default_branch", workflow)

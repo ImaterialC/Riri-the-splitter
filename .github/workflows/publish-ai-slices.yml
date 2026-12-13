@@ -104,9 +104,9 @@ jobs:
     concurrency:
       group: >-
         ${{ github.event_name == 'pull_request' &&
-            format('riri-ai-slices-{0}-pr{1}-ai-slices', github.repository, github.event.pull_request.number) ||
+            format('riri-ai-slices-{1}-pr{0}-ai-slices', github.event.pull_request.number, github.repository) ||
             (github.event_name == 'workflow_dispatch' && inputs.pr_number != '' &&
-              format('riri-ai-slices-{0}-pr{1}-ai-slices', github.repository, inputs.pr_number)) ||
+              format('riri-ai-slices-{1}-pr{0}-ai-slices', inputs.pr_number, github.repository)) ||
             format('riri-ai-slices-{0}-ai-slices', github.repository) }}
       cancel-in-progress: false
     outputs:
