@@ -576,6 +576,20 @@ class Publisher:
     ) -> dict[str, str]:
         self._fetch_mirror(target_branch, mirror_sha)
         trailers = self._trailers(mirror_sha)
+        pr_trailers = [
+            (key, value) for key, value in trailers.items()
+            if key.casefold() == "riri-mirror-pr"
+        ]
+        if expected_pr_number is None and pr_trailers:
+            raise PublisherError(
+                "Refusing an ai-slices mirror carrying a PR-scoped Riri-Mirror-PR trailer."
+            )
+        if expected_pr_number is not None and pr_trailers != [
+            ("Riri-Mirror-PR", str(expected_pr_number))
+        ]:
+            raise PublisherError(
+                f"Refusing {target_branch}: expected exactly Riri-Mirror-PR: {expected_pr_number}."
+            )
         expected_keys = {
             "Source-Base-HEAD",
             "Riri-Commit",
@@ -588,10 +602,6 @@ class Publisher:
             raise PublisherError(
                 f"Refusing {target_branch}: ownership trailer keys do not match "
                 f"the expected scope ({sorted(expected_keys)!r})."
-            )
-        if expected_pr_number is not None and trailers.get("Riri-Mirror-PR") != str(expected_pr_number):
-            raise PublisherError(
-                f"Refusing {target_branch}: expected exactly Riri-Mirror-PR: {expected_pr_number}."
             )
         return trailers
 

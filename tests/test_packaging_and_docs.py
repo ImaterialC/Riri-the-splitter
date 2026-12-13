@@ -190,7 +190,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("permissions: {}", workflow)
         self.assertIn("contents: write", workflow)
         self.assertIn("timeout-minutes: 15", workflow)
-        self.assertIn("riri-ai-slices-${{ github.repository }}-ai-slices", workflow)
+        self.assertIn("format('riri-ai-slices-{0}-ai-slices', github.repository)", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("job.workflow_repository", workflow)
         self.assertIn("job.workflow_sha", workflow)
