@@ -250,7 +250,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertNotIn("${{ github.workflow }}", workflow)
         self.assertIn(".github/scripts/publish_ai_slices.py", workflow)
         self.assertIn(".github/scripts", self.tests_workflow)
-        self.assertIn('os: [ubuntu-latest, windows-latest, macos-latest]', self.tests_workflow)
+        self.assertIn('os: [ubuntu-latest, windows-latest]', self.tests_workflow)
         self.assertIn('python-version: ["3.10", "3.12", "3.13", "3.15"]', self.tests_workflow)
 
         guide = self.ci_mirror_guide
