@@ -1244,7 +1244,7 @@ class InlineNotice(ttk.Frame):
         def _compute_wrap(container_width: int) -> int:
             actions_requested_width = int(self._actions.winfo_reqwidth())
             visible_actions = any(
-                child.winfo_manager() == "pack" and child.winfo_ismapped()
+                child.winfo_manager() == "pack"
                 for child in self._actions.winfo_children()
             )
             # The gridded empty frame still reserves its 1px Tk minimum width.
@@ -1294,7 +1294,8 @@ class InlineNotice(ttk.Frame):
         else:
             self._action_btn.pack_forget()
         self._container.grid()
-        self.grid()
+        if self.winfo_manager() != "pack":
+            self.grid()
         self._refresh_wraplength()
 
     def clear(self) -> None:
@@ -1302,7 +1303,8 @@ class InlineNotice(ttk.Frame):
         self._action_cb = None
         self._action_btn.pack_forget()
         self._container.grid_remove()
-        self.grid_remove()
+        if self.winfo_manager() == "grid":
+            self.grid_remove()
 
 
 class StatusToast:
