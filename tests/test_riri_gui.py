@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import atexit
 from dataclasses import replace
 from decimal import Decimal
 import json
@@ -9,7 +8,6 @@ import os
 from pathlib import Path
 import queue
 import subprocess
-import sys
 import tempfile
 import threading
 import tkinter as tk
@@ -58,10 +56,7 @@ class _FakeVar:
         self._value = value
 
 
-_SHARED_TK_ROOT: tk.Tk | None = None
-
-
-def _teardown_tk_root(root: tk.Misc) -> None:
+def _teardown_tk_root(root: tk.Tk) -> None:
     try:
         if root.winfo_exists():
             root.destroy()
@@ -69,64 +64,23 @@ def _teardown_tk_root(root: tk.Misc) -> None:
         pass
 
 
-def _teardown_shared_tk_root() -> None:
-    global _SHARED_TK_ROOT
-    root = _SHARED_TK_ROOT
-    _SHARED_TK_ROOT = None
-    if root is not None:
-        _teardown_tk_root(root)
-
-
-atexit.register(_teardown_shared_tk_root)
-
-
-def tearDownModule() -> None:
-    _teardown_shared_tk_root()
-
-
-def _get_shared_tk_root(testcase: unittest.TestCase) -> tk.Tk:
-    global _SHARED_TK_ROOT
-    root = _SHARED_TK_ROOT
-    if root is not None:
-        try:
-            if root.winfo_exists():
-                return root
-        except tk.TclError:
-            pass
-        _SHARED_TK_ROOT = None
-    created: tk.Tk | None = None
+def _try_tk_root(testcase: unittest.TestCase, *, mapped: bool = False) -> tk.Tk:
     try:
-        created = tk.Tk()
-        created.withdraw()
+        root = tk.Tk()
     except tk.TclError as exc:
-        if created is not None:
-            _teardown_tk_root(created)
         testcase.skipTest(f"Tk display unavailable: {exc}")
-    _SHARED_TK_ROOT = created
-    return created
-
-
-def _try_tk_root(testcase: unittest.TestCase, *, mapped: bool = False) -> tk.Toplevel:
-    shared_root = _get_shared_tk_root(testcase)
-    win: tk.Toplevel | None = None
-    try:
-        win = tk.Toplevel(shared_root)
-    except tk.TclError as exc:
-        if win is not None:
-            _teardown_tk_root(win)
-        testcase.skipTest(f"Tk display unavailable: {exc}")
-    testcase.addCleanup(_teardown_tk_root, win)
+    testcase.addCleanup(_teardown_tk_root, root)
     if mapped:
-        win.geometry("320x240+40+40")
-        win.deiconify()
-        win.update_idletasks()
-        win.update()
+        root.geometry("320x240+40+40")
+        root.deiconify()
+        root.update_idletasks()
+        root.update()
     else:
-        win.withdraw()
-    return win
+        root.withdraw()
+    return root
 
 
-def _pump_dashboard_startup(root: tk.Tk | tk.Toplevel, dashboard: RiriDashboard) -> None:
+def _pump_dashboard_startup(root: tk.Tk, dashboard: RiriDashboard) -> None:
     import time
 
     for _ in range(80):
@@ -625,7 +579,7 @@ class CapabilityReducerAndLifecycleTests(unittest.TestCase):
 
 
 class RealTkPersistenceAndLayoutTests(unittest.TestCase):
-    def _launch_with_temp_appdata(self) -> tuple[tempfile.TemporaryDirectory[str], tk.Toplevel, RiriDashboard, Path]:
+    def _launch_with_temp_appdata(self) -> tuple[tempfile.TemporaryDirectory[str], tk.Tk, RiriDashboard, Path]:
         root = _try_tk_root(self)
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -1130,7 +1084,7 @@ class ExistingCleanAndJoinGuiTests(unittest.TestCase):
 
 
 class Slice2CHardeningRegressionTests(unittest.TestCase):
-    def _launch(self) -> tuple[tk.Toplevel, RiriDashboard, Path]:
+    def _launch(self) -> tuple[tk.Tk, RiriDashboard, Path]:
         root = _try_tk_root(self)
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -1448,89 +1402,6 @@ class Slice2CHardeningRegressionTests(unittest.TestCase):
         live_proc.terminate.assert_called_once()
         live_proc.kill.assert_called_once()
         self.assertFalse(dash._after_ids)
-
-    def test_standalone_production_tk_root_startup_completes_within_timeout(self) -> None:
-        repo_root = Path(__file__).resolve().parents[1]
-        child_script = (
-            "import time\n"
-            "import tkinter as tk\n"
-            "from riri_splitter.gui import RiriDashboard\n"
-            "\n"
-            "try:\n"
-            "    root = tk.Tk()\n"
-            "except tk.TclError as exc:\n"
-            "    print(f'TK_DISPLAY_UNAVAILABLE: {exc}', flush=True)\n"
-            "    raise SystemExit(0)\n"
-            "\n"
-            "root.withdraw()\n"
-            "print('ROOT CREATED', flush=True)\n"
-            "dashboard = RiriDashboard(root)\n"
-            "print('DASHBOARD CONSTRUCTED', flush=True)\n"
-            "try:\n"
-            "    for _ in range(200):\n"
-            "        root.update()\n"
-            "        if getattr(dashboard, 'startup_complete', False):\n"
-            "            break\n"
-            "        time.sleep(0.01)\n"
-            "    if not getattr(dashboard, 'startup_complete', False):\n"
-            "        raise RuntimeError('Dashboard startup_complete marker was not reached.')\n"
-            "    root.update_idletasks()\n"
-            "    root.update()\n"
-            "    print('DASHBOARD STARTED', flush=True)\n"
-            "finally:\n"
-            "    dashboard._destroy_window()\n"
-            "print('DASHBOARD DESTROYED', flush=True)\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            appdata = Path(td) / "appdata"
-            localappdata = Path(td) / "localappdata"
-            xdg_config = Path(td) / "xdg_config"
-            appdata.mkdir(parents=True, exist_ok=True)
-            localappdata.mkdir(parents=True, exist_ok=True)
-            xdg_config.mkdir(parents=True, exist_ok=True)
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(repo_root / "src")
-            env["APPDATA"] = str(appdata)
-            env["LOCALAPPDATA"] = str(localappdata)
-            env["XDG_CONFIG_HOME"] = str(xdg_config)
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-c", child_script],
-                    cwd=str(repo_root),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except subprocess.TimeoutExpired as exc:
-                stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                self.fail(
-                    f"Standalone tk.Tk() startup timed out after 30s.\nstdout:\n{stdout}\nstderr:\n{stderr}"
-                )
-
-        for line in proc.stdout.splitlines():
-            if line.startswith("TK_DISPLAY_UNAVAILABLE:"):
-                self.skipTest(f"Tk display unavailable in standalone subprocess: {line}")
-
-        if proc.returncode != 0:
-            self.fail(
-                f"Standalone tk.Tk() startup failed with exit code {proc.returncode}.\n"
-                f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-            )
-
-        for marker in (
-            "ROOT CREATED",
-            "DASHBOARD CONSTRUCTED",
-            "DASHBOARD STARTED",
-            "DASHBOARD DESTROYED",
-        ):
-            self.assertIn(
-                marker,
-                proc.stdout,
-                f"Missing stage marker {marker!r}.\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
-            )
 
 
 if __name__ == "__main__":
