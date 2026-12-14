@@ -10,6 +10,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+import _tkinter
 import tkinter as tk
 from tkinter import ttk
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from riri_splitter import repo_ci_workflow as ci
 from riri_splitter.dnd import single_drop_path
 from riri_splitter.gui import (
     CleanPlanSheet,
+    InlineNotice,
     LogDrawer,
     RiriDashboard,
     ScrollableFrame,
@@ -1402,6 +1404,455 @@ class Slice2CHardeningRegressionTests(unittest.TestCase):
         live_proc.terminate.assert_called_once()
         live_proc.kill.assert_called_once()
         self.assertFalse(dash._after_ids)
+
+
+class GuiVisibilityAndDpiRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _pump_events(root: tk.Tk) -> None:
+        flags = _tkinter.ALL_EVENTS | _tkinter.IDLE_EVENTS | _tkinter.DONT_WAIT
+        for _ in range(10000):
+            if not root.tk.dooneevent(flags):
+                return
+        raise AssertionError("Tk event queue did not settle; possible Configure oscillation.")
+
+    def _pump_startup(self, root: tk.Tk, dashboard: RiriDashboard) -> None:
+        import time
+
+        for _ in range(80):
+            self._pump_events(root)
+            if getattr(dashboard, "startup_complete", False):
+                break
+            time.sleep(0.01)
+        self.assertTrue(
+            getattr(dashboard, "startup_complete", False),
+            "Dashboard startup_complete marker was not reached.",
+        )
+        self._pump_events(root)
+
+    def _launch_mapped(self) -> tuple[tk.Tk, RiriDashboard, Path]:
+        root = _try_tk_root(self, mapped=True)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        store_path = Path(td.name) / "RiriSplitter" / "profiles.json"
+        patcher = mock.patch.object(riri_profiles, "config_path", return_value=store_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        dash = RiriDashboard(root)
+        self.addCleanup(dash._destroy_window)
+        self._pump_startup(root, dash)
+        root.minsize(480, 500)
+        root.geometry("560x760+40+40")
+        self._pump_events(root)
+        return root, dash, Path(td.name)
+
+    def _assert_bar_visible_without_overlap(self, root: tk.Tk, bar: WrappingButtonBar) -> None:
+        self.assertTrue(bar.winfo_ismapped(), f"{bar!r} is not mapped")
+        self.assertTrue(bar._row_frames, f"{bar!r} has no laid-out rows")
+        rectangles: list[tuple[tk.Widget, int, int, int, int]] = []
+        for widget in bar._items:
+            self.assertTrue(widget.winfo_ismapped(), f"{widget!r} is occluded or unmapped")
+            x1 = int(widget.winfo_rootx())
+            y1 = int(widget.winfo_rooty())
+            x2 = x1 + int(widget.winfo_width())
+            y2 = y1 + int(widget.winfo_height())
+            self.assertGreater(x2, x1)
+            self.assertGreater(y2, y1)
+            rectangles.append((widget, x1, y1, x2, y2))
+            center_y = (y1 + y2) // 2
+            row = min(
+                bar._row_frames,
+                key=lambda frame: abs(
+                    center_y - (int(frame.winfo_rooty()) + int(frame.winfo_height()) // 2)
+                ),
+            )
+            self.assertTrue(
+                bool(root.tk.call("winfo", "isabove", widget._w, row._w)),
+                f"{widget!r} is stacked below its row frame",
+            )
+        for index, first in enumerate(rectangles):
+            for second in rectangles[index + 1:]:
+                overlap = (
+                    first[1] < second[3]
+                    and second[1] < first[3]
+                    and first[2] < second[4]
+                    and second[2] < first[4]
+                )
+                self.assertFalse(overlap, f"{first[0]!r} overlaps {second[0]!r} in {bar!r}")
+
+    def test_all_six_dashboard_bars_survive_real_resizes_and_dynamic_labels(self) -> None:
+        root, dash, _td = self._launch_mapped()
+        dash._switch_workspace("local")
+        self._pump_events(root)
+        local_bars = (dash.local_actions_bar, dash.profile_preset_bar)
+        for bar in local_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+
+        dash.local_action_buttons[0].configure(text="Preview with updated file projections")
+        dash.local_actions_bar.relayout()
+        dash.profiles[0]["name"] = "LongName42"
+        with mock.patch.object(
+            dash.profile_preset_bar, "relayout", wraps=dash.profile_preset_bar.relayout,
+        ) as profile_relayout:
+            dash._update_profile_buttons()
+            profile_relayout.assert_called_once()
+        self._pump_events(root)
+        for bar in local_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+
+        local_narrow_rows = {id(bar): len(bar._row_frames) for bar in local_bars}
+        root.geometry("1040x760+40+40")
+        self._pump_events(root)
+        for bar in local_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+            self.assertLessEqual(len(bar._row_frames), local_narrow_rows[id(bar)])
+
+        dash._detected_git_root = None
+        dash._ci_suppress_dirty = True
+        dash.ci_repo_path.set("")
+        dash._ci_suppress_dirty = False
+        dash._switch_workspace("ci")
+        dash.ci_secret_frame.grid()
+        root.geometry("560x760+40+40")
+        self._pump_events(root)
+        ci_bars = (
+            dash.ci_actions_bar,
+            dash.ci_settings_bar,
+            dash.ci_util_bar,
+            dash.ci_secret_bar,
+        )
+        for bar in ci_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+
+        dash.ci_primary_btn.configure(text="stale placeholder label")
+        with mock.patch.object(
+            dash.ci_actions_bar, "relayout", wraps=dash.ci_actions_bar.relayout,
+        ) as ci_relayout:
+            dash._refresh_ci_capabilities()
+            ci_relayout.assert_called_once()
+        with mock.patch.object(
+            dash.ci_actions_bar, "relayout", wraps=dash.ci_actions_bar.relayout,
+        ) as ci_relayout:
+            dash._refresh_ci_capabilities()
+            ci_relayout.assert_not_called()
+        dash.ci_primary_btn.configure(text="Install and review the complete workflow configuration")
+        dash.ci_actions_bar.relayout()
+        dash.ci_doc_banner_combo.configure(width=24)
+        dash.ci_settings_bar.relayout()
+        dash.ci_copy_cli_btn.configure(text="Copy a complete offline CLI command")
+        dash.ci_util_bar.relayout()
+        dash.ci_secret_ack_check.configure(
+            text="I reviewed every flagged path and confirm that no secrets will be published"
+        )
+        dash.ci_secret_bar.relayout()
+        self._pump_events(root)
+        for bar in ci_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+
+        ci_narrow_rows = {id(bar): len(bar._row_frames) for bar in ci_bars}
+        root.geometry("1040x760+40+40")
+        self._pump_events(root)
+        for bar in ci_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+            self.assertLessEqual(len(bar._row_frames), ci_narrow_rows[id(bar)])
+
+        root.geometry("560x760+40+40")
+        self._pump_events(root)
+        for bar in ci_bars:
+            self._assert_bar_visible_without_overlap(root, bar)
+
+    def test_inline_notice_recomputes_text_width_when_actions_change_in_place(self) -> None:
+        root = _try_tk_root(self, mapped=True)
+        root.geometry("620x260+40+40")
+        notice = InlineNotice(root, dismissible=True)
+        notice.pack(fill="x", padx=12, pady=12)
+        message = "This is a long actionable notice that must wrap inside its text column. " * 8
+
+        notice.set("warning", message)
+        self._pump_events(root)
+        no_action_width = int(notice._label.winfo_width())
+        self.assertGreater(no_action_width, 100)
+        self.assertLessEqual(int(notice._label.cget("wraplength")), no_action_width)
+
+        notice.set(
+            "warning", message,
+            action_text="Open the relevant documentation and retry",
+            action_cmd=lambda: None,
+        )
+        self._pump_events(root)
+        action_width = int(notice._label.winfo_width())
+        self.assertLess(action_width, no_action_width)
+        self.assertLessEqual(int(notice._label.cget("wraplength")), action_width)
+        self.assertLess(
+            int(notice._label.winfo_rootx()) + action_width,
+            int(notice._actions.winfo_rootx()),
+        )
+
+        notice.set(
+            "warning", message,
+            action_text="Open a much longer troubleshooting guide and instructions",
+            action_cmd=lambda: None,
+        )
+        self._pump_events(root)
+        longer_action_width = int(notice._label.winfo_width())
+        self.assertLess(longer_action_width, action_width)
+        self.assertLessEqual(int(notice._label.cget("wraplength")), longer_action_width)
+
+        notice.set("info", message)
+        self._pump_events(root)
+        restored_width = int(notice._label.winfo_width())
+        self.assertGreater(restored_width, longer_action_width)
+        self.assertLessEqual(int(notice._label.cget("wraplength")), restored_width)
+
+    def test_status_uninstall_and_clean_labels_follow_actual_dpi_widths(self) -> None:
+        root, dash, td = self._launch_mapped()
+        dash._detected_git_root = None
+        dash._ci_suppress_dirty = True
+        dash.ci_repo_path.set("")
+        dash._ci_suppress_dirty = False
+        dash._switch_workspace("ci")
+        dash.ci_slug_var.set("github.com/owner/" + "repository-name-" * 12)
+        dash.ci_workflow_var.set("workflow-" * 24)
+        root.geometry("720x760+40+40")
+        self._pump_events(root)
+        status_wraps_narrow = []
+        for label in dash._ci_status_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertGreater(width, 40)
+            self.assertLessEqual(wrap, width)
+            status_wraps_narrow.append(wrap)
+
+        root.geometry("1040x760+40+40")
+        self._pump_events(root)
+        status_wraps_wide = []
+        for label in dash._ci_status_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertLessEqual(wrap, width)
+            status_wraps_wide.append(wrap)
+        self.assertGreater(max(status_wraps_wide), max(status_wraps_narrow))
+
+        repo_root = td / "repo"
+        repo_root.mkdir()
+        repo = ci.Repository(
+            repo_root,
+            "owner/" + "long-repository-slug-" * 8,
+            "main",
+            (),
+            ci.Caller("absent", None),
+        )
+        uninstall = UninstallPlanSheet(
+            root,
+            repo,
+            explicit_branch="main",
+            copy_callback=mock.Mock(),
+            open_actions_callback=mock.Mock(),
+            refresh_mirrors_callback=mock.Mock(),
+            apply_uninstall_callback=mock.Mock(),
+        )
+        uninstall.geometry("680x560+60+60")
+        self._pump_events(root)
+        uninstall_labels = (
+            uninstall.step1_heading_label,
+            uninstall.warning_label,
+            uninstall.mirror_status_label,
+            uninstall.step2_heading_label,
+            uninstall.target_path_label,
+        )
+        uninstall_narrow = []
+        for label in uninstall_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertGreater(width, 40)
+            self.assertLessEqual(wrap, width)
+            uninstall_narrow.append(wrap)
+        uninstall.geometry("920x560+60+60")
+        self._pump_events(root)
+        uninstall_wide = []
+        for label in uninstall_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertLessEqual(wrap, width)
+            uninstall_wide.append(wrap)
+        self.assertGreater(max(uninstall_wide), max(uninstall_narrow))
+        uninstall._close_sheet()
+
+        plan = {
+            "schema_version": 1,
+            "mode": "normal",
+            "status": "ready",
+            "delete_mode": "recycle_bin",
+            "target_root": str(repo_root / ("long-output-folder-" * 8)),
+            "will_remove_subfolder": True,
+            "targets": ["one.py"],
+            "preserved": [],
+            "message": "Review every target before continuing.",
+        }
+        clean = CleanPlanSheet(root, body="Review all planned cleanup targets.", plan=plan, tracked_warning=True)
+        clean.geometry("620x520+80+80")
+        self._pump_events(root)
+        clean_labels = (clean.header_label, clean.warning_label)
+        clean_narrow = []
+        for label in clean_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertGreater(width, 40)
+            self.assertLessEqual(wrap, width)
+            clean_narrow.append(wrap)
+        clean.geometry("900x520+80+80")
+        self._pump_events(root)
+        clean_wide = []
+        for label in clean_labels:
+            width = int(label.winfo_width())
+            wrap = int(label.cget("wraplength"))
+            self.assertLessEqual(wrap, width)
+            clean_wide.append(wrap)
+        self.assertGreater(max(clean_wide), max(clean_narrow))
+        clean._decline()
+
+
+class SecretObligationAndCleanAllowlistRegressionTests(unittest.TestCase):
+    def _fake_dashboard(self, warned_root: Path) -> tuple[SimpleNamespace, list[dict[str, object]]]:
+        warnings: list[dict[str, object]] = [
+            {"canonical_path": ".env", "line": 1, "pattern_name": "key"},
+        ]
+        fake = SimpleNamespace(
+            _ci_suppress_dirty=False,
+            _closing=False,
+            _ci_cancel_event=None,
+            _ci_mutation_active=False,
+            _uninstall_refresh_cancel=None,
+            _ci_generation=7,
+            _ci_repo=object(),
+            _ci_preview_binding=(7, str(warned_root), "settings"),
+            _ci_secret_warnings=list(warnings),
+            _ci_secret_ack_binding=(7, str(warned_root), "settings", "digest"),
+            _ci_secret_stale_obligation=False,
+            _ci_secret_repo_root=riri_gui._canonical_path_str(warned_root),
+            ci_secret_ack=_FakeVar(True),
+            ci_preview_metrics={"selected": _FakeVar("2")},
+            ci_preview_note=_FakeVar("preview"),
+            ci_secret_label=SimpleNamespace(configure=mock.Mock()),
+            ci_secret_ack_check=SimpleNamespace(configure=mock.Mock()),
+            ci_secret_frame=SimpleNamespace(grid=mock.Mock(), grid_remove=mock.Mock()),
+            ci_notice=SimpleNamespace(clear=mock.Mock(), set=mock.Mock()),
+            status=SimpleNamespace(set=mock.Mock()),
+            _clear_ci_status_card=mock.Mock(),
+            _refresh_ci_capabilities=mock.Mock(),
+            _ci_config_dir=mock.Mock(return_value=warned_root.parent),
+            _register_cancel_event=mock.Mock(side_effect=lambda event: event),
+            messages=SimpleNamespace(put=mock.Mock()),
+        )
+        fake._invalidate_ci_preview_and_secret_ack = (
+            lambda **kwargs: RiriDashboard._invalidate_ci_preview_and_secret_ack(fake, **kwargs)
+        )
+        return fake, warnings
+
+    def _assert_workflow_writes_disabled(self, fake: SimpleNamespace) -> None:
+        active_repo = SimpleNamespace(
+            root=Path("/repo"),
+            slug="owner/repo",
+            duplicates=(),
+            default_branch="main",
+            legacy=(),
+            caller=SimpleNamespace(
+                ownership="absent",
+                branch="main",
+                warnings=(),
+                reason="",
+            ),
+        )
+        caps = compute_ci_capabilities(
+            active_repo,
+            secret_warning_count=len(fake._ci_secret_warnings),
+            secret_acked=False,
+            stale_previously_warned=bool(fake._ci_secret_stale_obligation),
+        )
+        self.assertFalse(caps["primary_enabled"])
+
+    def test_path_edit_and_pre_resolution_refresh_preserve_secret_obligation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            warned_root = Path(folder) / "warned"
+            selected_root = Path(folder) / "selected"
+            warned_root.mkdir()
+            selected_root.mkdir()
+            fake, warnings = self._fake_dashboard(warned_root)
+
+            RiriDashboard._on_ci_repo_path_edited(fake)
+            self.assertEqual(fake._ci_secret_warnings, warnings)
+            self.assertTrue(fake._ci_secret_stale_obligation)
+            self.assertEqual(fake._ci_secret_repo_root, riri_gui._canonical_path_str(warned_root))
+            self.assertFalse(fake.ci_secret_ack.get())
+            fake.ci_secret_ack_check.configure.assert_called_with(state="disabled")
+            self._assert_workflow_writes_disabled(fake)
+
+            with mock.patch.object(riri_gui.threading, "Thread") as thread_cls:
+                RiriDashboard._ci_refresh_repository(fake, selected_root, remember=False)
+            self.assertEqual(fake._ci_secret_warnings, warnings)
+            self.assertTrue(fake._ci_secret_stale_obligation)
+            self.assertEqual(fake._ci_secret_repo_root, riri_gui._canonical_path_str(warned_root))
+            self._assert_workflow_writes_disabled(fake)
+            thread_cls.assert_called_once()
+
+    def test_inspect_error_preserves_secret_obligation_without_tk(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            warned_root = Path(folder) / "warned"
+            warned_root.mkdir()
+            fake, warnings = self._fake_dashboard(warned_root)
+            RiriDashboard._handle_ci_inspect_error(fake, "repository probe failed")
+            self.assertIsNone(fake._ci_repo)
+            self.assertEqual(fake._ci_secret_warnings, warnings)
+            self.assertTrue(fake._ci_secret_stale_obligation)
+            self.assertEqual(fake._ci_secret_repo_root, riri_gui._canonical_path_str(warned_root))
+            fake.ci_notice.set.assert_called_once_with("error", "repository probe failed")
+            fake._clear_ci_status_card.assert_called_once_with("Inspection failed")
+            self._assert_workflow_writes_disabled(fake)
+
+    def test_rootless_and_same_root_inspection_preserve_but_different_root_resolves(self) -> None:
+        warnings = [{"canonical_path": ".env", "line": 1, "pattern_name": "key"}]
+        warned_root = "/repo/warned"
+        preserved = riri_gui._resolve_ci_secret_warning_obligation(
+            warnings, True, warned_root, "",
+        )
+        self.assertEqual(preserved, (warnings, True, warned_root, False))
+        same_root = riri_gui._resolve_ci_secret_warning_obligation(
+            warnings, True, warned_root, warned_root,
+        )
+        self.assertEqual(same_root, (warnings, True, warned_root, False))
+
+        different_root = riri_gui._resolve_ci_secret_warning_obligation(
+            warnings, True, warned_root, "/repo/other",
+        )
+        self.assertEqual(different_root, ([], False, "/repo/other", True))
+
+        no_obligation = riri_gui._resolve_ci_secret_warning_obligation(
+            [], False, warned_root, "/repo/new",
+        )
+        self.assertEqual(no_obligation, ([], False, "/repo/new", False))
+
+    def test_clean_allowlist_requires_one_deletion_mode_and_keeps_ci_recycle_bin_only(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                assert_safe_subprocess_args(["clean", folder, "--yes"])
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                assert_safe_subprocess_args(["clean", folder, "--recycle-bin", "--permanent-delete"])
+            assert_safe_subprocess_args(["clean", folder, "--recycle-bin", "--dry-run"])
+            assert_safe_subprocess_args(["clean", folder, "--permanent-delete", "--yes"])
+
+            with self.assertRaisesRegex(ValueError, "locked to --recycle-bin"):
+                RiriDashboard._run_engine(
+                    SimpleNamespace(_closing=False, busy=False),
+                    ["clean", folder, "--permanent-delete"],
+                    "ci_legacy_clean_preview",
+                    workspace="ci",
+                )
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                RiriDashboard._run_engine(
+                    SimpleNamespace(_closing=False, busy=False),
+                    ["clean", folder],
+                    "ci_legacy_clean_preview",
+                    workspace="ci",
+                )
 
 
 if __name__ == "__main__":

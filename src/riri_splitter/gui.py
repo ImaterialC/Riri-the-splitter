@@ -637,8 +637,9 @@ def assert_safe_subprocess_args(args: list[str] | tuple[str, ...]) -> None:
                 idx += 2
             else:
                 raise ValueError(f"Disallowed option or positional argument in clean command: {token}")
-        if "--recycle-bin" in seen and "--permanent-delete" in seen:
-            raise ValueError("Clean command cannot combine --recycle-bin and --permanent-delete.")
+        delete_modes = seen & {"--recycle-bin", "--permanent-delete"}
+        if len(delete_modes) != 1:
+            raise ValueError("Clean command must specify exactly one of --recycle-bin or --permanent-delete.")
         return
 
     # Local split canonical grammar
@@ -1033,6 +1034,20 @@ class ToolTip:
             self.hide()
 
 
+def _resolve_ci_secret_warning_obligation(
+    warnings: list[dict[str, Any]],
+    stale_obligation: bool,
+    warned_root: str,
+    resolved_root: str,
+) -> tuple[list[dict[str, Any]], bool, str, bool]:
+    """Resolve a prior secret warning only after inspection proves a different Git root."""
+    if warnings or stale_obligation:
+        if warned_root and resolved_root and resolved_root != warned_root:
+            return [], False, resolved_root, True
+        return warnings, stale_obligation, warned_root, False
+    return warnings, stale_obligation, resolved_root, False
+
+
 def _bind_coalesced_wraplength(
     container: tk.Misc,
     labels: Any,
@@ -1041,16 +1056,21 @@ def _bind_coalesced_wraplength(
     pad: int = 24,
     min_width: int = 120,
     compute_wrap: Optional[Callable[[int], int]] = None,
-) -> None:
-    """Coalesce <Configure> wraplength updates via tracked after_idle and guard redundant writes."""
+) -> Callable[[], None]:
+    """Coalesce wrap updates and clamp them to the container's actual available width."""
     label_list = [labels] if isinstance(labels, tk.Widget) else list(labels)
     state: dict[str, Any] = {
         "after_id": None,
-        "pending_width": 0,
-        "last_width": 0,
         "last_wrap": 0,
         "destroyed": False,
     }
+
+    def _target_for(width: int) -> Optional[int]:
+        if width <= 1:
+            return None
+        available = max(1, width - max(0, pad))
+        requested = compute_wrap(width) if compute_wrap is not None else max(min_wrap, available)
+        return max(1, min(available, int(requested)))
 
     def _apply() -> None:
         state["after_id"] = None
@@ -1059,15 +1079,12 @@ def _bind_coalesced_wraplength(
         try:
             if not container.winfo_exists():
                 return
-            width = state["pending_width"] or int(container.winfo_width() or 0)
+            width = int(container.winfo_width() or 0)
         except tk.TclError:
             return
-        if width <= min_width:
+        target = _target_for(width)
+        if target is None or target == state["last_wrap"]:
             return
-        target = compute_wrap(width) if compute_wrap is not None else max(min_wrap, width - pad)
-        if target == state["last_wrap"]:
-            return
-        state["last_width"] = width
         state["last_wrap"] = target
         for lbl in label_list:
             try:
@@ -1076,22 +1093,22 @@ def _bind_coalesced_wraplength(
             except tk.TclError:
                 pass
 
-    def _on_configure(event: Any) -> None:
-        if state["destroyed"]:
+    def _schedule() -> None:
+        if state["destroyed"] or state["after_id"] is not None:
             return
-        width = int(getattr(event, "width", 0) or 0)
-        if width <= min_width or abs(width - state["last_width"]) < 6:
-            return
-        state["pending_width"] = width
-        if state["after_id"] is not None:
-            try:
-                container.after_cancel(state["after_id"])
-            except tk.TclError:
-                pass
         try:
             state["after_id"] = container.after_idle(_apply)
         except tk.TclError:
             state["after_id"] = None
+
+    def _on_configure(event: Any) -> None:
+        if state["destroyed"]:
+            return
+        width = int(getattr(event, "width", 0) or 0)
+        target = _target_for(width)
+        if target is None or target == state["last_wrap"]:
+            return
+        _schedule()
 
     def _on_destroy(event: Any = None) -> None:
         if event is not None and getattr(event, "widget", None) is not container:
@@ -1105,9 +1122,12 @@ def _bind_coalesced_wraplength(
             except tk.TclError:
                 pass
 
+    # min_width remains accepted for callers from older releases. Actual widget width
+    # is authoritative: even a narrow mapped widget must receive a non-clipping wrap.
+    _ = min_width
     container.bind("<Configure>", _on_configure, add="+")
     container.bind("<Destroy>", _on_destroy, add="+")
-
+    return _schedule
 
 def _release_modal_dialog(window: tk.Toplevel) -> None:
     """Cancel pending modal grab retries and release any active grab before destroy."""
@@ -1220,7 +1240,9 @@ class InlineNotice(ttk.Frame):
         )
         if self._dismiss_btn is not None:
             self._dismiss_btn.pack(side="right", padx=(4, 0))
-        _bind_coalesced_wraplength(self, self._label, min_wrap=220, pad=190, min_width=120)
+        self._refresh_wraplength = _bind_coalesced_wraplength(
+            self._label, self._label, min_wrap=80, pad=0, min_width=1,
+        )
         self._container.grid_remove()
 
     def _invoke_action(self) -> None:
@@ -1250,6 +1272,7 @@ class InlineNotice(ttk.Frame):
             self._action_btn.pack_forget()
         self._container.grid()
         self.grid()
+        self._refresh_wraplength()
 
     def clear(self) -> None:
         self._text.set("")
@@ -1338,7 +1361,6 @@ class ScrollableFrame(ttk.Frame):
         self._width_after_id: str | None = None
         self._destroyed = False
         self._wheel_tag = f"RiriScroll_{id(self)}"
-        self._tagged_widgets: set[int] = set()
 
         self.canvas.bind_class(self._wheel_tag, "<MouseWheel>", self._on_mousewheel, add="+")
         self.canvas.bind_class(self._wheel_tag, "<Button-4>", self._on_mousewheel_button, add="+")
@@ -1351,16 +1373,12 @@ class ScrollableFrame(ttk.Frame):
         self.bind("<Destroy>", self._on_destroy, add="+")
 
     def _attach_wheel_tag(self, widget: tk.Misc) -> None:
-        wid = id(widget)
-        if wid in self._tagged_widgets:
-            return
         if isinstance(widget, self._INDEPENDENT_SCROLL_TYPES):
             return
         try:
             tags = widget.bindtags()
             if self._wheel_tag not in tags:
                 widget.bindtags((*tags, self._wheel_tag))
-            self._tagged_widgets.add(wid)
         except tk.TclError:
             pass
 
@@ -1502,8 +1520,8 @@ class WrappingButtonBar(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self._items: list[tk.Widget] = []
         self._row_frames: list[ttk.Frame] = []
-        self._last_width = 0
         self._last_layout_sig: tuple[tuple[int, ...], ...] = ()
+        self._last_configure_width = 0
         self._relayout_after_id: str | None = None
         self._destroyed = False
         self._on_layout_change = on_layout_change
@@ -1515,7 +1533,6 @@ class WrappingButtonBar(ttk.Frame):
         return button
 
     def relayout(self) -> None:
-        self._last_width = 0
         self._last_layout_sig = ()
         self._perform_relayout(force=True)
 
@@ -1523,15 +1540,14 @@ class WrappingButtonBar(ttk.Frame):
         if self._destroyed:
             return
         avail = int(getattr(event, "width", 0) or 0)
-        if avail <= 40:
+        if avail <= 1:
+            self._last_configure_width = avail
             return
-        if self._last_width and abs(avail - self._last_width) < 6:
+        if avail == self._last_configure_width:
             return
+        self._last_configure_width = avail
         if self._relayout_after_id is not None:
-            try:
-                self.after_cancel(self._relayout_after_id)
-            except tk.TclError:
-                pass
+            return
         try:
             self._relayout_after_id = self.after_idle(self._perform_relayout)
         except tk.TclError:
@@ -1547,9 +1563,8 @@ class WrappingButtonBar(ttk.Frame):
             avail = int(self.winfo_width() or 0)
         except tk.TclError:
             return
-        if avail <= 40:
-            avail = 740
-        self._last_width = avail
+        if avail <= 1:
+            return
         pad = 6
         rows: list[list[tk.Widget]] = []
         current_row: list[tk.Widget] = []
@@ -1597,10 +1612,14 @@ class WrappingButtonBar(ttk.Frame):
         for row_idx, row_widgets in enumerate(rows):
             row_frame = ttk.Frame(self)
             row_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 3))
+            # The row frame and its packed controls are siblings. Keep the frame
+            # below those controls so it cannot occlude their Tk windows.
+            row_frame.lower()
             self._row_frames.append(row_frame)
             for child in row_widgets:
                 try:
                     child.pack(in_=row_frame, side="left", padx=(0, pad))
+                    child.lift()
                 except tk.TclError:
                     pass
         if self._on_layout_change is not None and len(rows) != prev_row_count:
@@ -1924,8 +1943,11 @@ class CleanPlanSheet(tk.Toplevel):
             text=f"Clean Preview — {self.plan.get('target_root', '(unknown)')}",
             font=("Segoe UI", 11, "bold"),
             anchor="w",
+            wraplength=640,
         )
+        self.header_label = header
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(header, header, min_wrap=160, pad=0, min_width=1)
 
         body_row = 1
         if tracked_warning:
@@ -1944,8 +1966,9 @@ class CleanPlanSheet(tk.Toplevel):
                 pady=5,
                 font=("Segoe UI", 9, "bold"),
             )
+            self.warning_label = warn
             warn.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-            _bind_coalesced_wraplength(outer, warn, min_wrap=320, pad=36)
+            _bind_coalesced_wraplength(warn, warn, min_wrap=160, pad=16, min_width=1)
             body_row = 2
 
         text_frame = ttk.Frame(outer)
@@ -2073,11 +2096,17 @@ class UninstallPlanSheet(tk.Toplevel):
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
 
-        ttk.Label(
+        self.step1_heading_label = ttk.Label(
             outer,
             text=f"Step 1 — Remove remote mirror branches first ({repo.slug})",
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=0, column=0, sticky="w", pady=(0, 4))
+            wraplength=640,
+            justify="left",
+        )
+        self.step1_heading_label.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        _bind_coalesced_wraplength(
+            self.step1_heading_label, self.step1_heading_label, min_wrap=160, pad=0, min_width=1,
+        )
 
         warn = tk.Label(
             outer,
@@ -2093,11 +2122,17 @@ class UninstallPlanSheet(tk.Toplevel):
             padx=8,
             pady=5,
         )
+        self.warning_label = warn
         warn.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(warn, warn, min_wrap=160, pad=16, min_width=1)
 
         self.mirror_status_var = tk.StringVar(value="")
-        ttk.Label(outer, textvariable=self.mirror_status_var, wraplength=640, justify="left").grid(
-            row=2, column=0, sticky="ew", pady=(0, 6),
+        self.mirror_status_label = ttk.Label(
+            outer, textvariable=self.mirror_status_var, wraplength=640, justify="left",
+        )
+        self.mirror_status_label.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(
+            self.mirror_status_label, self.mirror_status_label, min_wrap=160, pad=0, min_width=1,
         )
 
         teardown_row = ttk.Frame(outer)
@@ -2130,14 +2165,20 @@ class UninstallPlanSheet(tk.Toplevel):
 
         ttk.Separator(outer, orient="horizontal").grid(row=6, column=0, sticky="ew", pady=6)
 
-        ttk.Label(
+        self.step2_heading_label = ttk.Label(
             outer,
             text="Step 2 — Move local caller workflow to OS Recycle Bin",
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=7, column=0, sticky="w", pady=(0, 4))
+            wraplength=640,
+            justify="left",
+        )
+        self.step2_heading_label.grid(row=7, column=0, sticky="ew", pady=(0, 4))
+        _bind_coalesced_wraplength(
+            self.step2_heading_label, self.step2_heading_label, min_wrap=160, pad=0, min_width=1,
+        )
 
         from .repo_ci_workflow import WORKFLOW_PATH
-        ttk.Label(
+        self.target_path_label = ttk.Label(
             outer,
             text=(
                 f"Target: {repo.root / WORKFLOW_PATH}\n"
@@ -2145,7 +2186,11 @@ class UninstallPlanSheet(tk.Toplevel):
             ),
             wraplength=640,
             justify="left",
-        ).grid(row=8, column=0, sticky="ew", pady=(0, 8))
+        )
+        self.target_path_label.grid(row=8, column=0, sticky="ew", pady=(0, 8))
+        _bind_coalesced_wraplength(
+            self.target_path_label, self.target_path_label, min_wrap=160, pad=0, min_width=1,
+        )
 
         btns = ttk.Frame(outer)
         btns.grid(row=9, column=0, sticky="ew")
@@ -2782,8 +2827,18 @@ class RiriDashboard:
                 self.root.minsize(min_w, min_h)
             if initial:
                 self.root.geometry(f"{init_w}x{init_h}")
-                self.local_actions_bar.relayout()
-                self.ci_actions_bar.relayout()
+                self.root.update_idletasks()
+                for attr in (
+                    "local_actions_bar",
+                    "ci_actions_bar",
+                    "profile_preset_bar",
+                    "ci_settings_bar",
+                    "ci_util_bar",
+                    "ci_secret_bar",
+                ):
+                    bar = getattr(self, attr, None)
+                    if bar is not None:
+                        bar.relayout()
         except Exception:
             pass
 
@@ -3073,6 +3128,7 @@ class RiriDashboard:
 
         # 2. Orthogonal Status Card
         status_box = ttk.LabelFrame(parent, text="CI Mirror Status", padding=5)
+        self.ci_status_box = status_box
         status_box.grid(row=3, column=0, sticky="ew", pady=(0, 5))
         status_box.columnconfigure(1, weight=1)
         status_box.columnconfigure(3, weight=1)
@@ -3106,13 +3162,10 @@ class RiriDashboard:
         )
         self.ci_explicit_branch_entry.pack(side="left")
         self.ci_explicit_branch_row.grid_remove()
-        _bind_coalesced_wraplength(
-            status_box,
-            self._ci_status_labels,
-            min_wrap=140,
-            min_width=200,
-            compute_wrap=lambda w: max(140, (w - 220) // 2),
-        )
+        for status_label in self._ci_status_labels:
+            _bind_coalesced_wraplength(
+                status_label, status_label, min_wrap=80, pad=0, min_width=1,
+            )
 
         # 3. Workflow Settings
         cfg = ttk.LabelFrame(parent, text="Workflow Settings (.github/workflows/riri-ai-slices.yml)", padding=5)
@@ -3120,6 +3173,7 @@ class RiriDashboard:
         cfg.columnconfigure(1, weight=1)
 
         row0 = WrappingButtonBar(cfg)
+        self.ci_settings_bar = row0
         row0.grid(row=0, column=0, columnspan=2, sticky="ew", pady=2)
         banner_pair = ttk.Frame(row0)
         ttk.Label(banner_pair, text="Doc banner").pack(side="left", padx=(0, 6))
@@ -3221,6 +3275,7 @@ class RiriDashboard:
         self.ci_secret_label.grid(row=0, column=0, sticky="ew")
         _bind_coalesced_wraplength(self.ci_secret_frame, self.ci_secret_label, min_wrap=220, pad=24)
         secret_ctl = WrappingButtonBar(self.ci_secret_frame)
+        self.ci_secret_bar = secret_ctl
         secret_ctl.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.ci_show_secrets_btn = secret_ctl.add_button(
             ttk.Button(secret_ctl, text="Show paths", command=self._ci_show_secret_paths)
@@ -3288,13 +3343,6 @@ class RiriDashboard:
         self._install_ci_traces()
         self._load_recent_repos_async()
 
-    def _wrap_ci_status_labels(self, event: Any) -> None:
-        w = int(getattr(event, "width", 0) or 0)
-        if w > 200:
-            half = max(140, (w - 220) // 2)
-            for lbl in self._ci_status_labels:
-                lbl.configure(wraplength=half)
-
     def _install_local_traces(self) -> None:
         for var in (
             self.profile_name, self.output_subfolder, self.output_subfolder_enabled,
@@ -3339,7 +3387,7 @@ class RiriDashboard:
             self._uninstall_refresh_cancel.set()
         self._ci_generation += 1
         self._ci_repo = None
-        self._invalidate_ci_preview_and_secret_ack(preserve_warning=False)
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
         if hasattr(self, "ci_partial_write_notice"):
             self.ci_partial_write_notice.clear()
         if hasattr(self, "ci_post_write_box"):
@@ -3522,13 +3570,21 @@ class RiriDashboard:
         return captured
 
     def _update_profile_buttons(self) -> None:
+        labels_changed = False
         for index, button in enumerate(self.profile_buttons):
             name = str(self.profiles[index].get("name", f"Project {index + 1}"))
             active = " *" if index == self.active_profile and not self.default_preset_active else ""
-            button.configure(
-                text=f"{index + 1} · {name[:10]}{active}",
-                style="ProfileActive.TButton" if (index == self.active_profile and not self.default_preset_active) else "Profile.TButton",
+            text = f"{index + 1} · {name[:10]}{active}"
+            style = (
+                "ProfileActive.TButton"
+                if (index == self.active_profile and not self.default_preset_active)
+                else "Profile.TButton"
             )
+            if str(button.cget("text")) != text or str(button.cget("style")) != style:
+                labels_changed = True
+            button.configure(text=text, style=style)
+        if labels_changed and hasattr(self, "profile_preset_bar"):
+            self.profile_preset_bar.relayout()
 
     def _save_profile(self) -> None:
         if getattr(self, "busy", False):
@@ -4378,6 +4434,8 @@ class RiriDashboard:
         if getattr(self, "_closing", False) or self.busy:
             return
         assert_safe_subprocess_args(args)
+        if workspace == "ci" and args[0] == "clean" and "--recycle-bin" not in args:
+            raise ValueError("GitHub CI Mirror Clean is locked to --recycle-bin.")
         self._run_counter += 1
         op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else self._run_counter
         self._active_operation_id = op_id
@@ -4840,8 +4898,9 @@ class RiriDashboard:
         cancel = self._register_cancel_event(threading.Event())
         self._ci_cancel_event = cancel
         self._ci_repo = None
-        same_secret_root = bool(self._ci_secret_repo_root) and _canonical_path_str(target) == self._ci_secret_repo_root
-        self._invalidate_ci_preview_and_secret_ack(preserve_warning=same_secret_root)
+        # A selected path is not proof of a different canonical Git root. Keep any
+        # prior secret-warning obligation until inspection verifies the new root.
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
         if not preserve_notices:
             self.ci_notice.clear()
         if clear_post_write and hasattr(self, "ci_post_write_box"):
@@ -4873,6 +4932,15 @@ class RiriDashboard:
                 self._discard_cancel_event(cancel)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_ci_inspect_error(self, err: str) -> None:
+        """Invalidate repository state without discharging an unresolved secret warning."""
+        self._ci_repo = None
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+        self._clear_ci_status_card("Inspection failed")
+        self.ci_notice.set("error", err)
+        self.status.set("Repository inspection failed.")
+        self._refresh_ci_capabilities()
 
     def _ci_ignore_text_value(self) -> str:
         if self.ci_ignore_widget is None:
@@ -5124,6 +5192,11 @@ class RiriDashboard:
     def _refresh_ci_capabilities(self) -> None:
         if not hasattr(self, "ci_primary_btn"):
             return
+        action_bar = getattr(self, "ci_actions_bar", None)
+        previous_action_labels = (
+            tuple(str(widget.cget("text")) for widget in action_bar._items)
+            if action_bar is not None else ()
+        )
         repo = self._ci_repo
         unsaved = False
         try:
@@ -5173,6 +5246,10 @@ class RiriDashboard:
             self.ci_pin_upgrade_check.grid()
         else:
             self.ci_pin_upgrade_check.grid_remove()
+        if action_bar is not None:
+            current_action_labels = tuple(str(widget.cget("text")) for widget in action_bar._items)
+            if current_action_labels != previous_action_labels:
+                action_bar.relayout()
 
     def _ci_copy_with_feedback(
         self,
@@ -6051,13 +6128,22 @@ class RiriDashboard:
                 if gen != self._ci_generation:
                     continue
                 new_canon = _canonical_path_str(repo.root) if repo.root is not None else ""
-                prev_canon = getattr(self, "_ci_secret_repo_root", "")
-                if not new_canon or (prev_canon and new_canon != prev_canon):
-                    self._ci_secret_warnings = []
-                    self._ci_secret_stale_obligation = False
+                (
+                    self._ci_secret_warnings,
+                    self._ci_secret_stale_obligation,
+                    self._ci_secret_repo_root,
+                    resolved_prior_warning,
+                ) = _resolve_ci_secret_warning_obligation(
+                    self._ci_secret_warnings,
+                    self._ci_secret_stale_obligation,
+                    getattr(self, "_ci_secret_repo_root", ""),
+                    new_canon,
+                )
+                if resolved_prior_warning:
+                    self._ci_secret_ack_binding = None
+                    self.ci_secret_ack.set(False)
                     if hasattr(self, "ci_secret_frame"):
                         self.ci_secret_frame.grid_remove()
-                self._ci_secret_repo_root = new_canon
                 self._ci_repo = repo
                 if recent is not None:
                     self._ci_recent_repos = tuple(recent)
@@ -6069,17 +6155,7 @@ class RiriDashboard:
                 gen, err = payload
                 if gen != self._ci_generation:
                     continue
-                self._ci_repo = None
-                if hasattr(self, "_invalidate_ci_preview_and_secret_ack"):
-                    self._invalidate_ci_preview_and_secret_ack(preserve_warning=False)
-                if hasattr(self, "_clear_ci_status_card"):
-                    self._clear_ci_status_card("Inspection failed")
-                else:
-                    self.ci_sync_badge.set("Inspection failed")
-                self.ci_notice.set("error", err)
-                self.status.set("Repository inspection failed.")
-                if hasattr(self, "_refresh_ci_capabilities"):
-                    self._refresh_ci_capabilities()
+                self._handle_ci_inspect_error(err)
             elif kind == "ci_doc_banner_done":
                 if len(payload) == 4:
                     gen, banner_root, banner_settings_key, res = payload
