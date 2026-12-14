@@ -26,6 +26,8 @@ from typing import Final, Mapping, Sequence
 import unicodedata
 from urllib.parse import quote, urlsplit
 
+from .repo_scope import is_verified_macos_root_symlink
+
 
 DEFAULT_WORKFLOW_REPO: Final = "ImaterialC/Riri-the-splitter"
 DEFAULT_WORKFLOW_PATH: Final = ".github/workflows/publish-ai-slices.yml"
@@ -554,6 +556,8 @@ def _directories(directory: Path, *, create: bool = False) -> None:
                 return
             path.mkdir(mode=0o700)
             info = path.lstat()
+        if is_verified_macos_root_symlink(path, info):
+            continue
         _require(not _linked(info) and stat.S_ISDIR(info.st_mode), f"Unsafe directory: {path}")
 
 
@@ -857,8 +861,13 @@ def inspect_repository(folder: Path, *, cancel: threading.Event | None = None) -
         _, top = _Git(folder, cancel).run("rev-parse", "--show-toplevel")
         root = Path(top)
         _directories(root)
-        _require(folder.is_relative_to(root), "Unexpected Git root")
-    except (WorkflowError, FileNotFoundError) as exc:
+        _require(
+            folder.resolve(strict=True).is_relative_to(root.resolve(strict=True)),
+            "Unexpected Git root",
+        )
+    except InterruptedError:
+        raise
+    except (WorkflowError, FileNotFoundError, OSError) as exc:
         return Repository(None, warnings=(str(exc),))
     git = _Git(root, cancel)
     warnings = []
@@ -1041,10 +1050,74 @@ _FORBIDDEN_PREVIEW_FLAGS = frozenset({
 })
 
 
+_REQUIRED_PREVIEW_FLAGS = frozenset({
+    "--repo-mode",
+    "--use-repo-root",
+    "--confirm-broad-run",
+    "--repo-handoff-dir=ai-code-slices",
+    "--dry-run",
+})
+_PREVIEW_INT_LIMITS = {
+    f"--{key.replace('_', '-')}": (low, high)
+    for key, low, high in _INTEGER_LIMITS
+}
+
+
 def _assert_safe_preview_argv(args: Sequence[str]) -> None:
+    _require(
+        isinstance(args, (list, tuple))
+        and len(args) >= 7
+        and all(isinstance(arg, str) and not _control(arg) for arg in args),
+        "Unsafe option in CI preview",
+    )
+    _require(
+        args[0] == "split" and bool(args[1].strip()) and not args[1].startswith("-"),
+        "Unsafe option in CI preview",
+    )
+    seen_flags: set[str] = set()
+    required_seen: set[str] = set()
     for arg in args[2:]:
-        _require(arg.partition("=")[0] not in _FORBIDDEN_PREVIEW_FLAGS,
-                 "Unsafe option in CI preview")
+        head, sep, value = arg.partition("=")
+        _require(head not in _FORBIDDEN_PREVIEW_FLAGS, "Unsafe option in CI preview")
+        if arg in _REQUIRED_PREVIEW_FLAGS:
+            _require(arg not in required_seen, "Unsafe option in CI preview")
+            required_seen.add(arg)
+            continue
+        _require(sep == "=", "Unsafe option in CI preview")
+        if head == "--ignore":
+            _require(
+                bool(value.strip()) and not value.strip().startswith(("-", "!")),
+                "Unsafe option in CI preview",
+            )
+            continue
+        _require(head not in seen_flags, "Unsafe option in CI preview")
+        seen_flags.add(head)
+        if head == "--inject-doc-banner":
+            _require(value in _BANNERS, "Unsafe option in CI preview")
+        elif head in _PREVIEW_INT_LIMITS:
+            low, high = _PREVIEW_INT_LIMITS[head]
+            _require(bool(re.fullmatch(r"[1-9][0-9]{0,7}", value)), "Unsafe option in CI preview")
+            parsed = int(value)
+            _require(low <= parsed <= high, "Unsafe option in CI preview")
+        elif head == "--max-file-mb":
+            _require(
+                bool(re.fullmatch(r"(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,9})?", value)),
+                "Unsafe option in CI preview",
+            )
+            try:
+                size = Decimal(value)
+            except Exception:
+                raise WorkflowError("Unsafe option in CI preview") from None
+            _require(
+                size.is_finite()
+                and 0 < size <= 256
+                and size.as_tuple().exponent >= -9
+                and size >= _ONE_BYTE_MIB,
+                "Unsafe option in CI preview",
+            )
+        else:
+            raise WorkflowError("Unsafe option in CI preview")
+    _require(required_seen == _REQUIRED_PREVIEW_FLAGS, "Unsafe option in CI preview")
 
 
 def build_ci_preview_argv(root: Path, settings: CISettings) -> list[str]:

@@ -634,6 +634,16 @@ assert all(name not in sys.modules for name in (
             self.assertNotIn(flag, {a.split("=")[0] for a in argv})
             with self.assertRaises(ci.WorkflowError):
                 ci._assert_safe_preview_argv(["split", str(ROOT), flag + "=value"])
+        for bad_argv in (
+            [*argv[:-1], "--max-file-mb=0"],
+            [*argv, "--repo-mod"],
+            [*argv, "--include-sens"],
+            [*argv, "-o", "out"],
+            [*argv, "extra-positional"],
+            [*argv, "--max-lines=700"],
+        ):
+            with self.subTest(bad_argv=bad_argv), self.assertRaises(ci.WorkflowError):
+                ci._assert_safe_preview_argv(bad_argv)
         off = ci.build_ci_preview_argv(ROOT, ci.CISettings(inject_doc_banner="off", ignore_patterns=()))
         self.assertFalse(any(a.startswith(("--ignore", "--inject-doc-banner")) for a in off))
 
@@ -730,6 +740,115 @@ assert all(name not in sys.modules for name in (
                 with self.assertRaisesRegex(ci.WorkflowError, "timed out"):
                     git.run("ls-remote", "origin", "HEAD")
             child.kill.assert_called_once()
+
+    def test_macos_var_alias_allowed_only_for_verified_os_root_and_arbitrary_symlinks_rejected(self):
+        from types import SimpleNamespace
+        from riri_splitter import repo_scope
+
+        # Positive OS-owned /var -> /private/var alias check + lexical/canonical inspect_repository containment.
+        dir_stat = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_file_attributes=0)
+        var_link_stat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0, st_file_attributes=0)
+        real_os_lstat = os.lstat
+        real_os_stat = os.stat
+        real_os_readlink = os.readlink
+        real_os_realpath = os.path.realpath
+
+        def fake_lstat(p):
+            if Path(p) == Path("/var"):
+                return var_link_stat
+            return real_os_lstat(p)
+
+        def fake_stat(p):
+            if Path(p) == Path("/var"):
+                return dir_stat
+            return real_os_stat(p)
+
+        def fake_readlink(p):
+            if Path(p) == Path("/var"):
+                return "private/var"
+            return real_os_readlink(p)
+
+        def fake_realpath(p):
+            if Path(p) == Path("/var"):
+                return "/private/var"
+            return real_os_realpath(p)
+
+        with patch.object(repo_scope.sys, "platform", "darwin"), \
+                patch.object(repo_scope.os, "lstat", side_effect=fake_lstat), \
+                patch.object(repo_scope.os, "stat", side_effect=fake_stat), \
+                patch.object(repo_scope.os, "readlink", side_effect=fake_readlink), \
+                patch.object(repo_scope.os.path, "realpath", side_effect=fake_realpath):
+            self.assertTrue(repo_scope.is_verified_macos_root_symlink(Path("/var"), var_link_stat))
+
+            # Non-root uid or wrong target on /var must fail closed.
+            bad_uid_stat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=501, st_file_attributes=0)
+            self.assertFalse(repo_scope.is_verified_macos_root_symlink(Path("/var"), bad_uid_stat))
+            self.assertFalse(repo_scope.is_verified_macos_root_symlink(Path("/var/evil"), var_link_stat))
+
+            # Verify _directories accepts verified macOS /var alias while rejecting arbitrary symlinks.
+            var_repo_workflows = Path("/var/folders/xx/repo/.github/workflows")
+            safe_map = {
+                Path("/"): dir_stat,
+                Path("/var"): var_link_stat,
+                Path("/var/folders"): dir_stat,
+                Path("/var/folders/xx"): dir_stat,
+                Path("/var/folders/xx/repo"): dir_stat,
+                Path("/var/folders/xx/repo/.github"): dir_stat,
+                Path("/var/folders/xx/repo/.github/workflows"): dir_stat,
+            }
+            with patch.object(Path, "is_absolute", return_value=True), \
+                    patch.object(Path, "lstat", autospec=True, side_effect=lambda p: safe_map[p]):
+                ci._directories(var_repo_workflows)
+
+            evil_map = dict(safe_map)
+            evil_map[Path("/var/folders/xx/repo/.github")] = var_link_stat
+            with patch.object(Path, "is_absolute", return_value=True), \
+                    patch.object(Path, "lstat", autospec=True, side_effect=lambda p: evil_map[p]):
+                with self.assertRaisesRegex(ci.WorkflowError, "Unsafe directory"):
+                    ci._directories(var_repo_workflows)
+
+        # Positive lexical /var folder vs canonical /private/var Git toplevel containment check.
+        with tempfile.TemporaryDirectory() as td:
+            real_repo = Path(td).resolve()
+            nested = real_repo / "sub"
+            nested.mkdir()
+            lexical_nested = Path("/var/folders/xx/repo/sub")
+            canonical_nested = nested
+            canonical_root = real_repo
+            with patch.object(ci, "_directories"), \
+                    patch.object(ci, "_duplicates", return_value=()), \
+                    patch.object(ci, "_read", return_value=None), \
+                    patch.object(ci, "_legacy", return_value=()), \
+                    patch.object(ci, "_ignore_checks", return_value=()), \
+                    patch.object(ci._Git, "run", side_effect=[
+                        (0, str(real_repo)),
+                        (0, "https://github.com/owner/repo"),
+                        (0, "refs/remotes/origin/main"),
+                        (0, ""),
+                        (0, ""),
+                    ]), \
+                    patch.object(Path, "absolute", autospec=True, return_value=lexical_nested), \
+                    patch.object(Path, "resolve", autospec=True, side_effect=lambda p, strict=False: canonical_nested if p == lexical_nested else canonical_root):
+                repo_res = ci.inspect_repository(lexical_nested)
+            self.assertEqual(repo_res.root, real_repo)
+            self.assertEqual(repo_res.slug, "owner/repo")
+
+    def test_real_filesystem_arbitrary_symlink_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            real_repo = Path(td).resolve()
+            nested = real_repo / "sub"
+            nested.mkdir()
+            # Negative: arbitrary symlink inside real temp directory still fails closed.
+            evil_link = real_repo / "evil_link"
+            try:
+                evil_link.symlink_to(nested, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            with self.assertRaisesRegex(ci.WorkflowError, "Unsafe directory"):
+                ci._directories(evil_link)
+            bad_repo = ci.inspect_repository(evil_link)
+            self.assertIsNone(bad_repo.root)
+            self.assertTrue(any("Unsafe directory" in w for w in bad_repo.warnings))
 
 
 if __name__ == "__main__":

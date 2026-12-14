@@ -2,7 +2,7 @@
 """Riri Splitter v4 desktop dashboard: Local Split and GitHub CI Mirror."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -287,8 +287,32 @@ def build_clean_engine_args(
     return args
 
 
+def _canonical_path_str(path: str | os.PathLike[str]) -> str:
+    """Normalize a path lexically/canonically without calling Path.resolve()."""
+    return os.path.realpath(os.path.abspath(os.fspath(path)))
+
+
+def _workflow_baseline_hash(raw: Optional[bytes]) -> str:
+    """Return an immutable fingerprint for workflow file baseline bytes."""
+    if raw is None:
+        return "ABSENT"
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class _CIOperationIdentity:
+    """Immutable binding for CI plan, review, apply, and clean lifecycles."""
+
+    operation_id: int
+    workspace: str
+    repo_generation: int
+    canonical_root: str
+    settings_fingerprint: str
+    workflow_baseline_hash: str
+
+
 def format_clean_confirmation_text(plan: Mapping[str, Any]) -> str:
-    """Format a deterministic preview of exact targets and preserved items."""
+    """Format a complete, untruncated preview of exact targets and preserved items."""
     mode = (
         "Move to Recycle Bin"
         if plan.get("delete_mode") == "recycle_bin"
@@ -309,18 +333,14 @@ def format_clean_confirmation_text(plan: Mapping[str, Any]) -> str:
     if not targets:
         lines.append("(none)")
     else:
-        lines.extend(f"  - {item}" for item in targets[:15])
-        if len(targets) > 15:
-            lines.append(f"  ... and {len(targets) - 15} more")
+        lines.extend(f"  - {item}" for item in targets)
     if restore_in_place:
         lines.extend(["", "Restore (strip Riri banner in-place):"])
-        for item in restore_in_place[:15]:
+        for item in restore_in_place:
             if isinstance(item, Mapping):
                 lines.append(
                     f"  - {item.get('path', '(unknown)')}: {item.get('reason', 'Strip Riri banner in-place')}"
                 )
-        if len(restore_in_place) > 15:
-            lines.append(f"  ... and {len(restore_in_place) - 15} more")
     lines.extend([
         "",
         "Will remove container folder itself: "
@@ -331,11 +351,9 @@ def format_clean_confirmation_text(plan: Mapping[str, Any]) -> str:
     if not preserved:
         lines.append("(none)")
     else:
-        for item in preserved[:15]:
+        for item in preserved:
             if isinstance(item, Mapping):
                 lines.append(f"  {item.get('path', '(unknown)')}: {item.get('reason', 'preserved')}")
-        if len(preserved) > 15:
-            lines.append(f"  ... and {len(preserved) - 15} more")
     lines.extend(["", str(plan.get("message", ""))])
     return "\n".join(lines)
 
@@ -530,23 +548,130 @@ def detect_manifest_free_pack_error(pack_dir: Path) -> Optional[str]:
         return None
 
 
-def assert_safe_subprocess_args(args: list[str] | tuple[str, ...]) -> None:
-    """Fail closed if any GUI dispatch attempts executable local --repo-mode writes."""
-    if not args:
-        raise ValueError("Empty engine command.")
-    has_repo_mode = any(
-        arg == "--repo-mode" or arg.startswith("--repo-mode=") for arg in args
-    )
-    if not has_repo_mode:
-        return
-    if args[0] != "split" or "--dry-run" not in args:
-        raise ValueError("GUI refuses executable --repo-mode commands without --dry-run.")
-    required = {"--use-repo-root", "--confirm-broad-run", "--repo-handoff-dir=ai-code-slices", "--dry-run"}
-    if not required.issubset(set(args)):
-        raise ValueError("CI Preview command is missing mandatory locked safety arguments.")
-    from .repo_ci_workflow import _assert_safe_preview_argv
+_LOCAL_SPLIT_VALUE_FLAGS = frozenset({
+    "--output",
+    "--max-lines",
+    "--parts",
+    "--max-bytes",
+    "--max-tokens",
+    "--threshold-lines",
+    "--threshold-bytes",
+    "--context-lines",
+    "--max-file-mb",
+    "--encoding",
+    "--extensions",
+})
+_LOCAL_SPLIT_BOOL_FLAGS = frozenset({
+    "--compact-output",
+    "--no-subpart",
+    "--create-gitignore",
+    "--no-recursive",
+    "--all-extensions",
+    "--include-sensitive",
+    "--force",
+    "--dry-run",
+    "--confirm-existing",
+    "--purge-existing",
+    "--check-integrity",
+})
+_LOCAL_SPLIT_EXISTING_ACTION_FLAGS = frozenset({
+    "--confirm-existing",
+    "--purge-existing",
+    "--check-integrity",
+})
 
-    _assert_safe_preview_argv(args)
+
+def assert_safe_subprocess_args(args: list[str] | tuple[str, ...]) -> None:
+    """Enforce a strict canonical allowlist grammar before GUI subprocess dispatch."""
+    if not isinstance(args, (list, tuple)) or not args:
+        raise ValueError("Empty engine command.")
+    if any(not isinstance(arg, str) or any(ch in arg for ch in "\x00\r\n") for arg in args):
+        raise ValueError("Engine command contains invalid argument characters.")
+
+    subcommand = args[0]
+    if subcommand not in {"split", "verify", "join", "clean"}:
+        raise ValueError(f"Unsupported GUI engine subcommand: {subcommand!r}")
+    if len(args) < 2 or not args[1].strip() or args[1].startswith("-"):
+        raise ValueError("Engine command requires a valid non-option target path.")
+
+    has_repo_mode = any(
+        arg == "--repo-mode" or arg.startswith("--repo-mode=") or arg.startswith("--repo-m")
+        for arg in args[1:]
+    )
+    if has_repo_mode:
+        if subcommand != "split" or "--dry-run" not in args[2:]:
+            raise ValueError("GUI refuses executable --repo-mode commands without --dry-run.")
+        required = {"--use-repo-root", "--confirm-broad-run", "--repo-handoff-dir=ai-code-slices", "--dry-run"}
+        if not required.issubset(set(args[2:])):
+            raise ValueError("CI Preview command is missing mandatory locked safety arguments.")
+        from .repo_ci_workflow import _assert_safe_preview_argv
+
+        _assert_safe_preview_argv(args)
+        return
+
+    rest = list(args[2:])
+    if subcommand == "verify":
+        if rest:
+            raise ValueError("Unexpected option or positional argument in verify command.")
+        return
+
+    if subcommand == "join":
+        if len(rest) != 2 or rest[0] != "--output" or not rest[1].strip():
+            raise ValueError("Join command must match ['join', <folder>, '--output', <destination>].")
+        return
+
+    if subcommand == "clean":
+        seen: set[str] = set()
+        idx = 0
+        while idx < len(rest):
+            token = rest[idx]
+            if token in {"--recycle-bin", "--permanent-delete", "--dry-run", "--yes"}:
+                if token in seen:
+                    raise ValueError(f"Duplicate option in clean command: {token}")
+                seen.add(token)
+                idx += 1
+            elif token == "--output-base":
+                if token in seen or idx + 1 >= len(rest) or not rest[idx + 1].strip():
+                    raise ValueError("Invalid --output-base option in clean command.")
+                seen.add(token)
+                idx += 2
+            else:
+                raise ValueError(f"Disallowed option or positional argument in clean command: {token}")
+        if "--recycle-bin" in seen and "--permanent-delete" in seen:
+            raise ValueError("Clean command cannot combine --recycle-bin and --permanent-delete.")
+        return
+
+    # Local split canonical grammar
+    seen_split: set[str] = set()
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token in _LOCAL_SPLIT_BOOL_FLAGS:
+            if token in seen_split:
+                raise ValueError(f"Duplicate option in split command: {token}")
+            seen_split.add(token)
+            idx += 1
+        elif token == "--ignore":
+            if idx + 1 >= len(rest):
+                raise ValueError("Missing value for --ignore in split command.")
+            idx += 2
+        elif token in _LOCAL_SPLIT_VALUE_FLAGS:
+            if token in seen_split or idx + 1 >= len(rest):
+                raise ValueError(f"Duplicate or incomplete option in split command: {token}")
+            val = rest[idx + 1]
+            if token == "--max-file-mb":
+                try:
+                    parsed_mb = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid --max-file-mb value in split command.") from None
+                if not math.isfinite(parsed_mb) or parsed_mb < 0:
+                    raise ValueError("Invalid --max-file-mb value in split command.")
+            seen_split.add(token)
+            idx += 2
+        else:
+            raise ValueError(f"Disallowed option, abbreviation, or positional argument in split command: {token}")
+    if len(seen_split & _LOCAL_SPLIT_EXISTING_ACTION_FLAGS) > 1:
+        raise ValueError("Split command cannot combine existing-output action flags.")
 
 
 def compute_local_widget_states(
@@ -608,6 +733,7 @@ def compute_ci_capabilities(
     update_pin: bool = False,
     secret_warning_count: int = 0,
     secret_acked: bool = False,
+    stale_previously_warned: bool = False,
     busy: bool = False,
     mutating: bool = False,
 ) -> dict[str, Any]:
@@ -658,9 +784,12 @@ def compute_ci_capabilities(
     if has_blocking_slices:
         blockers.append("Existing or unverified ai-code-slices/ blocks publication; clean it first.")
 
-    secret_blocked = secret_warning_count > 0 and not secret_acked
+    secret_blocked = (secret_warning_count > 0 and not secret_acked) or bool(stale_previously_warned)
     if secret_blocked:
-        blockers.append("Acknowledge secret-pattern warnings from CI Preview before writing.")
+        if secret_warning_count > 0 and not secret_acked:
+            blockers.append("Acknowledge secret-pattern warnings from CI Preview before writing.")
+        else:
+            blockers.append("Run a fresh complete CI Preview to resolve prior secret-pattern warnings before writing.")
 
     pin_upgrade_available = (
         ownership in {"riri_canonical_active", "riri_canonical_paused"}
@@ -904,6 +1033,157 @@ class ToolTip:
             self.hide()
 
 
+def _bind_coalesced_wraplength(
+    container: tk.Misc,
+    labels: Any,
+    *,
+    min_wrap: int = 200,
+    pad: int = 24,
+    min_width: int = 120,
+    compute_wrap: Optional[Callable[[int], int]] = None,
+) -> None:
+    """Coalesce <Configure> wraplength updates via tracked after_idle and guard redundant writes."""
+    label_list = [labels] if isinstance(labels, tk.Widget) else list(labels)
+    state: dict[str, Any] = {
+        "after_id": None,
+        "pending_width": 0,
+        "last_width": 0,
+        "last_wrap": 0,
+        "destroyed": False,
+    }
+
+    def _apply() -> None:
+        state["after_id"] = None
+        if state["destroyed"]:
+            return
+        try:
+            if not container.winfo_exists():
+                return
+            width = state["pending_width"] or int(container.winfo_width() or 0)
+        except tk.TclError:
+            return
+        if width <= min_width:
+            return
+        target = compute_wrap(width) if compute_wrap is not None else max(min_wrap, width - pad)
+        if target == state["last_wrap"]:
+            return
+        state["last_width"] = width
+        state["last_wrap"] = target
+        for lbl in label_list:
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(wraplength=target)
+            except tk.TclError:
+                pass
+
+    def _on_configure(event: Any) -> None:
+        if state["destroyed"]:
+            return
+        width = int(getattr(event, "width", 0) or 0)
+        if width <= min_width or abs(width - state["last_width"]) < 6:
+            return
+        state["pending_width"] = width
+        if state["after_id"] is not None:
+            try:
+                container.after_cancel(state["after_id"])
+            except tk.TclError:
+                pass
+        try:
+            state["after_id"] = container.after_idle(_apply)
+        except tk.TclError:
+            state["after_id"] = None
+
+    def _on_destroy(event: Any = None) -> None:
+        if event is not None and getattr(event, "widget", None) is not container:
+            return
+        state["destroyed"] = True
+        aid = state["after_id"]
+        state["after_id"] = None
+        if aid is not None:
+            try:
+                container.after_cancel(aid)
+            except tk.TclError:
+                pass
+
+    container.bind("<Configure>", _on_configure, add="+")
+    container.bind("<Destroy>", _on_destroy, add="+")
+
+
+def _release_modal_dialog(window: tk.Toplevel) -> None:
+    """Cancel pending modal grab retries and release any active grab before destroy."""
+    state = getattr(window, "_riri_modal_state", None)
+    if isinstance(state, dict):
+        state["released"] = True
+        aid = state.get("after_id")
+        state["after_id"] = None
+        if aid is not None:
+            try:
+                window.after_cancel(aid)
+            except tk.TclError:
+                pass
+    try:
+        if window.winfo_exists() and window.grab_current() is window:
+            window.grab_release()
+    except tk.TclError:
+        pass
+
+
+def _present_modal_dialog(
+    window: tk.Toplevel,
+    parent: tk.Misc,
+    *,
+    focus_widget: Optional[tk.Misc] = None,
+) -> None:
+    """Present a modal Toplevel safely on Windows, Linux, and macOS Aqua without blocking."""
+    try:
+        if parent.winfo_exists() and parent.winfo_viewable():
+            window.transient(parent)
+    except tk.TclError:
+        pass
+    try:
+        window.deiconify()
+        window.lift()
+    except tk.TclError:
+        return
+
+    state: dict[str, Any] = {"after_id": None, "released": False}
+    window._riri_modal_state = state  # type: ignore[attr-defined]
+
+    def _on_destroy(event: Any = None) -> None:
+        if event is None or getattr(event, "widget", None) is window:
+            _release_modal_dialog(window)
+
+    def _try_grab(attempt: int = 0) -> None:
+        state["after_id"] = None
+        if state["released"]:
+            return
+        try:
+            if not window.winfo_exists():
+                return
+            if window.winfo_viewable():
+                window.grab_set()
+                target = focus_widget if focus_widget is not None and focus_widget.winfo_exists() else window
+                target.focus_set()
+                return
+        except tk.TclError:
+            pass
+        if attempt < 12:
+            try:
+                state["after_id"] = window.after(15, _try_grab, attempt + 1)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                if window.winfo_exists():
+                    target = focus_widget if focus_widget is not None and focus_widget.winfo_exists() else window
+                    target.focus_set()
+            except tk.TclError:
+                pass
+
+    window.bind("<Destroy>", _on_destroy, add="+")
+    _try_grab(0)
+
+
 class InlineNotice(ttk.Frame):
     """Persistent non-modal inline banner for actionable errors, warnings, and hints."""
 
@@ -940,15 +1220,8 @@ class InlineNotice(ttk.Frame):
         )
         if self._dismiss_btn is not None:
             self._dismiss_btn.pack(side="right", padx=(4, 0))
-        self._last_width = 0
-        self.bind("<Configure>", self._on_configure, add="+")
+        _bind_coalesced_wraplength(self, self._label, min_wrap=220, pad=190, min_width=120)
         self._container.grid_remove()
-
-    def _on_configure(self, event: Any) -> None:
-        width = int(getattr(event, "width", 0) or 0)
-        if width > 120 and abs(width - self._last_width) >= 8:
-            self._last_width = width
-            self._label.configure(wraplength=max(220, width - 190))
 
     def _invoke_action(self) -> None:
         if self._action_cb is not None:
@@ -987,18 +1260,37 @@ class InlineNotice(ttk.Frame):
 
 
 class StatusToast:
-    """Non-blocking transient feedback helper for bottom status and button flash."""
+    """Non-blocking transient feedback helper for bottom status and tracked button flash."""
 
     def __init__(self, root: tk.Misc, status_var: tk.StringVar) -> None:
         self.root = root
         self.status_var = status_var
         self._flash_tokens: dict[int, int] = {}
+        self._flash_after_ids: dict[int, str] = {}
+        self._cancelled = False
 
     def show(self, message: str) -> None:
         self.status_var.set(message)
 
+    def cancel_all(self) -> None:
+        self._cancelled = True
+        for key, after_id in list(self._flash_after_ids.items()):
+            self._flash_after_ids.pop(key, None)
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
     def flash_button(self, button: ttk.Button, original_text: str, flash_text: str = "Copied ✓", ms: int = 1500) -> None:
+        if self._cancelled:
+            return
         key = id(button)
+        prev_after = self._flash_after_ids.pop(key, None)
+        if prev_after is not None:
+            try:
+                self.root.after_cancel(prev_after)
+            except tk.TclError:
+                pass
         token = self._flash_tokens.get(key, 0) + 1
         self._flash_tokens[key] = token
         try:
@@ -1008,7 +1300,8 @@ class StatusToast:
             return
 
         def restore() -> None:
-            if self._flash_tokens.get(key) != token:
+            self._flash_after_ids.pop(key, None)
+            if self._cancelled or self._flash_tokens.get(key) != token:
                 return
             try:
                 if button.winfo_exists():
@@ -1017,7 +1310,7 @@ class StatusToast:
                 pass
 
         try:
-            self.root.after(ms, restore)
+            self._flash_after_ids[key] = self.root.after(ms, restore)
         except tk.TclError:
             pass
 
@@ -1025,7 +1318,9 @@ class StatusToast:
 class ScrollableFrame(ttk.Frame):
     """Scrollable viewport whose inner content adapts to width without Configure loops."""
 
-    def __init__(self, parent: tk.Misc, *, initial_height: int = 240) -> None:
+    _INDEPENDENT_SCROLL_TYPES = (tk.Text, ttk.Treeview, ttk.Combobox)
+
+    def __init__(self, parent: tk.Misc, *, initial_height: int = 160) -> None:
         super().__init__(parent)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -1037,102 +1332,292 @@ class ScrollableFrame(ttk.Frame):
         self.inner = ttk.Frame(self.canvas, padding=4)
         self._window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self._last_canvas_w = 0
+        self._pending_canvas_w = 0
+        self._last_scrollregion: tuple[int, int, int, int] | None = None
+        self._scroll_after_id: str | None = None
+        self._width_after_id: str | None = None
+        self._destroyed = False
+        self._wheel_tag = f"RiriScroll_{id(self)}"
+        self._tagged_widgets: set[int] = set()
+
+        self.canvas.bind_class(self._wheel_tag, "<MouseWheel>", self._on_mousewheel, add="+")
+        self.canvas.bind_class(self._wheel_tag, "<Button-4>", self._on_mousewheel_button, add="+")
+        self.canvas.bind_class(self._wheel_tag, "<Button-5>", self._on_mousewheel_button, add="+")
+        self._attach_wheel_tag(self.canvas)
+        self._attach_wheel_tag(self.inner)
+
         self.inner.bind("<Configure>", self._on_inner_configure, add="+")
         self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
-        self.canvas.bind("<Enter>", self._bind_wheel, add="+")
-        self.canvas.bind("<Leave>", self._unbind_wheel, add="+")
         self.bind("<Destroy>", self._on_destroy, add="+")
 
-    def _on_inner_configure(self, _event: Any = None) -> None:
+    def _attach_wheel_tag(self, widget: tk.Misc) -> None:
+        wid = id(widget)
+        if wid in self._tagged_widgets:
+            return
+        if isinstance(widget, self._INDEPENDENT_SCROLL_TYPES):
+            return
         try:
-            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+            tags = widget.bindtags()
+            if self._wheel_tag not in tags:
+                widget.bindtags((*tags, self._wheel_tag))
+            self._tagged_widgets.add(wid)
+        except tk.TclError:
+            pass
+
+    def bind_wheel_scope(self) -> None:
+        """Attach scoped wheel bindtag to non-scrolling descendants without bind_all."""
+        if self._destroyed:
+            return
+        pending: list[tk.Misc] = [self.inner]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, self._INDEPENDENT_SCROLL_TYPES):
+                continue
+            self._attach_wheel_tag(current)
+            try:
+                pending.extend(current.winfo_children())
+            except tk.TclError:
+                pass
+
+    def _on_inner_configure(self, _event: Any = None) -> None:
+        if self._destroyed:
+            return
+        if self._scroll_after_id is not None:
+            try:
+                self.after_cancel(self._scroll_after_id)
+            except tk.TclError:
+                pass
+        try:
+            self._scroll_after_id = self.after_idle(self._sync_scrollregion)
+        except tk.TclError:
+            self._scroll_after_id = None
+
+    def _sync_scrollregion(self) -> None:
+        self._scroll_after_id = None
+        if self._destroyed:
+            return
+        try:
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            if bbox and bbox != self._last_scrollregion:
+                self._last_scrollregion = bbox
+                self.canvas.configure(scrollregion=bbox)
+            self.bind_wheel_scope()
         except tk.TclError:
             pass
 
     def _on_canvas_configure(self, event: Any) -> None:
+        if self._destroyed:
+            return
         width = int(getattr(event, "width", 0) or 0)
         if width > 20 and width != self._last_canvas_w:
-            self._last_canvas_w = width
+            self._pending_canvas_w = width
+            if self._width_after_id is not None:
+                try:
+                    self.after_cancel(self._width_after_id)
+                except tk.TclError:
+                    pass
             try:
+                self._width_after_id = self.after_idle(self._sync_canvas_width)
+            except tk.TclError:
+                self._width_after_id = None
+
+    def _sync_canvas_width(self) -> None:
+        self._width_after_id = None
+        if self._destroyed:
+            return
+        width = self._pending_canvas_w
+        if width <= 20 or width == self._last_canvas_w:
+            return
+        try:
+            if self.canvas.winfo_exists():
+                self._last_canvas_w = width
                 self.canvas.itemconfigure(self._window_id, width=width)
+        except tk.TclError:
+            pass
+
+    def _can_scroll_event(self, event: Any) -> bool:
+        if self._destroyed:
+            return False
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, self._INDEPENDENT_SCROLL_TYPES):
+            return False
+        try:
+            if not self.canvas.winfo_exists() or not self.canvas.winfo_ismapped():
+                return False
+            bbox = self.canvas.bbox("all")
+            if not bbox:
+                return False
+            content_h = bbox[3] - bbox[1]
+            return content_h > self.canvas.winfo_height()
+        except tk.TclError:
+            return False
+
+    def _on_mousewheel(self, event: Any) -> None:
+        if not self._can_scroll_event(event):
+            return
+        delta = int(getattr(event, "delta", 0) or 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+            try:
+                self.canvas.yview_scroll(step, "units")
             except tk.TclError:
                 pass
 
-    def _on_mousewheel(self, event: Any) -> None:
-        try:
-            bbox = self.canvas.bbox("all")
-            if not bbox:
-                return
-            content_h = bbox[3] - bbox[1]
-            if content_h <= self.canvas.winfo_height():
-                return
-            delta = getattr(event, "delta", 0)
-            if delta:
-                step = -1 if delta > 0 else 1
-                self.canvas.yview_scroll(step, "units")
-        except tk.TclError:
-            pass
-
-    def _bind_wheel(self, _event: Any = None) -> None:
-        try:
-            self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        except tk.TclError:
-            pass
-
-    def _unbind_wheel(self, _event: Any = None) -> None:
-        try:
-            self.canvas.unbind_all("<MouseWheel>")
-        except tk.TclError:
-            pass
+    def _on_mousewheel_button(self, event: Any) -> None:
+        if not self._can_scroll_event(event):
+            return
+        num = getattr(event, "num", None)
+        if num in (4, 5):
+            try:
+                self.canvas.yview_scroll(-1 if num == 4 else 1, "units")
+            except tk.TclError:
+                pass
 
     def _on_destroy(self, event: Any = None) -> None:
-        if event is None or getattr(event, "widget", None) is self:
-            self._unbind_wheel()
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._destroyed = True
+        for attr in ("_scroll_after_id", "_width_after_id"):
+            aid = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.canvas.unbind_class(self._wheel_tag, seq)
+            except tk.TclError:
+                pass
 
 
 class WrappingButtonBar(ttk.Frame):
-    """Action bar that wraps buttons across rows without ghost uniform columns."""
+    """Action bar that wraps controls into independent row frames without shared-column overflow."""
 
-    def __init__(self, parent: tk.Misc) -> None:
+    def __init__(self, parent: tk.Misc, *, on_layout_change: Optional[Callable[[], Any]] = None) -> None:
         super().__init__(parent)
-        self._items: list[ttk.Button] = []
+        self.columnconfigure(0, weight=1)
+        self._items: list[tk.Widget] = []
+        self._row_frames: list[ttk.Frame] = []
         self._last_width = 0
-        self.bind("<Configure>", self._relayout, add="+")
+        self._last_layout_sig: tuple[tuple[int, ...], ...] = ()
+        self._relayout_after_id: str | None = None
+        self._destroyed = False
+        self._on_layout_change = on_layout_change
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
 
-    def add_button(self, button: ttk.Button) -> ttk.Button:
+    def add_button(self, button: tk.Widget) -> Any:
         self._items.append(button)
         return button
 
     def relayout(self) -> None:
         self._last_width = 0
-        self._relayout(None)
+        self._last_layout_sig = ()
+        self._perform_relayout(force=True)
 
-    def _relayout(self, event: Any) -> None:
+    def _on_configure(self, event: Any) -> None:
+        if self._destroyed:
+            return
+        avail = int(getattr(event, "width", 0) or 0)
+        if avail <= 40:
+            return
+        if self._last_width and abs(avail - self._last_width) < 6:
+            return
+        if self._relayout_after_id is not None:
+            try:
+                self.after_cancel(self._relayout_after_id)
+            except tk.TclError:
+                pass
         try:
-            avail = int(getattr(event, "width", 0) or self.winfo_width() or 0)
+            self._relayout_after_id = self.after_idle(self._perform_relayout)
+        except tk.TclError:
+            self._relayout_after_id = None
+
+    def _perform_relayout(self, *, force: bool = False) -> None:
+        self._relayout_after_id = None
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            avail = int(self.winfo_width() or 0)
         except tk.TclError:
             return
         if avail <= 40:
             avail = 740
-        if self._last_width and abs(avail - self._last_width) < 6 and event is not None:
-            return
         self._last_width = avail
-        row = 0
-        col = 0
-        used_w = 0
         pad = 6
+        rows: list[list[tk.Widget]] = []
+        current_row: list[tk.Widget] = []
+        used_w = 0
+        live: list[tk.Widget] = []
         for child in self._items:
             try:
                 if not child.winfo_exists():
                     continue
-                req_w = max(72, child.winfo_reqwidth())
-                if col > 0 and used_w + req_w + pad > avail:
-                    row += 1
-                    col = 0
-                    used_w = 0
-                child.grid(row=row, column=col, sticky="w", padx=(0, pad), pady=(0, 3))
-                used_w += req_w + pad
-                col += 1
+                live.append(child)
+                req_w = max(48, int(child.winfo_reqwidth()))
+                needed = req_w if not current_row else (req_w + pad)
+                if current_row and used_w + needed > avail:
+                    rows.append(current_row)
+                    current_row = [child]
+                    used_w = req_w
+                else:
+                    current_row.append(child)
+                    used_w += needed
+            except tk.TclError:
+                pass
+        if current_row:
+            rows.append(current_row)
+
+        sig = tuple(tuple(id(w) for w in row) for row in rows)
+        if not force and sig == self._last_layout_sig:
+            return
+        prev_row_count = len(self._row_frames)
+        self._last_layout_sig = sig
+
+        for child in live:
+            try:
+                child.pack_forget()
+                child.grid_forget()
+            except tk.TclError:
+                pass
+        for frame in self._row_frames:
+            try:
+                if frame.winfo_exists():
+                    frame.destroy()
+            except tk.TclError:
+                pass
+        self._row_frames = []
+
+        for row_idx, row_widgets in enumerate(rows):
+            row_frame = ttk.Frame(self)
+            row_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 3))
+            self._row_frames.append(row_frame)
+            for child in row_widgets:
+                try:
+                    child.pack(in_=row_frame, side="left", padx=(0, pad))
+                except tk.TclError:
+                    pass
+        if self._on_layout_change is not None and len(rows) != prev_row_count:
+            try:
+                self._on_layout_change()
+            except Exception:
+                pass
+
+    def _on_destroy(self, event: Any = None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._destroyed = True
+        aid = self._relayout_after_id
+        self._relayout_after_id = None
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
             except tk.TclError:
                 pass
 
@@ -1140,12 +1625,19 @@ class WrappingButtonBar(ttk.Frame):
 class LogDrawer(ttk.Frame):
     """Collapsible bottom activity log drawer with unread badge and full export."""
 
-    def __init__(self, parent: tk.Misc, save_command: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        save_command: Callable[[], Any],
+        *,
+        on_toggle: Optional[Callable[[bool], Any]] = None,
+    ) -> None:
         super().__init__(parent)
         self.columnconfigure(0, weight=1)
         self._expanded = False
         self._unread = 0
         self._trimmed = False
+        self._on_toggle = on_toggle
         self._toggle_var = tk.StringVar(value="Show Log")
 
         header = ttk.Frame(self)
@@ -1164,7 +1656,7 @@ class LogDrawer(ttk.Frame):
         self.body.columnconfigure(0, weight=1)
         self.body.rowconfigure(0, weight=1)
         self.text = scrolledtext.ScrolledText(
-            self.body, wrap="word", height=7, font=("Consolas", 9),
+            self.body, wrap="word", height=6, font=("Consolas", 9),
             state="disabled", undo=False,
         )
         self.text.grid(row=0, column=0, sticky="nsew")
@@ -1198,6 +1690,11 @@ class LogDrawer(ttk.Frame):
         else:
             self.body.grid_remove()
         self._update_label()
+        if self._on_toggle is not None:
+            try:
+                self._on_toggle(self._expanded)
+            except Exception:
+                pass
 
     def append_records(self, records: list[tuple[str, str, str]]) -> None:
         if not records:
@@ -1263,9 +1760,7 @@ class ExtensionsDialog(tk.Toplevel):
             w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
         )
         self.geometry(f"{w}x{h}+{x}+{y}")
-        self.deiconify()
-        self.grab_set()
-        self.focus_set()
+        _present_modal_dialog(self, parent, focus_widget=self.box)
 
     def _reset(self) -> None:
         self.box.delete("1.0", "end")
@@ -1273,10 +1768,12 @@ class ExtensionsDialog(tk.Toplevel):
 
     def _apply(self) -> None:
         self.result = self.box.get("1.0", "end-1c").strip() or DEFAULT_EXTENSIONS_TEXT
+        _release_modal_dialog(self)
         self.destroy()
 
     def _cancel(self) -> None:
         self.result = None
+        _release_modal_dialog(self)
         self.destroy()
 
 
@@ -1328,7 +1825,7 @@ class PlanSheet(tk.Toplevel):
             info_lines.append("Includes .gitignore exception block so GitHub Actions can read ai-code-slices/.")
         info_label = ttk.Label(outer, text="\n".join(info_lines), justify="left", wraplength=640)
         info_label.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        outer.bind("<Configure>", lambda e: info_label.configure(wraplength=max(320, e.width - 36)), add="+")
+        _bind_coalesced_wraplength(outer, info_label, min_wrap=320, pad=36)
 
         notice = tk.Label(
             outer,
@@ -1385,21 +1882,166 @@ class PlanSheet(tk.Toplevel):
         )
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.minsize(min(500, max_w), min(340, max_h))
-        self.deiconify()
-        self.grab_set()
-        self.focus_set()
+        _present_modal_dialog(self, parent)
 
     def _approve(self) -> None:
         self.approved = True
+        _release_modal_dialog(self)
         self.destroy()
 
     def _decline(self) -> None:
         self.approved = False
+        _release_modal_dialog(self)
+        self.destroy()
+
+
+class CleanPlanSheet(tk.Toplevel):
+    """Scrollable review sheet showing every Clean target, restore, and preserved item."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        body: str,
+        plan: Mapping[str, Any],
+        tracked_warning: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.plan = dict(plan)
+        self.body = body
+        self.tracked_warning = tracked_warning
+        self.approved = False
+        self.title("Review Clean Targets")
+
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2 if tracked_warning else 1, weight=1)
+
+        header = ttk.Label(
+            outer,
+            text=f"Clean Preview — {self.plan.get('target_root', '(unknown)')}",
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+        )
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        body_row = 1
+        if tracked_warning:
+            warn = tk.Label(
+                outer,
+                text=(
+                    "GIT WARNING: Some artifacts are tracked by Git. Moving them to the OS Recycle Bin "
+                    "leaves unstaged deletions in Git until you review and commit or restore them."
+                ),
+                background="#FFF7E0",
+                foreground="#8A5300",
+                wraplength=640,
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+            )
+            warn.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            _bind_coalesced_wraplength(outer, warn, min_wrap=320, pad=36)
+            body_row = 2
+
+        text_frame = ttk.Frame(outer)
+        text_frame.grid(row=body_row, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        self.text_box = tk.Text(
+            text_frame, wrap="none", width=84, height=20,
+            font=("Consolas", 9), undo=False,
+        )
+        yscroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.text_box.yview)
+        xscroll = ttk.Scrollbar(text_frame, orient="horizontal", command=self.text_box.xview)
+        self.text_box.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.text_box.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self.text_box.insert("1.0", body)
+        self.text_box.configure(state="disabled")
+
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=body_row + 1, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self._decline).pack(side="right")
+        ttk.Button(buttons, text="Continue Clean", style="Primary.TButton", command=self._approve).pack(
+            side="right", padx=(0, 8),
+        )
+
+        self.protocol("WM_DELETE_WINDOW", self._decline)
+        self.bind("<Escape>", lambda _e: self._decline())
+        self.update_idletasks()
+        max_w = max(480, self.winfo_screenwidth() - 80)
+        max_h = max(360, self.winfo_screenheight() - 100)
+        w = min(max_w, max(640, self.winfo_reqwidth()))
+        h = min(max_h, max(440, self.winfo_reqheight()))
+        x, y = _centered_window_origin(
+            parent.winfo_rootx(), parent.winfo_rooty(),
+            max(1, parent.winfo_width()), max(1, parent.winfo_height()),
+            w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(500, max_w), min(340, max_h))
+        _present_modal_dialog(self, parent)
+
+    def _approve(self) -> None:
+        self.approved = True
+        _release_modal_dialog(self)
+        self.destroy()
+
+    def _decline(self) -> None:
+        self.approved = False
+        _release_modal_dialog(self)
         self.destroy()
 
 
 class UninstallPlanSheet(tk.Toplevel):
     """Single sequenced teardown-first Uninstall sheet (Step 1 remote, Step 2 local Trash)."""
+
+    @staticmethod
+    def classify_mirror_state(
+        mirrors: Optional[tuple[str, ...]],
+        *,
+        refreshing: bool = False,
+    ) -> dict[str, Any]:
+        """Pure mirror-gating reducer for Uninstall Step 2."""
+        if refreshing:
+            return {
+                "status_text": "Checking remote mirror branches on origin...",
+                "choices": ["ai-slices"],
+                "remove_state": "disabled",
+            }
+        if mirrors is None:
+            return {
+                "status_text": (
+                    "Remote mirror status: UNKNOWN (offline or probe failed). "
+                    "Verify mirror absence before removing the workflow."
+                ),
+                "choices": ["ai-slices"],
+                "remove_state": "disabled",
+            }
+        if mirrors == ():
+            return {
+                "status_text": (
+                    "Remote mirror status: Verified ABSENT "
+                    "(no ai-slices or pr<N>-ai-slices mirror branches on origin). Step 2 is unlocked."
+                ),
+                "choices": ["ai-slices"],
+                "remove_state": "normal",
+            }
+        return {
+            "status_text": (
+                "Remote mirror status: ACTIVE mirrors found on origin: "
+                + ", ".join(mirrors)
+                + ". Run GitHub Actions teardown and click Verify Mirror Absence."
+            ),
+            "choices": list(mirrors),
+            "remove_state": "disabled",
+        }
 
     def __init__(
         self,
@@ -1411,6 +2053,7 @@ class UninstallPlanSheet(tk.Toplevel):
         open_actions_callback: Callable[[str], Any],
         refresh_mirrors_callback: Callable[[Path, Callable[[Optional[tuple[str, ...]], str], None]], Any],
         apply_uninstall_callback: Callable[["Repository"], Any],
+        on_close_callback: Optional[Callable[[], Any]] = None,
     ) -> None:
         super().__init__(parent)
         self.withdraw()
@@ -1420,10 +2063,11 @@ class UninstallPlanSheet(tk.Toplevel):
         self._open_actions_cb = open_actions_callback
         self._refresh_mirrors_cb = refresh_mirrors_callback
         self._apply_uninstall_cb = apply_uninstall_callback
+        self._on_close_cb = on_close_callback
         self._closed = False
         self._refreshing = False
+        self._refresh_seq = 0
         self.title("Uninstall CI Mirror — Teardown First")
-        self.transient(parent)
 
         outer = ttk.Frame(self, padding=12)
         outer.pack(fill="both", expand=True)
@@ -1528,9 +2172,7 @@ class UninstallPlanSheet(tk.Toplevel):
             w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
         )
         self.geometry(f"{w}x{h}+{x}+{y}")
-        self.deiconify()
-        self.grab_set()
-        self.focus_set()
+        _present_modal_dialog(self, parent)
 
     def _render_mirrors(self, mirrors: Optional[tuple[str, ...]], error: str) -> None:
         if self._closed:
@@ -1539,25 +2181,10 @@ class UninstallPlanSheet(tk.Toplevel):
         self.repo = dc_replace(self.repo, mirrors=mirrors)
         if error:
             self.step1_notice.set("error", error)
-        if mirrors is None:
-            self.mirror_status_var.set(
-                "Remote mirror status: UNKNOWN (offline or probe failed). Verify mirror absence before removing the workflow."
-            )
-            choices = ["ai-slices"]
-            self.remove_button.configure(state="disabled")
-        elif mirrors == ():
-            self.mirror_status_var.set(
-                "Remote mirror status: Verified ABSENT (no ai-slices or pr<N>-ai-slices mirror branches on origin). Step 2 is unlocked."
-            )
-            choices = ["ai-slices"]
-            self.remove_button.configure(state="normal")
-        else:
-            self.mirror_status_var.set(
-                "Remote mirror status: ACTIVE mirrors found on origin: " + ", ".join(mirrors)
-                + ". Run GitHub Actions teardown and click Verify Mirror Absence."
-            )
-            choices = list(mirrors)
-            self.remove_button.configure(state="disabled")
+        gate = self.classify_mirror_state(mirrors, refreshing=self._refreshing)
+        self.mirror_status_var.set(gate["status_text"])
+        self.remove_button.configure(state=gate["remove_state"])
+        choices = gate["choices"]
         self.target_combo.configure(values=choices)
         if self.target_var.get() not in choices:
             self.target_var.set(choices[0])
@@ -1587,12 +2214,15 @@ class UninstallPlanSheet(tk.Toplevel):
         if self._refreshing or self._closed or self.repo.root is None:
             return
         self._refreshing = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
         self.refresh_button.configure(state="disabled")
+        self.remove_button.configure(state="disabled")
         self.step1_notice.clear()
         self.mirror_status_var.set("Checking remote mirror branches on origin...")
 
         def done(mirrors: Optional[tuple[str, ...]], error: str) -> None:
-            if self._closed:
+            if self._closed or seq != self._refresh_seq:
                 return
             self._refreshing = False
             try:
@@ -1604,16 +2234,28 @@ class UninstallPlanSheet(tk.Toplevel):
         self._refresh_mirrors_cb(self.repo.root, done)
 
     def _confirm_remove(self) -> None:
+        if self._closed:
+            return
+        if self._refreshing:
+            self.step1_notice.set("warning", "Wait for mirror verification to finish before removing the local workflow.")
+            return
         if self.repo.mirrors != ():
             self.step1_notice.set("warning", "Verify that all remote mirrors are absent before removing the local workflow.")
             return
         repo_snapshot = self.repo
         self._closed = True
+        _release_modal_dialog(self)
         self.destroy()
         self._apply_uninstall_cb(repo_snapshot)
 
     def _close_sheet(self) -> None:
         self._closed = True
+        if self._on_close_cb is not None:
+            try:
+                self._on_close_cb()
+            except Exception:
+                pass
+        _release_modal_dialog(self)
         self.destroy()
 
 
@@ -1666,19 +2308,29 @@ class RiriDashboard:
         self._history_error_reported = False
         self._log_exporting = False
         self._closing = False
+        self.startup_complete = False
+        self._after_ids: set[str] = set()
         self._source_probe_token = 0
         self._source_probe_after: str | None = None
         self._drain_after_id: str | None = None
         self._drop_after_id: str | None = None
+        self._geometry_after_id: str | None = None
+        self._last_minsize: tuple[int, int] | None = None
+        self._ui_scale: float = 1.0
+        self._work_area: tuple[int, int] | None = None
         self._source_kind = "missing"
         self._pending_drop_raw: str | None = None
         self._detected_git_root = ""
         self._run_counter = 0
+        self._operation_counter = 0
+        self._active_operation_id: int | None = None
         self._active_run_context: tuple[int, str, int, str] | None = None
         self._process_lock = threading.Lock()
         self._active_process: Any = None
         self._active_process_run_id: int | None = None
+        self._tracked_processes: dict[int, Any] = {}
         self._cancelled_runs: set[int] = set()
+        self._active_cancel_events: set[threading.Event] = set()
         self.busy = False
         self.last_generated_folder: Path | None = None
         self.pending_split_args: list[str] | None = None
@@ -1692,12 +2344,15 @@ class RiriDashboard:
         self._ci_repo: Optional["Repository"] = None
         self._ci_recent_repos: tuple[str, ...] = ()
         self._ci_cancel_event: Optional[threading.Event] = None
+        self._uninstall_refresh_cancel: Optional[threading.Event] = None
         self._ci_mutation_active = False
         self._ci_loaded_ignore_text = ""
         self._ci_loaded_ignore_tuple: tuple[str, ...] = ()
         self._ci_preview_binding: Optional[tuple[int, str, str]] = None
         self._ci_secret_warnings: list[dict[str, Any]] = []
         self._ci_secret_ack_binding: Optional[tuple[int, str, str, str]] = None
+        self._ci_secret_stale_obligation = False
+        self._ci_secret_repo_root = ""
         self._ci_suppress_dirty = False
 
         # Tk variables: Local Split
@@ -1800,6 +2455,87 @@ class RiriDashboard:
         except tk.TclError:
             return False
 
+    def _schedule_after(self, delay_ms: int, callback: Callable[..., Any], *args: Any) -> Optional[str]:
+        if not self._startup_root_exists():
+            return None
+        holder: dict[str, Optional[str]] = {"id": None}
+
+        def _invoke() -> None:
+            aid = holder["id"]
+            if aid is not None:
+                self._after_ids.discard(aid)
+            if not self._startup_root_exists():
+                return
+            callback(*args)
+
+        try:
+            aid = self.root.after(delay_ms, _invoke)
+        except tk.TclError:
+            return None
+        holder["id"] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def _schedule_after_idle(self, callback: Callable[..., Any], *args: Any) -> Optional[str]:
+        if not self._startup_root_exists():
+            return None
+        holder: dict[str, Optional[str]] = {"id": None}
+
+        def _invoke() -> None:
+            aid = holder["id"]
+            if aid is not None:
+                self._after_ids.discard(aid)
+            if not self._startup_root_exists():
+                return
+            callback(*args)
+
+        try:
+            aid = self.root.after_idle(_invoke)
+        except tk.TclError:
+            return None
+        holder["id"] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def _cancel_after(self, after_id: Optional[str]) -> None:
+        if after_id is None:
+            return
+        self._after_ids.discard(after_id)
+        try:
+            self.root.after_cancel(after_id)
+        except tk.TclError:
+            pass
+
+    def _next_operation_id(self) -> int:
+        self._operation_counter += 1
+        return self._operation_counter
+
+    def _register_cancel_event(self, event: threading.Event) -> threading.Event:
+        self._active_cancel_events.add(event)
+        return event
+
+    def _discard_cancel_event(self, event: Optional[threading.Event]) -> None:
+        if event is not None:
+            self._active_cancel_events.discard(event)
+
+    def _release_busy(self, operation_id: Optional[int]) -> bool:
+        if operation_id is not None and getattr(self, "_active_operation_id", None) not in (None, operation_id):
+            return False
+        self._active_operation_id = None
+        self._set_busy(False)
+        return True
+
+    def _schedule_geometry_floor_update(self) -> None:
+        if not getattr(self, "startup_complete", False) or not self._startup_root_exists():
+            return
+        if self._geometry_after_id is not None:
+            return
+        self._geometry_after_id = self._schedule_after_idle(self._run_scheduled_geometry_floor_update)
+
+    def _run_scheduled_geometry_floor_update(self) -> None:
+        self._geometry_after_id = None
+        self._apply_responsive_window_geometry(initial=False)
+
     def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
         self.tooltips.append(ToolTip(widget, message))
         return widget
@@ -1852,12 +2588,12 @@ class RiriDashboard:
         self.workspace_host.columnconfigure(0, weight=1)
         self.workspace_host.rowconfigure(0, weight=1)
 
-        self.local_scroll = ScrollableFrame(self.workspace_host, initial_height=240)
+        self.local_scroll = ScrollableFrame(self.workspace_host, initial_height=160)
         self.local_scroll.grid(row=0, column=0, sticky="nsew")
         self.local_workspace = self.local_scroll.inner
         self.local_workspace.columnconfigure(0, weight=1)
 
-        self.ci_scroll = ScrollableFrame(self.workspace_host, initial_height=240)
+        self.ci_scroll = ScrollableFrame(self.workspace_host, initial_height=160)
         self.ci_scroll.grid(row=0, column=0, sticky="nsew")
         self.ci_workspace = self.ci_scroll.inner
         self.ci_workspace.columnconfigure(0, weight=1)
@@ -1877,11 +2613,15 @@ class RiriDashboard:
         self.bottom_dock.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         self.bottom_dock.columnconfigure(0, weight=1)
 
-        self.local_actions_bar = WrappingButtonBar(self.bottom_dock)
+        self.local_actions_bar = WrappingButtonBar(
+            self.bottom_dock, on_layout_change=self._schedule_geometry_floor_update,
+        )
         self.local_actions_bar.grid(row=0, column=0, sticky="ew")
         self._build_local_actions(self.local_actions_bar)
 
-        self.ci_actions_bar = WrappingButtonBar(self.bottom_dock)
+        self.ci_actions_bar = WrappingButtonBar(
+            self.bottom_dock, on_layout_change=self._schedule_geometry_floor_update,
+        )
         self.ci_actions_bar.grid(row=0, column=0, sticky="ew")
         self._build_ci_actions(self.ci_actions_bar)
         self.ci_actions_bar.grid_remove()
@@ -1891,13 +2631,17 @@ class RiriDashboard:
         status_row.grid(row=2, column=0, sticky="ew")
         ttk.Label(status_row, textvariable=self.status, anchor="w").pack(side="left", fill="x", expand=True)
 
-        self.log_drawer = LogDrawer(self.bottom_dock, self._save_log)
+        self.log_drawer = LogDrawer(
+            self.bottom_dock,
+            self._save_log,
+            on_toggle=lambda _expanded: self._schedule_geometry_floor_update(),
+        )
         self.log_drawer.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         self.save_log_button = self.log_drawer.save_log_button
         self.log = self.log_drawer.text
 
         self._set_action_buttons_enabled(False)
-        self.root.after(10, self._build_local_basics)
+        self._schedule_after(10, self._build_local_basics)
 
     def _build_local_actions(self, bar: WrappingButtonBar) -> None:
         self.local_action_buttons: list[ttk.Button] = []
@@ -1965,7 +2709,7 @@ class RiriDashboard:
         self.startup_placeholder.destroy()
         self._build_profiles(self.local_workspace)
         self._build_paths(self.local_workspace)
-        self.root.after(10, self._build_local_settings_and_preview)
+        self._schedule_after(10, self._build_local_settings_and_preview)
 
     def _build_local_settings_and_preview(self) -> None:
         if not self._startup_root_exists():
@@ -1973,6 +2717,7 @@ class RiriDashboard:
         self._build_local_settings(self.local_workspace)
         self._build_local_preview_strip(self.local_workspace)
         self._install_local_traces()
+        self.local_scroll.bind_wheel_scope()
 
         self.store = load_store(preserve_legacy_repo=True)
         self.profile_store_writable = self.store.get("_store_writable", True) is True
@@ -1982,15 +2727,16 @@ class RiriDashboard:
         self.active_profile = self.store["active_profile"]
         self.profile_ready = True
         self._load_profile(self.active_profile)
-        self.root.after(10, self._build_ci_and_finish_startup)
+        self._schedule_after(10, self._build_ci_and_finish_startup)
 
     def _build_ci_and_finish_startup(self) -> None:
         if not self._startup_root_exists():
             return
         self._build_ci_workspace(self.ci_workspace)
+        self.ci_scroll.bind_wheel_scope()
         self._set_action_buttons_enabled(True)
         self._apply_widget_states()
-        self._apply_responsive_window_geometry()
+        self._apply_responsive_window_geometry(initial=True)
         if not self.profile_store_writable:
             self.status.set("Profile store protected; changes will not be saved.")
             self.local_notice.set("warning", self.profile_store_error)
@@ -2000,18 +2746,22 @@ class RiriDashboard:
         if self.startup_started is not None:
             elapsed = max(0.0, time.perf_counter() - self.startup_started)
             self._log(f"[STARTUP] Workspace ready {elapsed:.2f}s after bootstrap entry; the initial window was shown first.")
-        self._drop_after_id = self.root.after(250, self._initialize_drop_target)
+        self._drop_after_id = self._schedule_after(250, self._initialize_drop_target)
         if self.startup_paths:
-            self.root.after(250, self._handle_drop, self.startup_paths)
-        self._drain_after_id = self.root.after(100, self._drain_messages)
+            self._schedule_after(250, self._handle_drop, self.startup_paths)
+        self._drain_after_id = self._schedule_after(100, self._drain_messages)
+        self.startup_complete = True
 
-    def _apply_responsive_window_geometry(self) -> None:
-        """Apply DPI-aware initial geometry and minsize clamped to Windows work area."""
+    def _apply_responsive_window_geometry(self, *, initial: bool = False) -> None:
+        """Apply DPI-aware initial geometry and idempotent minsize floor clamped to work area."""
         try:
-            from .bootstrap import apply_windows_tk_scaling, windows_dpi_and_work_area
+            if initial:
+                from .bootstrap import apply_windows_tk_scaling, windows_dpi_and_work_area
 
-            scale = apply_windows_tk_scaling(self.root)
-            _, work_area = windows_dpi_and_work_area(self.root)
+                self._ui_scale = apply_windows_tk_scaling(self.root)
+                _, self._work_area = windows_dpi_and_work_area(self.root)
+            scale = self._ui_scale
+            work_area = self._work_area
             self.root.update_idletasks()
             req_w = max(1, int(self.root.winfo_reqwidth()))
             req_h = max(1, int(self.root.winfo_reqheight()))
@@ -2026,10 +2776,14 @@ class RiriDashboard:
                 min_h = min(min_h, max_h)
                 init_w = min(init_w, max_w)
                 init_h = min(init_h, max_h)
-            self.root.minsize(min_w, min_h)
-            self.root.geometry(f"{init_w}x{init_h}")
-            self.local_actions_bar.relayout()
-            self.ci_actions_bar.relayout()
+            floor = (min_w, min_h)
+            if floor != self._last_minsize:
+                self._last_minsize = floor
+                self.root.minsize(min_w, min_h)
+            if initial:
+                self.root.geometry(f"{init_w}x{init_h}")
+                self.local_actions_bar.relayout()
+                self.ci_actions_bar.relayout()
         except Exception:
             pass
 
@@ -2048,8 +2802,9 @@ class RiriDashboard:
         box.grid(row=0, column=0, sticky="ew", pady=(0, 5))
         box.columnconfigure(0, weight=1)
 
-        preset_row = ttk.Frame(box)
+        preset_row = WrappingButtonBar(box)
         preset_row.grid(row=0, column=0, sticky="ew")
+        self.profile_preset_bar = preset_row
         for index in range(PROFILE_COUNT):
             button = ttk.Button(
                 preset_row,
@@ -2057,9 +2812,10 @@ class RiriDashboard:
                 command=lambda slot=index: self._switch_profile(slot),
                 style="Profile.TButton",
             )
-            button.pack(side="left", padx=(0, 4))
+            preset_row.add_button(button)
             self.profile_buttons.append(button)
             self._tip(button, f"Switch to Project Profile {index + 1}.")
+        preset_row.relayout()
 
         name_row = ttk.Frame(box)
         name_row.grid(row=1, column=0, sticky="ew", pady=(5, 0))
@@ -2260,11 +3016,7 @@ class RiriDashboard:
             box, textvariable=self.estimate_note, foreground="#555555", wraplength=700, justify="left", anchor="w",
         )
         self.estimate_note_label.grid(row=1, column=0, sticky="ew", pady=(4, 4))
-        box.bind(
-            "<Configure>",
-            lambda e: self.estimate_note_label.configure(wraplength=max(260, e.width - 24)),
-            add="+",
-        )
+        _bind_coalesced_wraplength(box, self.estimate_note_label, min_wrap=260, pad=24)
 
         table = ttk.Frame(box)
         table.grid(row=2, column=0, sticky="nsew")
@@ -2316,10 +3068,12 @@ class RiriDashboard:
 
         self.ci_notice = InlineNotice(parent, dismissible=True)
         self.ci_notice.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.ci_partial_write_notice = InlineNotice(parent, dismissible=True)
+        self.ci_partial_write_notice.grid(row=2, column=0, sticky="ew", pady=(0, 4))
 
         # 2. Orthogonal Status Card
         status_box = ttk.LabelFrame(parent, text="CI Mirror Status", padding=5)
-        status_box.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+        status_box.grid(row=3, column=0, sticky="ew", pady=(0, 5))
         status_box.columnconfigure(1, weight=1)
         status_box.columnconfigure(3, weight=1)
 
@@ -2352,27 +3106,36 @@ class RiriDashboard:
         )
         self.ci_explicit_branch_entry.pack(side="left")
         self.ci_explicit_branch_row.grid_remove()
-        status_box.bind("<Configure>", self._wrap_ci_status_labels, add="+")
+        _bind_coalesced_wraplength(
+            status_box,
+            self._ci_status_labels,
+            min_wrap=140,
+            min_width=200,
+            compute_wrap=lambda w: max(140, (w - 220) // 2),
+        )
 
         # 3. Workflow Settings
         cfg = ttk.LabelFrame(parent, text="Workflow Settings (.github/workflows/riri-ai-slices.yml)", padding=5)
-        cfg.grid(row=3, column=0, sticky="ew", pady=(0, 5))
+        cfg.grid(row=4, column=0, sticky="ew", pady=(0, 5))
         cfg.columnconfigure(1, weight=1)
 
-        row0 = ttk.Frame(cfg)
+        row0 = WrappingButtonBar(cfg)
         row0.grid(row=0, column=0, columnspan=2, sticky="ew", pady=2)
-        ttk.Label(row0, text="Doc banner").pack(side="left", padx=(0, 6))
+        banner_pair = ttk.Frame(row0)
+        ttk.Label(banner_pair, text="Doc banner").pack(side="left", padx=(0, 6))
         self.ci_doc_banner_combo = ttk.Combobox(
-            row0, textvariable=self.ci_doc_banner, values=("both", "readme", "agents", "off"),
+            banner_pair, textvariable=self.ci_doc_banner, values=("both", "readme", "agents", "off"),
             state="readonly", width=10,
         )
-        self.ci_doc_banner_combo.pack(side="left", padx=(0, 12))
+        self.ci_doc_banner_combo.pack(side="left")
+        row0.add_button(banner_pair)
         self.ci_pr_mirrors_check = ttk.Checkbutton(
             row0,
             text="PR mirror branches (pr<N>-ai-slices, auto-delete on close)",
             variable=self.ci_pr_mirrors,
         )
-        self.ci_pr_mirrors_check.pack(side="left")
+        row0.add_button(self.ci_pr_mirrors_check)
+        row0.relayout()
 
         self.ci_pin_upgrade_check = ttk.Checkbutton(
             cfg,
@@ -2391,13 +3154,15 @@ class RiriDashboard:
         self.ci_ignore_widget.grid(row=0, column=0, sticky="ew")
         self.ci_ignore_widget.bind("<KeyRelease>", self._on_ci_config_changed, add="+")
         self.ci_ignore_widget.bind("<FocusOut>", self._on_ci_config_changed, add="+")
-        ttk.Label(
+        ignore_hint = ttk.Label(
             ignore_box,
             text="One pattern per line (no commas). Clear all lines for no exclusions; tests/ stays included unless listed.",
             foreground="#555555",
             wraplength=560,
             justify="left",
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        )
+        ignore_hint.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        _bind_coalesced_wraplength(ignore_box, ignore_hint, min_wrap=220, pad=12)
 
         # Collapsible Slice Budgets
         budget_toggle_row = ttk.Frame(cfg)
@@ -2428,47 +3193,51 @@ class RiriDashboard:
             )
         self.ci_budgets_frame.grid_remove()
 
-        util_row = ttk.Frame(cfg)
+        util_row = WrappingButtonBar(cfg)
         util_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        self.ci_preview_yaml_btn = ttk.Button(util_row, text="Preview YAML", command=self._ci_preview_yaml)
-        self.ci_preview_yaml_btn.pack(side="left", padx=(0, 6))
-        self.ci_copy_cli_btn = ttk.Button(
-            util_row, text="Copy CLI --repo-mode Command", command=self._ci_copy_cli_command,
+        self.ci_util_bar = util_row
+        self.ci_preview_yaml_btn = util_row.add_button(
+            ttk.Button(util_row, text="Preview YAML", command=self._ci_preview_yaml)
         )
-        self.ci_copy_cli_btn.pack(side="left", padx=(0, 6))
-        self.ci_copy_prompt_btn = ttk.Button(
-            util_row, text="Copy AI Prompt (ai-slices)", command=self._ci_copy_ai_prompt,
+        self.ci_copy_cli_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy CLI --repo-mode Command", command=self._ci_copy_cli_command)
         )
-        self.ci_copy_prompt_btn.pack(side="left", padx=(0, 6))
-        self.ci_copy_map_btn = ttk.Button(
-            util_row, text="Copy 00_MAP.md URL", command=self._ci_copy_map_url,
+        self.ci_copy_prompt_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy AI Prompt (ai-slices)", command=self._ci_copy_ai_prompt)
         )
-        self.ci_copy_map_btn.pack(side="left")
+        self.ci_copy_map_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy 00_MAP.md URL", command=self._ci_copy_map_url)
+        )
+        util_row.relayout()
 
         # 4. Secret Warnings + Inline CI Preview + Post-Write Guidance
         self.ci_secret_frame = tk.Frame(parent, bd=1, relief="solid", background="#FFF7E0", padx=8, pady=6)
-        self.ci_secret_frame.grid(row=4, column=0, sticky="ew", pady=(0, 5))
+        self.ci_secret_frame.grid(row=5, column=0, sticky="ew", pady=(0, 5))
         self.ci_secret_frame.columnconfigure(0, weight=1)
         self.ci_secret_label = tk.Label(
             self.ci_secret_frame, text="", background="#FFF7E0", foreground="#9D1C1C",
             justify="left", anchor="w", wraplength=640, font=("Segoe UI", 9, "bold"),
         )
         self.ci_secret_label.grid(row=0, column=0, sticky="ew")
-        secret_ctl = ttk.Frame(self.ci_secret_frame)
+        _bind_coalesced_wraplength(self.ci_secret_frame, self.ci_secret_label, min_wrap=220, pad=24)
+        secret_ctl = WrappingButtonBar(self.ci_secret_frame)
         secret_ctl.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self.ci_show_secrets_btn = ttk.Button(secret_ctl, text="Show paths", command=self._ci_show_secret_paths)
-        self.ci_show_secrets_btn.pack(side="left", padx=(0, 8))
-        self.ci_secret_ack_check = ttk.Checkbutton(
-            secret_ctl,
-            text="I reviewed the flagged paths and confirm no secrets will be published",
-            variable=self.ci_secret_ack,
-            command=self._ci_secret_ack_toggled,
+        self.ci_show_secrets_btn = secret_ctl.add_button(
+            ttk.Button(secret_ctl, text="Show paths", command=self._ci_show_secret_paths)
         )
-        self.ci_secret_ack_check.pack(side="left")
+        self.ci_secret_ack_check = secret_ctl.add_button(
+            ttk.Checkbutton(
+                secret_ctl,
+                text="I reviewed the flagged paths and confirm no secrets will be published",
+                variable=self.ci_secret_ack,
+                command=self._ci_secret_ack_toggled,
+            )
+        )
+        secret_ctl.relayout()
         self.ci_secret_frame.grid_remove()
 
         self.ci_preview_box = ttk.LabelFrame(parent, text="CI Slices Preview (Read-Only Dry Run)", padding=5)
-        self.ci_preview_box.grid(row=5, column=0, sticky="ew", pady=(0, 5))
+        self.ci_preview_box.grid(row=6, column=0, sticky="ew", pady=(0, 5))
         self.ci_preview_box.columnconfigure(0, weight=1)
         p_metrics = ttk.Frame(self.ci_preview_box)
         p_metrics.grid(row=0, column=0, sticky="ew")
@@ -2488,10 +3257,11 @@ class RiriDashboard:
             wraplength=680, justify="left",
         )
         self.ci_preview_note_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        _bind_coalesced_wraplength(self.ci_preview_box, self.ci_preview_note_label, min_wrap=240, pad=24)
         self.ci_preview_box.grid_remove()
 
         self.ci_post_write_box = ttk.LabelFrame(parent, text="Next Steps (User-Controlled Git)", padding=5)
-        self.ci_post_write_box.grid(row=6, column=0, sticky="ew", pady=(0, 4))
+        self.ci_post_write_box.grid(row=7, column=0, sticky="ew", pady=(0, 4))
         self.ci_post_write_box.columnconfigure(0, weight=1)
         self.ci_post_write_text = tk.StringVar(value="")
         ttk.Label(
@@ -2504,6 +3274,7 @@ class RiriDashboard:
             font=("Consolas", 9), wraplength=660, justify="left",
         )
         self.ci_post_write_cmd_label.grid(row=1, column=0, sticky="ew", pady=3)
+        _bind_coalesced_wraplength(self.ci_post_write_box, self.ci_post_write_cmd_label, min_wrap=240, pad=24)
         pw_btns = ttk.Frame(self.ci_post_write_box)
         pw_btns.grid(row=2, column=0, sticky="w")
         self.ci_copy_git_btn = ttk.Button(pw_btns, text="Copy Git Command", command=self._ci_copy_post_write_git)
@@ -2539,6 +3310,7 @@ class RiriDashboard:
         self.output.trace_add("write", self._output_changed)
 
     def _install_ci_traces(self) -> None:
+        self.ci_repo_path.trace_add("write", self._on_ci_repo_path_edited)
         for var in (
             self.ci_explicit_branch, self.ci_doc_banner, self.ci_pr_mirrors,
             self.ci_update_pin, self.ci_max_lines, self.ci_max_bytes,
@@ -2546,6 +3318,34 @@ class RiriDashboard:
             self.ci_max_file_mb,
         ):
             var.trace_add("write", self._on_ci_config_changed)
+
+    def _clear_ci_status_card(self, badge: str = "Not inspected") -> None:
+        for var in (
+            self.ci_slug_var, self.ci_branch_var, self.ci_workflow_var,
+            self.ci_git_sync_var, self.ci_pin_var, self.ci_pr_status_var,
+            self.ci_mirrors_var, self.ci_gitignore_var, self.ci_legacy_var,
+        ):
+            var.set("—")
+        self.ci_sync_badge.set(badge)
+        if hasattr(self, "ci_explicit_branch_row"):
+            self.ci_explicit_branch_row.grid_remove()
+
+    def _on_ci_repo_path_edited(self, *_args: Any) -> None:
+        if self._ci_suppress_dirty or self._closing:
+            return
+        if self._ci_cancel_event is not None and not self._ci_mutation_active:
+            self._ci_cancel_event.set()
+        if self._uninstall_refresh_cancel is not None:
+            self._uninstall_refresh_cancel.set()
+        self._ci_generation += 1
+        self._ci_repo = None
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=False)
+        if hasattr(self, "ci_partial_write_notice"):
+            self.ci_partial_write_notice.clear()
+        if hasattr(self, "ci_post_write_box"):
+            self.ci_post_write_box.grid_remove()
+        self._clear_ci_status_card("Not inspected — click Refresh")
+        self._refresh_ci_capabilities()
 
     def _on_local_var_edited(self, *_args: Any) -> None:
         if self.loading_profile or self.updating_output or not self.profile_ready or self.busy:
@@ -2564,6 +3364,7 @@ class RiriDashboard:
             self.local_ws_button.configure(style="SegmentActive.TButton")
             self.ci_ws_button.configure(style="Segment.TButton")
             self.local_actions_bar.relayout()
+            self.local_scroll.bind_wheel_scope()
         else:
             self.local_scroll.grid_remove()
             self.ci_scroll.grid()
@@ -2572,6 +3373,7 @@ class RiriDashboard:
             self.local_ws_button.configure(style="Segment.TButton")
             self.ci_ws_button.configure(style="SegmentActive.TButton")
             self.ci_actions_bar.relayout()
+            self.ci_scroll.bind_wheel_scope()
             if (
                 not self.ci_repo_path.get().strip()
                 and self._detected_git_root
@@ -2581,6 +3383,7 @@ class RiriDashboard:
             elif self._ci_repo is None and self.ci_repo_path.get().strip():
                 self._ci_refresh_repository(Path(self.ci_repo_path.get().strip()), remember=False)
             self._refresh_ci_capabilities()
+        self._schedule_geometry_floor_update()
 
     def _switch_to_ci_from_hint(self) -> None:
         if self.busy or self._ci_mutation_active:
@@ -2824,12 +3627,8 @@ class RiriDashboard:
         self._source_probe_token += 1
         token = self._source_probe_token
         raw = self.source.get().strip().strip('"')
-        if self._source_probe_after is not None:
-            try:
-                self.root.after_cancel(self._source_probe_after)
-            except tk.TclError:
-                pass
-            self._source_probe_after = None
+        self._cancel_after(self._source_probe_after)
+        self._source_probe_after = None
         if not raw:
             self._source_kind = "missing"
             self._update_source_indicator()
@@ -2841,10 +3640,12 @@ class RiriDashboard:
         self._source_kind = "checking"
         self._update_source_indicator()
         self._apply_widget_states()
-        self._source_probe_after = self.root.after(180, self._start_source_probe, raw, token)
+        self._source_probe_after = self._schedule_after(180, self._start_source_probe, raw, token)
 
     def _start_source_probe(self, raw: str, token: int) -> None:
         self._source_probe_after = None
+        if self._closing:
+            return
 
         def worker() -> None:
             try:
@@ -3233,10 +4034,19 @@ class RiriDashboard:
         return token == self._source_probe_token and ident == self.source.get().strip().strip('"')
 
     def _cancel_active_operation(self) -> None:
-        if self._ci_cancel_event is not None and not self._ci_mutation_active:
-            self._ci_cancel_event.set()
-            self._log("[CANCEL] Cancellation requested for background CI task.")
-            self.status.set("Cancellation requested...")
+        if not getattr(self, "_ci_mutation_active", False):
+            cancelled_ci = False
+            ci_cancel = getattr(self, "_ci_cancel_event", None)
+            if ci_cancel is not None and not ci_cancel.is_set():
+                ci_cancel.set()
+                cancelled_ci = True
+            uninstall_cancel = getattr(self, "_uninstall_refresh_cancel", None)
+            if uninstall_cancel is not None and not uninstall_cancel.is_set():
+                uninstall_cancel.set()
+                cancelled_ci = True
+            if cancelled_ci:
+                self._log("[CANCEL] Cancellation requested for background CI task.")
+                self.status.set("Cancellation requested...")
         if not self.busy:
             return
         context = self._active_run_context
@@ -3308,31 +4118,86 @@ class RiriDashboard:
             return
         self._close()
 
+    def _reap_active_children_bounded(self) -> None:
+        """Terminate and reap tracked child processes safely without unbounded UI-thread waits."""
+        with self._process_lock:
+            procs = list(self._tracked_processes.values())
+            if self._active_process is not None and self._active_process not in procs:
+                procs.append(self._active_process)
+        live = []
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    live.append(proc)
+            except OSError:
+                pass
+        if live:
+            deadline = time.monotonic() + 0.15
+            while live and time.monotonic() < deadline:
+                still_live = []
+                for proc in live:
+                    try:
+                        if proc.poll() is None:
+                            still_live.append(proc)
+                    except OSError:
+                        pass
+                live = still_live
+                if live:
+                    time.sleep(0.01)
+            for proc in live:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
     def _destroy_window(self) -> None:
         self._closing = True
         if self._ci_cancel_event is not None:
             self._ci_cancel_event.set()
-        for attr in ("_source_probe_after", "_drain_after_id", "_drop_after_id"):
+        if self._uninstall_refresh_cancel is not None:
+            self._uninstall_refresh_cancel.set()
+        for event in list(self._active_cancel_events):
+            event.set()
+        self._active_cancel_events.clear()
+        for aid in list(self._after_ids):
+            self._cancel_after(aid)
+        for attr in ("_source_probe_after", "_drain_after_id", "_drop_after_id", "_geometry_after_id"):
             after_id = getattr(self, attr, None)
             if after_id is not None:
-                try:
-                    self.root.after_cancel(after_id)
-                except tk.TclError:
-                    pass
+                self._cancel_after(after_id)
                 setattr(self, attr, None)
+        if hasattr(self, "toast"):
+            self.toast.cancel_all()
+        for tip in list(getattr(self, "tooltips", ())):
+            try:
+                tip.hide()
+            except Exception:
+                pass
+        self.tooltips.clear()
+        self._reap_active_children_bounded()
         if self.drop_target is not None:
             try:
                 self.drop_target.close()
             except Exception as exc:
                 self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
         self.history.close()
+        self._icon_photo = None
+        try:
+            self.root._riri_icon_photo = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
         try:
             self.root.destroy()
         except tk.TclError:
             pass
 
     def _estimate(self) -> None:
-        if self.busy:
+        if self._closing or self.busy:
             return
         self.local_notice.clear()
         try:
@@ -3346,18 +4211,29 @@ class RiriDashboard:
             "max_bytes_kb": config["max_bytes"] // 1024,
             "threshold_bytes_kb": config["threshold_bytes"] // 1024,
         }
+        op_id = self._next_operation_id()
+        self._active_operation_id = op_id
         self._set_busy(True)
         self.status.set("Estimating file and per-part budgets in the background...")
         self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
 
         def worker() -> None:
+            status_tag = "FAILED"
+            payload: Any = "Estimate aborted unexpectedly."
             try:
                 from .estimator import estimate_source
 
                 result = estimate_source(config["source"], config["output"], estimate_config)
-                self.messages.put(("estimate_done", result))
+                status_tag = "SUCCESS"
+                payload = result
             except Exception as exc:
-                self.messages.put(("estimate_error", str(exc)))
+                status_tag = "FAILED"
+                payload = str(exc)
+            finally:
+                if status_tag == "SUCCESS":
+                    self.messages.put(("estimate_done", (op_id, status_tag, payload)))
+                else:
+                    self.messages.put(("estimate_error", (op_id, status_tag, payload)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3499,10 +4375,12 @@ class RiriDashboard:
         ci_root: str = "",
         ci_settings_key: str = "",
     ) -> None:
-        if self.busy:
+        if getattr(self, "_closing", False) or self.busy:
             return
         assert_safe_subprocess_args(args)
         self._run_counter += 1
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else self._run_counter
+        self._active_operation_id = op_id
         token = ci_generation if workspace == "ci" and ci_generation is not None else self._source_probe_token
         ident = ci_root if workspace == "ci" else self.source.get().strip().strip('"')
         run_context = (self._run_counter, workspace, token, ident)
@@ -3517,9 +4395,12 @@ class RiriDashboard:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
         def worker() -> None:
+            process: Any = None
+            terminal_sent = False
             try:
                 process = subprocess.Popen(
                     command,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -3531,6 +4412,8 @@ class RiriDashboard:
                 with self._process_lock:
                     self._active_process = process
                     self._active_process_run_id = run_context[0]
+                    if hasattr(self, "_tracked_processes"):
+                        self._tracked_processes[id(process)] = process
                     cancelled_before_start = run_context[0] in self._cancelled_runs
                 self.messages.put(("engine_started", run_context))
                 if cancelled_before_start:
@@ -3565,12 +4448,32 @@ class RiriDashboard:
                     if self._active_process_run_id == run_context[0]:
                         self._active_process = None
                         self._active_process_run_id = None
+                    if hasattr(self, "_tracked_processes"):
+                        self._tracked_processes.pop(id(process), None)
+                outcome = "CANCELLED" if cancelled else ("SUCCESS" if code == 0 else "FAILED")
                 self.messages.put((
                     "process_done",
-                    (run_context, label, code, repo_plan, clean_plan, cancelled, ci_settings_key),
+                    (run_context, label, code, repo_plan, clean_plan, cancelled, ci_settings_key, op_id, outcome),
                 ))
+                terminal_sent = True
             except Exception as exc:
-                self.messages.put(("process_error", (run_context, str(exc))))
+                with self._process_lock:
+                    cancelled = run_context[0] in self._cancelled_runs
+                    if self._active_process_run_id == run_context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
+                    if process is not None and hasattr(self, "_tracked_processes"):
+                        self._tracked_processes.pop(id(process), None)
+                outcome = "CANCELLED" if cancelled else "FAILED"
+                self.messages.put(("process_error", (run_context, str(exc), op_id, outcome)))
+                terminal_sent = True
+            finally:
+                if process is not None:
+                    with self._process_lock:
+                        if hasattr(self, "_tracked_processes"):
+                            self._tracked_processes.pop(id(process), None)
+                if not terminal_sent:
+                    self.messages.put(("process_error", (run_context, "Worker stopped unexpectedly.", op_id, "FAILED")))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3603,6 +4506,7 @@ class RiriDashboard:
 
         def choose(value: str | None) -> None:
             result["choice"] = value
+            _release_modal_dialog(window)
             try:
                 window.destroy()
             except tk.TclError:
@@ -3625,15 +4529,12 @@ class RiriDashboard:
             window.winfo_screenheight(),
         )
         window.geometry(f"+{x}+{y}")
-        window.deiconify()
-        window.lift()
-        window.grab_set()
-        window.focus_set()
+        _present_modal_dialog(window, self.root)
         self.root.wait_window(window)
         return result["choice"]
 
     def _split(self, dry_run: bool = False) -> None:
-        if self.busy:
+        if self._closing or self.busy:
             return
         self.local_notice.clear()
         try:
@@ -3660,7 +4561,7 @@ class RiriDashboard:
             return str(Path.home())
 
     def _verify(self) -> None:
-        if self.busy:
+        if self._closing or self.busy:
             return
         self.local_notice.clear()
         folder = filedialog.askdirectory(
@@ -3671,7 +4572,7 @@ class RiriDashboard:
             self._run_engine(["verify", folder], "verify")
 
     def _join(self) -> None:
-        if self.busy:
+        if self._closing or self.busy:
             return
         self.local_notice.clear()
         folder = filedialog.askdirectory(
@@ -3680,14 +4581,43 @@ class RiriDashboard:
         )
         if not folder:
             return
+        op_id = self._next_operation_id()
+        self._active_operation_id = op_id
         self._set_busy(True)
         self.status.set("Checking selected part directory in the background...")
 
         def worker() -> None:
-            refusal = detect_manifest_free_pack_error(Path(folder))
-            self.messages.put(("normal_join_preflight_done", (folder, refusal)))
+            status_tag = "FAILED"
+            refusal: Optional[str] = "Join preflight failed."
+            try:
+                refusal = detect_manifest_free_pack_error(Path(folder))
+                status_tag = "SUCCESS"
+            except Exception as exc:
+                refusal = str(exc)
+                status_tag = "FAILED"
+            finally:
+                self.messages.put(("normal_join_preflight_done", (op_id, status_tag, folder, refusal)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _clean_review_context_matches(self, pending: Mapping[str, Any]) -> tuple[bool, str]:
+        if getattr(self, "_closing", False):
+            return False, "Window is closing; clean preview discarded."
+        if pending.get("workspace") == "ci":
+            repo = getattr(self, "_ci_repo", None)
+            repo_root = str(repo.root) if repo is not None and repo.root is not None else ""
+            raw_path = self.ci_repo_path.get().strip().strip('"')
+            if (
+                pending.get("generation") != self._ci_generation
+                or pending.get("repo_root") != repo_root
+                or (raw_path and _canonical_path_str(raw_path) != _canonical_path_str(pending.get("repo_root", "")))
+            ):
+                return False, "Repository selection changed while Clean was being checked. Preview discarded."
+            return True, ""
+        raw = self.source.get().strip().strip('"')
+        if pending.get("token") != self._source_probe_token or pending.get("raw") != raw:
+            return False, "The source selection changed while Clean was being checked. Preview discarded."
+        return True, ""
 
     def _show_clean_preview(
         self,
@@ -3702,17 +4632,11 @@ class RiriDashboard:
             notice_target.set("error", "The clean preview could not be matched to its pending action. Nothing was removed.")
             self.status.set("Clean preview was discarded; no files were removed.")
             return
-        if pending.get("workspace") == "ci":
-            if pending.get("generation") != self._ci_generation or pending.get("repo_root") != self.ci_repo_path.get().strip().strip('"'):
-                notice_target.set("warning", "Repository selection changed while Clean was being checked. Preview discarded.")
-                self.status.set("Clean preview expired; try again.")
-                return
-        else:
-            raw = self.source.get().strip().strip('"')
-            if pending.get("token") != self._source_probe_token or pending.get("raw") != raw:
-                notice_target.set("warning", "The source selection changed while Clean was being checked. Preview discarded.")
-                self.status.set("Clean preview expired; run Clean again.")
-                return
+        still_valid, stale_reason = RiriDashboard._clean_review_context_matches(self, pending)
+        if not still_valid:
+            notice_target.set("warning", stale_reason)
+            self.status.set("Clean preview expired; try again.")
+            return
 
         if not isinstance(plan, Mapping):
             meanings = {
@@ -3726,6 +4650,23 @@ class RiriDashboard:
             )
             self.status.set(f"Clean preflight failed with exit code {code}.")
             return
+        expected_delete_mode = pending.get("expected_delete_mode")
+        expected_mode = pending.get("expected_mode")
+        expected_target = pending.get("expected_target_root")
+        if expected_delete_mode and plan.get("delete_mode") != expected_delete_mode:
+            notice_target.set("error", "Clean preview delete mode mismatched requested safety policy. Nothing was removed.")
+            self.status.set("Clean preview rejected (delete mode mismatch).")
+            return
+        if expected_mode and plan.get("mode") != expected_mode:
+            notice_target.set("error", "Clean preview mode mismatched requested workspace scope. Nothing was removed.")
+            self.status.set("Clean preview rejected (mode mismatch).")
+            return
+        if expected_target:
+            plan_target = str(plan.get("target_root") or "")
+            if not plan_target or _canonical_path_str(plan_target) != _canonical_path_str(str(expected_target)):
+                notice_target.set("error", "Clean preview target root mismatched requested target. Nothing was removed.")
+                self.status.set("Clean preview rejected (target root mismatch).")
+                return
         status = plan.get("status")
         if status in {"modified_or_extra", "unowned_or_corrupt", "unsafe"}:
             details = format_clean_confirmation_text(plan)
@@ -3746,19 +4687,21 @@ class RiriDashboard:
             return
 
         body = format_clean_confirmation_text(plan)
-        if pending.get("tracked_warning"):
-            body = (
-                "GIT WARNING: Some artifacts are tracked by Git. Moving them to the OS Recycle Bin "
-                "leaves unstaged deletions in Git until you review and commit or restore them.\n\n"
-                + body
-            )
-        approved = messagebox.askyesno(
-            "Review Clean Targets",
-            body + "\n\nContinue with these exact targets?",
+        sheet = CleanPlanSheet(
+            self.root,
+            body=body,
+            plan=plan,
+            tracked_warning=bool(pending.get("tracked_warning")),
         )
-        if not approved:
+        self.root.wait_window(sheet)
+        if not sheet.approved:
             self.status.set("Clean cancelled; all output was left untouched.")
             self._log("[CANCEL] Clean preview was declined; no files were removed.")
+            return
+        still_valid_after, stale_after_reason = RiriDashboard._clean_review_context_matches(self, pending)
+        if not still_valid_after:
+            notice_target.set("warning", stale_after_reason)
+            self.status.set("Clean preview expired during review; no files were removed.")
             return
         args = pending.get("clean_args")
         clean_label = str(pending.get("clean_label") or "clean")
@@ -3779,7 +4722,7 @@ class RiriDashboard:
             self._run_engine(args, clean_label)
 
     def _clean(self) -> None:
-        if self.busy:
+        if getattr(self, "_closing", False) or self.busy:
             return
         self.local_notice.clear()
         recycle_bin = bool(self.clean_to_recycle_bin.get())
@@ -3812,9 +4755,13 @@ class RiriDashboard:
             self.local_notice.set("error", str(exc))
             return
         self.pending_clean = {
+            "operation_id": self._next_operation_id() if hasattr(self, "_next_operation_id") else 0,
             "workspace": "local",
             "token": self._source_probe_token,
             "raw": self.source.get().strip().strip('"'),
+            "expected_target_root": str(folder),
+            "expected_delete_mode": "recycle_bin" if recycle_bin else "permanent",
+            "expected_mode": "normal",
             "clean_label": "clean",
             "clean_args": clean_args,
             "plan": None,
@@ -3871,19 +4818,36 @@ class RiriDashboard:
             self.ci_repo_path.set(chosen)
             self._ci_refresh_repository(Path(chosen), remember=True)
 
-    def _ci_refresh_repository(self, folder: Optional[Path] = None, *, remember: bool = False) -> None:
+    def _ci_refresh_repository(
+        self,
+        folder: Optional[Path] = None,
+        *,
+        remember: bool = False,
+        preserve_notices: bool = False,
+        clear_post_write: bool = True,
+    ) -> None:
+        if self._closing:
+            return
         target = folder or (Path(self.ci_repo_path.get().strip().strip('"')) if self.ci_repo_path.get().strip() else None)
         if target is None:
             return
-        if self._ci_cancel_event is not None:
+        if self._ci_cancel_event is not None and not self._ci_mutation_active:
             self._ci_cancel_event.set()
+        if self._uninstall_refresh_cancel is not None:
+            self._uninstall_refresh_cancel.set()
         self._ci_generation += 1
         gen = self._ci_generation
-        cancel = threading.Event()
+        cancel = self._register_cancel_event(threading.Event())
         self._ci_cancel_event = cancel
-        self._invalidate_ci_preview_and_secret_ack()
-        self.ci_notice.clear()
-        self.ci_sync_badge.set("Inspecting…")
+        self._ci_repo = None
+        same_secret_root = bool(self._ci_secret_repo_root) and _canonical_path_str(target) == self._ci_secret_repo_root
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=same_secret_root)
+        if not preserve_notices:
+            self.ci_notice.clear()
+        if clear_post_write and hasattr(self, "ci_post_write_box"):
+            self.ci_post_write_box.grid_remove()
+        self._clear_ci_status_card("Inspecting…")
+        self._refresh_ci_capabilities()
         self.status.set("Inspecting repository in the background...")
         config_dir = self._ci_config_dir()
 
@@ -3905,6 +4869,8 @@ class RiriDashboard:
             except Exception as exc:
                 if not cancel.is_set():
                     self.messages.put(("ci_inspect_error", (gen, str(exc))))
+            finally:
+                self._discard_cancel_event(cancel)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4012,7 +4978,11 @@ class RiriDashboard:
             return
 
         if repo.root is not None:
-            self.ci_repo_path.set(str(repo.root))
+            self._ci_suppress_dirty = True
+            try:
+                self.ci_repo_path.set(str(repo.root))
+            finally:
+                self._ci_suppress_dirty = False
         self.ci_slug_var.set(f"github.com/{repo.slug}" if repo.slug else "Not a GitHub.com origin (use CLI fallback)")
         self.ci_branch_var.set(repo.default_branch or "Unknown (enter explicitly below)")
 
@@ -4086,23 +5056,38 @@ class RiriDashboard:
         if repo.warnings:
             self.ci_notice.set("warning", " | ".join(repo.warnings))
 
-    def _invalidate_ci_preview_and_secret_ack(self) -> None:
+    def _invalidate_ci_preview_and_secret_ack(self, *, preserve_warning: bool = True) -> None:
         self._ci_preview_binding = None
-        self._ci_secret_warnings = []
         self._ci_secret_ack_binding = None
         self.ci_secret_ack.set(False)
-        if hasattr(self, "ci_secret_frame"):
-            self.ci_secret_frame.grid_remove()
         if hasattr(self, "ci_preview_box"):
             self.ci_preview_box.grid_remove()
         for var in self.ci_preview_metrics.values():
             var.set("—")
         self.ci_preview_note.set("")
+        if preserve_warning and (self._ci_secret_warnings or self._ci_secret_stale_obligation):
+            self._ci_secret_stale_obligation = True
+            if hasattr(self, "ci_secret_label"):
+                self.ci_secret_label.configure(
+                    text=(
+                        "SECRET-PATTERN WARNING (stale): Settings changed or preview did not complete. "
+                        "Run a fresh complete Preview Slices before writing."
+                    )
+                )
+            if hasattr(self, "ci_secret_ack_check"):
+                self.ci_secret_ack_check.configure(state="disabled")
+            if hasattr(self, "ci_secret_frame"):
+                self.ci_secret_frame.grid()
+        else:
+            self._ci_secret_warnings = []
+            self._ci_secret_stale_obligation = False
+            if hasattr(self, "ci_secret_frame"):
+                self.ci_secret_frame.grid_remove()
 
     def _on_ci_config_changed(self, *_args: Any) -> None:
         if self._ci_suppress_dirty:
             return
-        self._invalidate_ci_preview_and_secret_ack()
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
         self._refresh_ci_capabilities()
 
     def _toggle_ci_budgets(self) -> None:
@@ -4114,6 +5099,7 @@ class RiriDashboard:
         else:
             self.ci_budgets_frame.grid_remove()
             self.ci_budgets_toggle_btn.configure(text="Show Slice Budgets (Omitted when default)")
+        self._schedule_geometry_floor_update()
 
     def _ci_secret_ack_toggled(self) -> None:
         if self.ci_secret_ack.get() and self._ci_preview_binding is not None:
@@ -4162,6 +5148,7 @@ class RiriDashboard:
             update_pin=bool(self.ci_update_pin.get()),
             secret_warning_count=len(self._ci_secret_warnings),
             secret_acked=self._is_ci_secret_acked(),
+            stale_previously_warned=bool(self._ci_secret_stale_obligation),
             busy=bool(self.busy),
             mutating=bool(self._ci_mutation_active),
         )
@@ -4331,7 +5318,7 @@ class RiriDashboard:
             self._ci_open_actions_for_slug(self._ci_repo.slug)
 
     def _ci_preview_slices(self) -> None:
-        if self.busy or self._ci_mutation_active:
+        if self._closing or self.busy or self._ci_mutation_active:
             return
         repo = self._ci_repo
         if repo is None or repo.root is None:
@@ -4345,7 +5332,7 @@ class RiriDashboard:
         except WorkflowError as exc:
             self.ci_notice.set("error", str(exc))
             return
-        self._invalidate_ci_preview_and_secret_ack()
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
         self.ci_notice.clear()
         settings_key = self._ci_settings_key(settings)
         gen = self._ci_generation
@@ -4368,9 +5355,10 @@ class RiriDashboard:
         except Exception:
             return
         if current_key != settings_key:
-            self._invalidate_ci_preview_and_secret_ack()
+            self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
             return
         view = plan_to_estimate_view(plan)
+        repo_canon = _canonical_path_str(repo.root)
         self._ci_preview_binding = (self._ci_generation, str(repo.root), settings_key) if view["inventory_complete"] else None
         self.ci_preview_metrics["selected"].set(
             f"{view['selected_file_count']:,}" if "selected_file_count" in plan else "Unavailable"
@@ -4406,24 +5394,55 @@ class RiriDashboard:
         self.ci_preview_box.grid()
 
         secrets = list(view.get("secret_warnings", []))
-        self._ci_secret_warnings = secrets
         self._ci_secret_ack_binding = None
         self.ci_secret_ack.set(False)
         if secrets:
-            self.ci_secret_label.configure(
-                text=f"SECRET-PATTERN WARNING: {len(secrets)} match(es) detected in candidate files. Review paths before publishing."
-            )
+            self._ci_secret_warnings = secrets
+            self._ci_secret_repo_root = repo_canon
+            self._ci_secret_stale_obligation = not view["inventory_complete"]
+            if view["inventory_complete"]:
+                self.ci_secret_label.configure(
+                    text=f"SECRET-PATTERN WARNING: {len(secrets)} match(es) detected in candidate files. Review paths before publishing."
+                )
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="normal")
+            else:
+                self.ci_secret_label.configure(
+                    text=(
+                        f"SECRET-PATTERN WARNING ({len(secrets)} match(es); incomplete inventory): "
+                        "Run a complete Preview Slices before publishing."
+                    )
+                )
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="disabled")
             self.ci_secret_frame.grid()
-        else:
+        elif view["inventory_complete"]:
+            self._ci_secret_warnings = []
+            self._ci_secret_stale_obligation = False
+            self._ci_secret_repo_root = repo_canon
+            if hasattr(self, "ci_secret_ack_check"):
+                self.ci_secret_ack_check.configure(state="normal")
             self.ci_secret_frame.grid_remove()
+        else:
+            # Incomplete preview with 0 new matches must never clear a prior warning obligation.
+            if getattr(self, "_ci_secret_stale_obligation", False) or self._ci_secret_warnings:
+                self._ci_secret_stale_obligation = True
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="disabled")
+                self.ci_secret_frame.grid()
+            else:
+                self.ci_secret_frame.grid_remove()
 
-        # Read-only off-thread doc-banner check
+        # Read-only off-thread doc-banner check with immutable dispatch snapshot
         repo_root = repo.root
+        banner_gen = self._ci_generation
+        banner_root = repo_canon
+        banner_settings_key = settings_key
 
         def banner_worker() -> None:
             try:
                 res = check_repo_doc_banners(repo_root, "ai-code-slices")
-                self.messages.put(("ci_doc_banner_done", (self._ci_generation, res)))
+                self.messages.put(("ci_doc_banner_done", (banner_gen, banner_root, banner_settings_key, res)))
             except Exception:
                 pass
 
@@ -4469,8 +5488,55 @@ class RiriDashboard:
         action = "resume" if repo.caller.paused else "pause"
         self._start_ci_plan(action)
 
+    def _build_ci_identity(
+        self,
+        op_id: int,
+        repo: "Repository",
+        settings_key: str,
+    ) -> _CIOperationIdentity:
+        assert repo.root is not None
+        raw_wf = repo.caller.raw if repo.caller is not None else None
+        return _CIOperationIdentity(
+            operation_id=op_id,
+            workspace="ci",
+            repo_generation=self._ci_generation,
+            canonical_root=_canonical_path_str(repo.root),
+            settings_fingerprint=settings_key,
+            workflow_baseline_hash=_workflow_baseline_hash(raw_wf),
+        )
+
+    def _ci_identity_matches(
+        self,
+        identity: _CIOperationIdentity,
+        *,
+        check_settings: bool = True,
+    ) -> bool:
+        if getattr(self, "_closing", False) or getattr(self, "active_workspace", "ci") != identity.workspace:
+            return False
+        if self._ci_generation != identity.repo_generation:
+            return False
+        repo = getattr(self, "_ci_repo", None)
+        if repo is None or repo.root is None:
+            return False
+        if _canonical_path_str(repo.root) != identity.canonical_root:
+            return False
+        raw_path = self.ci_repo_path.get().strip().strip('"')
+        if raw_path and _canonical_path_str(raw_path) != identity.canonical_root:
+            return False
+        raw_wf = repo.caller.raw if repo.caller is not None else None
+        if _workflow_baseline_hash(raw_wf) != identity.workflow_baseline_hash:
+            return False
+        if check_settings:
+            try:
+                current_key = self._ci_settings_key(self._ci_settings_from_ui())
+            except Exception:
+                return False
+            if current_key != identity.settings_fingerprint:
+                return False
+        return True
+
     def _start_ci_plan(self, action: str) -> None:
-        if self.busy or self._ci_mutation_active:
+        if self._closing or self.busy or self._ci_mutation_active:
             return
         repo = self._ci_repo
         if repo is None or repo.root is None:
@@ -4484,24 +5550,31 @@ class RiriDashboard:
                 if action in {"pause", "resume"} and repo.caller and repo.caller.settings is not None
                 else self._ci_settings_from_ui()
             )
+            ui_settings_key = self._ci_settings_key(self._ci_settings_from_ui()) if action not in {"pause", "resume"} else self._ci_settings_key(settings)
         except WorkflowError as exc:
             self.ci_notice.set("error", str(exc))
             return
 
-        if action in {"install", "update", "migrate", "resume"} and self._ci_secret_warnings and not self._is_ci_secret_acked():
-            self.ci_notice.set("warning", "Acknowledge the secret-pattern warnings before writing the workflow.")
+        if action in {"install", "update", "migrate", "resume"} and (
+            self._ci_secret_stale_obligation or (self._ci_secret_warnings and not self._is_ci_secret_acked())
+        ):
+            self.ci_notice.set("warning", "Resolve and acknowledge secret-pattern warnings from a complete CI Preview before writing the workflow.")
             return
 
         explicit_branch = self.ci_explicit_branch.get().strip()
         update_pin = bool(self.ci_update_pin.get()) if action == "update" else False
         fix_ignore = action in {"install", "update", "migrate", "resume"} and any(c.blocked for c in repo.ignores)
-        gen = self._ci_generation
-        cancel = threading.Event()
+        op_id = self._next_operation_id()
+        identity = self._build_ci_identity(op_id, repo, ui_settings_key)
+        self._active_operation_id = op_id
+        cancel = self._register_cancel_event(threading.Event())
         self._ci_cancel_event = cancel
         self._set_busy(True)
         self.status.set(f"Planning {action} in the background...")
 
         def worker() -> None:
+            status_tag = "FAILED"
+            outcome_payload: Any = "Workflow planning failed unexpectedly."
             try:
                 plan = plan_workflow(
                     repo,
@@ -4512,23 +5585,44 @@ class RiriDashboard:
                     fix_ignore=fix_ignore,
                     cancel=cancel,
                 )
-                if not cancel.is_set():
-                    self.messages.put(("ci_plan_ready", (gen, plan, repo, settings)))
+                if cancel.is_set():
+                    status_tag = "CANCELLED"
+                    outcome_payload = None
+                else:
+                    status_tag = "SUCCESS"
+                    outcome_payload = plan
             except InterruptedError:
-                self.messages.put(("ci_plan_cancelled", gen))
+                status_tag = "CANCELLED"
+                outcome_payload = None
             except Exception as exc:
-                if not cancel.is_set():
-                    self.messages.put(("ci_plan_error", (gen, str(exc))))
+                status_tag = "CANCELLED" if cancel.is_set() else "FAILED"
+                outcome_payload = None if status_tag == "CANCELLED" else str(exc)
+            finally:
+                self._discard_cancel_event(cancel)
+                self.messages.put(("ci_plan_outcome", (identity, status_tag, outcome_payload, repo, cancel)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _present_plan_sheet(self, gen: int, plan: "WorkflowPlan", repo: "Repository") -> None:
-        if gen != self._ci_generation or self._closing:
+    def _present_plan_sheet(
+        self,
+        gen: int,
+        plan: "WorkflowPlan",
+        repo: "Repository",
+        *,
+        identity: Optional[_CIOperationIdentity] = None,
+        cancel: Optional[threading.Event] = None,
+    ) -> None:
+        if (cancel is not None and cancel.is_set()) or gen != self._ci_generation or self._closing:
+            self.ci_notice.set("warning", "Repository or settings changed or operation cancelled before review. Plan discarded.")
+            return
+        if identity is not None and not self._ci_identity_matches(
+            identity, check_settings=(plan.action not in {"pause", "resume"}),
+        ):
             self.ci_notice.set("warning", "Repository or settings changed before review. Plan discarded.")
             return
         from .repo_ci_workflow import DEFAULT_WORKFLOW_PIN_SHA, DEFAULT_WORKFLOW_PIN_TAG
 
-        if plan.action in {"install", "migrate"} or self.ci_update_pin.get():
+        if plan.action in {"install", "migrate"} or (hasattr(self, "ci_update_pin") and self.ci_update_pin.get()):
             pin_summary = f"{DEFAULT_WORKFLOW_PIN_SHA[:12]} ({DEFAULT_WORKFLOW_PIN_TAG})"
         elif repo.caller and repo.caller.pin:
             pin_summary = f"Preserved {repo.caller.pin[:12]} {repo.caller.comment.strip()}"
@@ -4540,16 +5634,42 @@ class RiriDashboard:
         if not sheet.approved:
             self.status.set("Workflow change declined; no files were written.")
             return
-        if gen != self._ci_generation or self._closing:
+        if (cancel is not None and cancel.is_set()) or gen != self._ci_generation or self._closing:
             self.ci_notice.set("warning", "Repository or settings changed during review; stale plan refused.")
             return
-        self._apply_reviewed_ci_plan(gen, sheet.plan)
+        if identity is not None and (
+            not self._ci_identity_matches(identity, check_settings=(plan.action not in {"pause", "resume"}))
+            or _canonical_path_str(sheet.plan.root) != identity.canonical_root
+            or _workflow_baseline_hash(sheet.plan.workflow.before) != identity.workflow_baseline_hash
+        ):
+            self.ci_notice.set("warning", "Repository or settings changed during review; stale plan refused.")
+            return
+        if identity is not None:
+            self._apply_reviewed_ci_plan(gen, sheet.plan, identity=identity)
+        else:
+            self._apply_reviewed_ci_plan(gen, sheet.plan)
 
-    def _apply_reviewed_ci_plan(self, gen: int, plan: "WorkflowPlan") -> None:
-        if self._ci_mutation_active or gen != self._ci_generation:
+    def _apply_reviewed_ci_plan(
+        self,
+        gen: int,
+        plan: "WorkflowPlan",
+        *,
+        identity: Optional[_CIOperationIdentity] = None,
+    ) -> None:
+        if getattr(self, "_closing", False) or self._ci_mutation_active or gen != self._ci_generation:
             self.ci_notice.set("warning", "Plan is stale; refresh and review again.")
             return
+        if identity is not None and not self._ci_identity_matches(
+            identity, check_settings=(plan.action not in {"pause", "resume"}),
+        ):
+            self.ci_notice.set("warning", "Plan identity is stale; refresh and review again.")
+            return
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else 1
+        if hasattr(self, "_active_operation_id"):
+            self._active_operation_id = op_id
         cancel = threading.Event()
+        if hasattr(self, "_register_cancel_event"):
+            self._register_cancel_event(cancel)
         self._ci_cancel_event = cancel
         self._ci_mutation_active = True
         self._set_busy(True)
@@ -4558,13 +5678,16 @@ class RiriDashboard:
         def worker() -> None:
             from .repo_ci_workflow import apply_plan
 
+            status_tag = "FAILED"
+            err_msg = "Workflow update failed unexpectedly."
+            partial = ""
             try:
                 apply_plan(plan, cancel=cancel)
-                self.messages.put(("ci_apply_done", (gen, plan)))
+                status_tag = "SUCCESS"
             except InterruptedError:
-                self.messages.put(("ci_apply_cancelled", gen))
+                status_tag = "CANCELLED"
             except Exception as exc:
-                partial = ""
+                status_tag = "FAILED"
                 if plan.exceptions is not None:
                     try:
                         exc_path = plan.exceptions.path
@@ -4578,37 +5701,65 @@ class RiriDashboard:
                             )
                     except OSError:
                         pass
-                self.messages.put(("ci_apply_error", (gen, f"{exc}{partial}")))
+                err_msg = f"{exc}{partial}"
+            finally:
+                if hasattr(self, "_discard_cancel_event"):
+                    self._discard_cancel_event(cancel)
+                if status_tag == "SUCCESS":
+                    self.messages.put(("ci_apply_done", (gen, plan, op_id, status_tag)))
+                elif status_tag == "CANCELLED":
+                    self.messages.put(("ci_apply_cancelled", (gen, op_id, status_tag)))
+                else:
+                    self.messages.put(("ci_apply_error", (gen, err_msg, op_id, status_tag, partial)))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _ci_uninstall(self) -> None:
-        if self.busy or self._ci_mutation_active:
+        if self._closing or self.busy or self._ci_mutation_active:
             return
         repo = self._ci_repo
         if repo is None or repo.root is None or repo.caller is None:
             return
         gen = self._ci_generation
+        identity = self._build_ci_identity(self._next_operation_id(), repo, "")
+
+        def cancel_refresh() -> None:
+            if self._uninstall_refresh_cancel is not None:
+                self._uninstall_refresh_cancel.set()
 
         def refresh_mirrors(root: Path, cb: Callable[[Optional[tuple[str, ...]], str], None]) -> None:
+            cancel_refresh()
+            cancel = self._register_cancel_event(threading.Event())
+            self._uninstall_refresh_cancel = cancel
+
             def worker() -> None:
                 try:
                     from .repo_ci_workflow import inspect_repository
 
-                    fresh = inspect_repository(root)
+                    fresh = inspect_repository(root, cancel=cancel)
+                    if cancel.is_set():
+                        return
                     err = "" if fresh.mirrors is not None else "Could not verify remote mirrors."
                     self.messages.put(("ci_uninstall_mirrors", (gen, fresh.mirrors, err, cb)))
+                except InterruptedError:
+                    return
                 except Exception as exc:
-                    self.messages.put(("ci_uninstall_mirrors", (gen, None, str(exc), cb)))
+                    if not cancel.is_set():
+                        self.messages.put(("ci_uninstall_mirrors", (gen, None, str(exc), cb)))
+                finally:
+                    self._discard_cancel_event(cancel)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def apply_uninstall(repo_snapshot: "Repository") -> None:
-            if gen != self._ci_generation:
+            cancel_refresh()
+            if self._closing or not self._ci_identity_matches(identity, check_settings=False):
                 self.ci_notice.set("warning", "Repository state changed; reopen Uninstall after Refresh.")
                 return
             from .repo_ci_workflow import plan_workflow
 
+            op_id = self._next_operation_id()
+            self._active_operation_id = op_id
             self._set_busy(True)
             self._ci_mutation_active = True
             self.status.set("Moving workflow to Recycle Bin...")
@@ -4616,12 +5767,21 @@ class RiriDashboard:
             def worker() -> None:
                 from .repo_ci_workflow import apply_plan
 
+                status_tag = "FAILED"
+                u_plan: Any = None
+                err_msg = "Uninstall failed unexpectedly."
                 try:
                     u_plan = plan_workflow(repo_snapshot, "uninstall")
                     apply_plan(u_plan)
-                    self.messages.put(("ci_apply_done", (gen, u_plan)))
+                    status_tag = "SUCCESS"
                 except Exception as exc:
-                    self.messages.put(("ci_apply_error", (gen, str(exc))))
+                    status_tag = "FAILED"
+                    err_msg = str(exc)
+                finally:
+                    if status_tag == "SUCCESS":
+                        self.messages.put(("ci_apply_done", (gen, u_plan, op_id, status_tag)))
+                    else:
+                        self.messages.put(("ci_apply_error", (gen, err_msg, op_id, status_tag, "")))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -4633,11 +5793,12 @@ class RiriDashboard:
             open_actions_callback=self._ci_open_actions_for_slug,
             refresh_mirrors_callback=refresh_mirrors,
             apply_uninstall_callback=apply_uninstall,
+            on_close_callback=cancel_refresh,
         )
         self.root.wait_window(sheet)
 
     def _ci_clean_legacy(self) -> None:
-        if self.busy or self._ci_mutation_active:
+        if getattr(self, "_closing", False) or self.busy or self._ci_mutation_active:
             return
         repo = self._ci_repo
         if repo is None or repo.root is None or not repo.legacy:
@@ -4652,10 +5813,15 @@ class RiriDashboard:
         target_path = repo.root / target_name
         preview_args = build_clean_engine_args(target_path, recycle_bin=True, dry_run=True)
         clean_args = build_clean_engine_args(target_path, recycle_bin=True, yes=True)
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else 0
         self.pending_clean = {
+            "operation_id": op_id,
             "workspace": "ci",
             "generation": self._ci_generation,
             "repo_root": str(repo.root),
+            "expected_target_root": str(target_path),
+            "expected_delete_mode": "recycle_bin",
+            "expected_mode": "repository_handoff",
             "clean_label": "ci_legacy_clean",
             "clean_args": clean_args,
             "tracked_warning": target_state == "tracked",
@@ -4674,7 +5840,6 @@ class RiriDashboard:
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
         dialog.title("Choose Legacy Local Slice Folder")
-        dialog.transient(self.root)
         choice_var = tk.StringVar(value=legacy[0][0])
         selected: dict[str, Optional[tuple[str, str]]] = {"value": None}
         frame = ttk.Frame(dialog, padding=12)
@@ -4695,12 +5860,20 @@ class RiriDashboard:
         btns = ttk.Frame(frame)
         btns.pack(fill="x", pady=(10, 0))
 
+        def cancel() -> None:
+            selected["value"] = None
+            _release_modal_dialog(dialog)
+            dialog.destroy()
+
         def ok() -> None:
             picked = choice_var.get()
             selected["value"] = next((item for item in legacy if item[0] == picked), None)
+            _release_modal_dialog(dialog)
             dialog.destroy()
 
-        ttk.Button(btns, text="Cancel", command=dialog.destroy).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", lambda _e: cancel())
+        ttk.Button(btns, text="Cancel", command=cancel).pack(side="right")
         ttk.Button(btns, text="Inspect Target", style="Primary.TButton", command=ok).pack(side="right", padx=(0, 6))
         dialog.update_idletasks()
         x, y = _centered_window_origin(
@@ -4710,8 +5883,7 @@ class RiriDashboard:
             dialog.winfo_screenwidth(), dialog.winfo_screenheight(),
         )
         dialog.geometry(f"+{x}+{y}")
-        dialog.deiconify()
-        dialog.grab_set()
+        _present_modal_dialog(dialog, self.root)
         self.root.wait_window(dialog)
         return selected["value"]
 
@@ -4757,7 +5929,14 @@ class RiriDashboard:
             return
         self._drain_pending_messages()
         if self._startup_root_exists():
-            self._drain_after_id = self.root.after(100, self._drain_messages)
+            self._drain_after_id = self._schedule_after(100, self._drain_messages)
+
+    @staticmethod
+    def _finish_busy_from_op(dashboard: Any, op_id: Optional[int]) -> None:
+        if hasattr(dashboard, "_release_busy"):
+            dashboard._release_busy(op_id)
+        else:
+            dashboard._set_busy(False)
 
     def _drain_pending_messages(self) -> None:
         if self._closing:
@@ -4776,7 +5955,10 @@ class RiriDashboard:
                         and isinstance(context, tuple)
                         and self._active_run_context == context
                     ):
-                        self._set_busy(False)
+                        op_id = payload[7] if kind == "process_done" and len(payload) > 7 else (
+                            payload[2] if kind == "process_error" and len(payload) > 2 else None
+                        )
+                        RiriDashboard._finish_busy_from_op(self, op_id)
                         self._active_run_context = None
                         self.pending_split_args = None
                         self.pending_existing_outputs = None
@@ -4822,13 +6004,21 @@ class RiriDashboard:
                             self.status.set(f"Loaded source folder: {Path(raw).name}")
                             self._log(f"[DROP] FOLDER — {raw}")
             elif kind == "estimate_done":
-                self._set_busy(False)
-                self._show_estimate(payload)
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    op_id, _status_tag, result = payload
+                else:
+                    op_id, result = None, payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                self._show_estimate(result)
             elif kind == "estimate_error":
-                self._set_busy(False)
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    op_id, _status_tag, err_text = payload
+                else:
+                    op_id, err_text = None, payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 self.status.set("Preview failed.")
-                self._log(f"[ERROR] Estimate failed: {payload}")
-                self.local_notice.set("error", f"Preview failed: {payload}")
+                self._log(f"[ERROR] Estimate failed: {err_text}")
+                self.local_notice.set("error", f"Preview failed: {err_text}")
             elif kind == "open_folder_target":
                 _context, target = payload
                 self.last_generated_folder = Path(str(target))
@@ -4838,8 +6028,12 @@ class RiriDashboard:
                 _context, confirmation = payload
                 self.pending_existing_outputs = confirmation if isinstance(confirmation, dict) else {"paths": []}
             elif kind == "normal_join_preflight_done":
-                folder, refusal = payload
-                self._set_busy(False)
+                if len(payload) == 4:
+                    op_id, _status_tag, folder, refusal = payload
+                else:
+                    op_id = None
+                    folder, refusal = payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 if refusal:
                     self.local_notice.set("error", refusal)
                     self.status.set("Join refused: selected pack has no per-pack 1_MANIFEST.json.")
@@ -4856,6 +6050,14 @@ class RiriDashboard:
                 gen, repo, recent = payload
                 if gen != self._ci_generation:
                     continue
+                new_canon = _canonical_path_str(repo.root) if repo.root is not None else ""
+                prev_canon = getattr(self, "_ci_secret_repo_root", "")
+                if not new_canon or (prev_canon and new_canon != prev_canon):
+                    self._ci_secret_warnings = []
+                    self._ci_secret_stale_obligation = False
+                    if hasattr(self, "ci_secret_frame"):
+                        self.ci_secret_frame.grid_remove()
+                self._ci_secret_repo_root = new_canon
                 self._ci_repo = repo
                 if recent is not None:
                     self._ci_recent_repos = tuple(recent)
@@ -4867,35 +6069,90 @@ class RiriDashboard:
                 gen, err = payload
                 if gen != self._ci_generation:
                     continue
-                self.ci_sync_badge.set("Inspection failed")
+                self._ci_repo = None
+                if hasattr(self, "_invalidate_ci_preview_and_secret_ack"):
+                    self._invalidate_ci_preview_and_secret_ack(preserve_warning=False)
+                if hasattr(self, "_clear_ci_status_card"):
+                    self._clear_ci_status_card("Inspection failed")
+                else:
+                    self.ci_sync_badge.set("Inspection failed")
                 self.ci_notice.set("error", err)
                 self.status.set("Repository inspection failed.")
+                if hasattr(self, "_refresh_ci_capabilities"):
+                    self._refresh_ci_capabilities()
             elif kind == "ci_doc_banner_done":
-                gen, res = payload
-                if gen == self._ci_generation and isinstance(res, Mapping) and res.get("reminder"):
-                    self._log(f"[CI] {res['reminder']}")
+                if len(payload) == 4:
+                    gen, banner_root, banner_settings_key, res = payload
+                    repo = getattr(self, "_ci_repo", None)
+                    cur_root = _canonical_path_str(repo.root) if repo is not None and repo.root is not None else ""
+                    try:
+                        cur_key = self._ci_settings_key(self._ci_settings_from_ui())
+                    except Exception:
+                        cur_key = ""
+                    if (
+                        gen == self._ci_generation
+                        and cur_root == banner_root
+                        and cur_key == banner_settings_key
+                        and isinstance(res, Mapping)
+                        and res.get("reminder")
+                    ):
+                        self._log(f"[CI] {res['reminder']}")
+                else:
+                    gen, res = payload
+                    if gen == self._ci_generation and isinstance(res, Mapping) and res.get("reminder"):
+                        self._log(f"[CI] {res['reminder']}")
+            elif kind == "ci_plan_outcome":
+                identity, status_tag, outcome_payload, repo, cancel = payload
+                RiriDashboard._finish_busy_from_op(self, identity.operation_id)
+                if status_tag == "CANCELLED" or cancel.is_set():
+                    if identity.repo_generation == self._ci_generation:
+                        self.status.set("Workflow planning cancelled.")
+                    continue
+                if status_tag == "FAILED":
+                    if identity.repo_generation == self._ci_generation:
+                        self.ci_notice.set("error", str(outcome_payload))
+                        self.status.set("Could not prepare workflow plan.")
+                    continue
+                if not self._ci_identity_matches(
+                    identity, check_settings=(outcome_payload.action not in {"pause", "resume"}),
+                ):
+                    self.ci_notice.set("warning", "Repository or settings changed before review. Plan discarded.")
+                    continue
+                self._present_plan_sheet(
+                    identity.repo_generation, outcome_payload, repo, identity=identity, cancel=cancel,
+                )
             elif kind == "ci_plan_ready":
                 gen, plan, repo, _settings = payload
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, None)
                 if gen != self._ci_generation:
                     continue
                 self._present_plan_sheet(gen, plan, repo)
             elif kind == "ci_plan_cancelled":
                 gen = payload
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, None)
                 if gen == self._ci_generation:
                     self.status.set("Workflow planning cancelled.")
             elif kind == "ci_plan_error":
                 gen, err = payload
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, None)
                 if gen == self._ci_generation:
                     self.ci_notice.set("error", err)
                     self.status.set("Could not prepare workflow plan.")
             elif kind == "ci_apply_done":
-                gen, plan = payload
+                if len(payload) == 4:
+                    gen, plan, op_id, _status_tag = payload
+                else:
+                    gen, plan = payload
+                    op_id = None
                 self._ci_mutation_active = False
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 if gen == self._ci_generation:
+                    self._ci_secret_warnings = []
+                    self._ci_secret_stale_obligation = False
+                    if hasattr(self, "ci_secret_frame"):
+                        self.ci_secret_frame.grid_remove()
+                    if hasattr(self, "ci_partial_write_notice"):
+                        self.ci_partial_write_notice.clear()
                     self._log(f"[CI] Applied {plan.action} locally for {plan.slug}.")
                     guidance = plan.post_write_commands()
                     if guidance:
@@ -4904,30 +6161,49 @@ class RiriDashboard:
                     else:
                         self.ci_post_write_box.grid_remove()
                     self.status.set(f"Applied {plan.action} locally (Riri never commits or pushes).")
-                    self._ci_refresh_repository(plan.root, remember=False)
+                    self._ci_refresh_repository(plan.root, remember=False, clear_post_write=False)
             elif kind == "ci_apply_cancelled":
-                gen = payload
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    gen, op_id, _status_tag = payload
+                else:
+                    gen, op_id = payload, None
                 self._ci_mutation_active = False
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 if gen == self._ci_generation:
                     self.status.set("Cancelled before file modification.")
             elif kind == "ci_apply_error":
-                gen, err = payload
+                if len(payload) == 5:
+                    gen, err, op_id, _status_tag, partial = payload
+                else:
+                    gen, err = payload
+                    op_id, partial = None, ""
                 self._ci_mutation_active = False
-                self._set_busy(False)
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 if gen == self._ci_generation:
-                    self.ci_notice.set("error", err)
+                    if partial and hasattr(self, "ci_partial_write_notice"):
+                        self.ci_partial_write_notice.set("error", err)
+                    else:
+                        self.ci_notice.set("error", err)
                     self.status.set("Workflow update failed.")
                     self._log(f"[ERROR] CI apply failed: {err}")
                     if self._ci_repo and self._ci_repo.root:
-                        self._ci_refresh_repository(self._ci_repo.root, remember=False)
+                        self._ci_refresh_repository(
+                            self._ci_repo.root,
+                            remember=False,
+                            preserve_notices=True,
+                            clear_post_write=False,
+                        )
             elif kind == "ci_uninstall_mirrors":
                 gen, mirrors, err, cb = payload
                 if gen == self._ci_generation:
                     cb(mirrors, err)
             elif kind == "process_done":
-                context, label, code, repo_plan, clean_plan, cancelled, settings_key = payload
-                self._set_busy(False)
+                if len(payload) == 9:
+                    context, label, code, repo_plan, clean_plan, cancelled, settings_key, op_id, _outcome = payload
+                else:
+                    context, label, code, repo_plan, clean_plan, cancelled, settings_key = payload
+                    op_id = None
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 self._active_run_context = None
                 with self._process_lock:
                     if self._active_process_run_id == context[0]:
@@ -4939,7 +6215,7 @@ class RiriDashboard:
                     self.pending_existing_outputs = None
                     self.pending_clean = None
                     if label == "ci_preview":
-                        self._invalidate_ci_preview_and_secret_ack()
+                        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
                     self.status.set("Operation cancelled.")
                     self._log("[CANCEL] Operation stopped.")
                     continue
@@ -4947,7 +6223,7 @@ class RiriDashboard:
                     if code == 0 and isinstance(repo_plan, dict):
                         self._show_ci_preview(repo_plan, settings_key)
                     else:
-                        self._invalidate_ci_preview_and_secret_ack()
+                        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
                         self.ci_notice.set(
                             "error",
                             f"CI Preview failed (exit code {code}) or returned an incomplete plan. Review the log drawer.",
@@ -5012,8 +6288,12 @@ class RiriDashboard:
                 self.status.set("Could not open folder.")
                 self.local_notice.set("error", str(payload))
             elif kind == "process_error":
-                context, error = payload
-                self._set_busy(False)
+                if len(payload) == 4:
+                    context, error, op_id, _outcome = payload
+                else:
+                    context, error = payload
+                    op_id = None
+                RiriDashboard._finish_busy_from_op(self, op_id)
                 self._active_run_context = None
                 self.pending_clean = None
                 with self._process_lock:

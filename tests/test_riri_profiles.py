@@ -388,7 +388,7 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             self.assertNotIn("ci_doc_banner", slot)
             self.assertNotIn("ci_max_bytes", slot)
             self.assertNotIn("repository_root", slot)
-            self.assertNotIn("repo_use_root", slot)
+            self.assertIs(slot["repo_use_root"], True)
 
             slot["max_lines"] = 750
             slot["ci_pr_mirrors"] = False
@@ -399,14 +399,16 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
             self.assertEqual(saved_slot["repo_mode"], "noncanonical-truthy")
             self.assertEqual(saved_slot["repo_handoff_dir"], "  riri-ai-handoff  ")
             self.assertEqual(saved_slot["repo_unknown_nested"], {"flags": [1, 2], "note": "keep"})
+            self.assertIs(saved_slot["repo_use_root"], True)
             self.assertNotIn("ci_pr_mirrors", saved_slot)
             self.assertNotIn("ci_doc_banner", saved_slot)
 
-            # Compatibility normalization path still coerces noncanonical repo_* values.
+            # Compatibility normalization path still coerces noncanonical repo_* values and strips repo_use_root.
             compat = normalize_profile(saved_slot, 1)
             self.assertIs(compat["repo_mode"], False)
             self.assertEqual(compat["repo_handoff_dir"], "ai-code-slices")
             self.assertNotIn("repo_unknown_nested", compat)
+            self.assertNotIn("repo_use_root", compat)
 
 
 if __name__ == "__main__":

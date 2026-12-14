@@ -139,7 +139,7 @@ def extract_raw_repo_fields(value: Any) -> dict[str, Any]:
     return {
         key: copy.deepcopy(raw_value)
         for key, raw_value in value.items()
-        if isinstance(key, str) and key.startswith("repo_") and key != "repo_use_root"
+        if isinstance(key, str) and key.startswith("repo_")
     }
 
 
@@ -260,9 +260,15 @@ def normalize_profile(
                 profile.pop(key, None)
         profile.update(raw_repo)
     # Runtime repository roots, transient workspace state, and ci_* settings
-    # never belong in profiles.json.
+    # never belong in profiles.json. Legacy repo_use_root is preserved verbatim
+    # when preserve_legacy_repo=True and stripped in default CLI normalization.
+    strip_keys = (
+        ("repository_root", "scan_scope", "handoff_root")
+        if preserve_legacy_repo
+        else ("repository_root", "scan_scope", "handoff_root", "repo_use_root")
+    )
     for key in list(profile):
-        if key in ("repository_root", "scan_scope", "handoff_root", "repo_use_root") or key.startswith("ci_"):
+        if key in strip_keys or key.startswith("ci_"):
             profile.pop(key, None)
     return profile
 
