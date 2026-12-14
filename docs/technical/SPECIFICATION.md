@@ -6,8 +6,9 @@ Riri Splitter is a Windows desktop and command-line utility for turning one sour
 
 ## Repository and module architecture
 
-- `src/riri_splitter/bootstrap.py`: minimal GUI startup and first-window paint.
-- `src/riri_splitter/gui.py`: Tkinter dashboard, user interaction, and background task orchestration.
+- `src/riri_splitter/bootstrap.py`: minimal GUI startup, Windows DPI awareness configuration, and first-window paint.
+- `src/riri_splitter/gui.py`: Tkinter two-workspace dashboard (`Local Split` and `GitHub CI Mirror`), user interaction, and background task orchestration.
+- `src/riri_splitter/repo_ci_workflow.py`: pure stdlib headless GitHub CI Mirror workflow parser, renderer, read-only Git probes, MRU (`ci_state.json`), and atomic apply engine.
 - `src/riri_splitter/engine.py`: scanning, parsing, partitioning, output generation, Verify/Join/Clean, and CLI commands.
 - `src/riri_splitter/estimator.py`: sample-based Estimate calculations.
 - `src/riri_splitter/dnd.py`: Windows Explorer file-drop integration and source-kind probing.
@@ -23,9 +24,9 @@ The package initializer must stay lightweight. Runtime modules import each other
 ## Startup sequence
 
 1. The GUI launcher starts `pythonw -m riri_splitter.bootstrap`.
-2. Bootstrap loads the root-level `Riri.png` into a retained Tk `PhotoImage`, applies it with `iconphoto`, then creates a minimal loading surface. It enters `mainloop()` before importing the full dashboard module.
+2. Bootstrap configures Windows DPI awareness before creating `tk.Tk()`, loads the root-level `Riri.png` into a retained Tk `PhotoImage`, applies it with `iconphoto`, then creates a minimal loading surface. It enters `mainloop()` before importing the full dashboard module.
 3. After the initial event/paint opportunity, bootstrap mounts the dashboard on the same root window.
-4. The dashboard creates its workspace shell, then constructs project controls, settings/profile state, and Estimate/Log views across separate Tk callbacks.
+4. The dashboard creates its two-workspace shell (`Local Split` | `GitHub CI Mirror`), independent per-workspace action bars, and collapsible bottom `LogDrawer`, then constructs project controls, settings/profile state, and inline Preview views across separate Tk callbacks.
 5. Windows drag-and-drop setup and any launcher-provided source selection are deferred until after the dashboard is available.
 
 The initial window and the fully ready workspace are separate milestones. Startup timing in the activity log measures the time from bootstrap entry until the workspace is ready. Do not claim a fixed startup duration from CI: cold-start and first-paint measurements must be collected on a real Windows desktop.
@@ -152,7 +153,9 @@ Estimate runs `split --repo-mode --dry-run` through the engine worker and adapts
 
 ## Profiles and configuration
 
-The GUI provides five independent profiles. Profiles are persisted outside the source project in the user's configuration directory. Each profile stores source/output paths, scan filters, split strategy and budgets, encoding, normal ignore rules, Repository Mode settings (respect .gitignore, include untracked, clearable repository ignore-pattern list, and per-pack manifest generation), safety options, grouping, output mode, and context settings. Legacy profiles that lack the repository ignore-pattern key migrate to `docs, tests, backups`, and legacy profiles that lack `repo_pack_manifest` migrate to `true`; an explicitly saved empty string remains empty. Boolean normalization is fail-safe: only JSON `false` disables `.gitignore` respect or per-pack manifests, and only JSON `true` opts into untracked files. Applying `6 · Default` resets the working repository preferences without mutating saved Project 1–5 slots. A missing profile store is a normal first-run condition. Existing unreadable, malformed, or unsupported profile data must not be silently replaced by defaults.
+The GUI provides five independent Local Split profiles (`STORE_VERSION = 1`). Profiles are persisted outside the source project in the user's configuration directory (`profiles.json`). Each profile stores Local Split source/output paths, scan filters, split strategy and budgets, encoding, normal ignore rules, safety options, grouping, output mode, and context settings. Legacy `repo_*` fields stored in `profiles.json` are preserved verbatim across Local Split loads and saves (while compatibility callers retain historical `normalize_profile()` behavior), and `ci_*` settings or runtime repository roots are never written to `profiles.json`. CI recent repositories (`recent_ci_repos`) are persisted separately in `ci_state.json`. Applying `Reset to Defaults` is transient until explicitly saved, and CI-only GUI sessions perform zero writes to `profiles.json`. A missing profile store is a normal first-run condition. Existing unreadable, malformed, or unsupported profile data must not be silently replaced by defaults.
+
+In the GUI, local repository handoff publishing (`riri split --repo-mode` without `--dry-run`) is retired in favor of the `GitHub CI Mirror` workspace and copy-only `Copy CLI --repo-mode Command` helper; the GUI executes `--repo-mode` only for read-only CI Preview (`--dry-run`) and verified legacy cleanup (`clean` locked to Recycle Bin). CLI `riri split --repo-mode` behavior remains unchanged.
 
 ## Logging and reporting
 

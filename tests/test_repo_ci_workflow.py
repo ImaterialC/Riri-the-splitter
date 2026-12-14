@@ -544,6 +544,49 @@ class GitTests(unittest.TestCase):
             ci.inspect_repository(self.root, cancel=cancel)
         popen.assert_not_called()
 
+    def test_apply_plan_cancellation_boundary_and_partial_mutation_safety(self):
+        # 1. Pre-cancelled apply_plan aborts before touching filesystem.
+        plan = ci.plan_workflow(ci.inspect_repository(self.root), "install")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(InterruptedError):
+            ci.apply_plan(plan, cancel=cancel)
+        self.assertFalse(self.path.exists())
+
+        # 2. Cancellation during preflight Git probe aborts cleanly without writing.
+        cancel2 = threading.Event()
+        real_run = ci._Git.run
+
+        def cancel_on_probe(git_obj, *args, **kwargs):
+            if args[:2] == ("ls-remote", "--get-url"):
+                cancel2.set()
+                raise InterruptedError("Cancelled")
+            return real_run(git_obj, *args, **kwargs)
+
+        with patch.object(ci._Git, "run", cancel_on_probe):
+            with self.assertRaises(InterruptedError):
+                ci.apply_plan(plan, cancel=cancel2)
+        self.assertFalse(self.path.exists())
+
+        # 3. Once .gitignore mutation begins, setting cancel does not interrupt before workflow write.
+        self.ignore.write_bytes(b"ai-code-slices\n")
+        dual_plan = ci.plan_workflow(ci.inspect_repository(self.root), "install", fix_ignore=True)
+        cancel3 = threading.Event()
+        real_ignore_checks = ci._ignore_checks
+        calls = [0]
+
+        def flip_cancel_post_write(git_obj, banner):
+            calls[0] += 1
+            if calls[0] >= 2:
+                cancel3.set()
+            return real_ignore_checks(git_obj, banner)
+
+        with patch.object(ci, "_ignore_checks", side_effect=flip_cancel_post_write):
+            ci.apply_plan(dual_plan, cancel=cancel3)
+        self.assertEqual(calls[0], 2)
+        self.assertTrue(self.path.exists())
+        self.assertIn(b"!ai-code-slices/**", self.ignore.read_bytes())
+
 
 
 class BoundaryTests(unittest.TestCase):
@@ -617,6 +660,14 @@ assert all(name not in sys.modules for name in (
             ci.build_cli_command(path, {"repo_respect_gitignore": False})
         with self.assertRaises(ci.WorkflowError):
             ci.build_cli_command(path, {"repo_handoff_dir": "x\nbad"}, powershell=True)
+        # Whitespace-only legacy repo_handoff_dir normalizes to ai-code-slices.
+        blank_dir_cmd = ci.build_cli_command(path, {"repo_handoff_dir": "   "}, powershell=False)
+        self.assertIn("--repo-handoff-dir=ai-code-slices", shlex.split(blank_dir_cmd.command))
+        # Invalid non-string or leading-dash preserved legacy values are rejected.
+        with self.assertRaises(ci.WorkflowError):
+            ci.build_cli_command(path, {"repo_handoff_dir": 123})
+        with self.assertRaises(ci.WorkflowError):
+            ci.build_cli_command(path, {"repo_handoff_dir": "--evil"})
 
     def test_state_aware_guidance_and_teardown(self):
         for ps in (True, False):

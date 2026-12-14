@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from riri_splitter.profiles import (
-    DEFAULT_PROFILE, DEFAULT_REPO_IGNORE_PATTERNS, load_store,
+    DEFAULT_PROFILE, DEFAULT_REPO_IGNORE_PATTERNS, STORE_VERSION, load_store,
     make_default_preset, normalize_profile, save_store,
 )
 
@@ -357,6 +357,56 @@ class ProfileOutputPreferenceTests(unittest.TestCase):
         self.assertIs(preset["repo_full_integrity"], False)
         self.assertIs(preset["repo_emit_root_pointer"], True)
         self.assertIs(preset["repo_map_hashes"], False)
+
+    def test_lossless_repo_persistence_preserves_legacy_values_and_excludes_ci_keys(self) -> None:
+        self.assertEqual(STORE_VERSION, 1)
+        legacy_slot = {
+            "name": "Legacy",
+            "source": "D:/work/repo",
+            "max_lines": 500,
+            "repo_mode": "noncanonical-truthy",
+            "repo_handoff_dir": "  riri-ai-handoff  ",
+            "repo_ignore_patterns": "  docs,  custom ",
+            "repo_unknown_nested": {"flags": [1, 2], "note": "keep"},
+            "ci_doc_banner": "off",
+            "ci_max_bytes": 12345,
+            "repository_root": "D:/work/repo",
+            "repo_use_root": True,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            store_path = Path(folder) / "profiles.json"
+            store_path.write_text(
+                json.dumps({"store_version": 1, "active_profile": 0, "profiles": [legacy_slot]}),
+                encoding="utf-8",
+            )
+            loaded = load_store(store_path, preserve_legacy_repo=True)
+            slot = loaded["profiles"][0]
+            self.assertEqual(slot["repo_mode"], "noncanonical-truthy")
+            self.assertEqual(slot["repo_handoff_dir"], "  riri-ai-handoff  ")
+            self.assertEqual(slot["repo_ignore_patterns"], "  docs,  custom ")
+            self.assertEqual(slot["repo_unknown_nested"], {"flags": [1, 2], "note": "keep"})
+            self.assertNotIn("ci_doc_banner", slot)
+            self.assertNotIn("ci_max_bytes", slot)
+            self.assertNotIn("repository_root", slot)
+            self.assertNotIn("repo_use_root", slot)
+
+            slot["max_lines"] = 750
+            slot["ci_pr_mirrors"] = False
+            save_store({"active_profile": 0, "profiles": loaded["profiles"]}, store_path, preserve_legacy_repo=True)
+            raw_after = json.loads(store_path.read_text(encoding="utf-8"))
+            saved_slot = raw_after["profiles"][0]
+            self.assertEqual(saved_slot["max_lines"], 750)
+            self.assertEqual(saved_slot["repo_mode"], "noncanonical-truthy")
+            self.assertEqual(saved_slot["repo_handoff_dir"], "  riri-ai-handoff  ")
+            self.assertEqual(saved_slot["repo_unknown_nested"], {"flags": [1, 2], "note": "keep"})
+            self.assertNotIn("ci_pr_mirrors", saved_slot)
+            self.assertNotIn("ci_doc_banner", saved_slot)
+
+            # Compatibility normalization path still coerces noncanonical repo_* values.
+            compat = normalize_profile(saved_slot, 1)
+            self.assertIs(compat["repo_mode"], False)
+            self.assertEqual(compat["repo_handoff_dir"], "ai-code-slices")
+            self.assertNotIn("repo_unknown_nested", compat)
 
 
 if __name__ == "__main__":

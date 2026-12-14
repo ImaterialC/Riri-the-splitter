@@ -978,16 +978,18 @@ def plan_workflow(repo: Repository, action: str, settings: CISettings | None = N
                         repo.slug, repo.sync, exceptions)
 
 
-def apply_plan(plan: WorkflowPlan) -> None:
+def apply_plan(plan: WorkflowPlan, *, cancel: threading.Event | None = None) -> None:
     """Apply a reviewed local plan. Each file is atomic. Never undo user edits on failure."""
     change = plan.workflow
     _require(change.path == plan.root / WORKFLOW_PATH, "Invalid workflow target")
     with _WRITE_LOCK:
+        if cancel and cancel.is_set():
+            raise InterruptedError("Cancelled")
         _verify(change.path, change.before)
         _require(not _duplicates(plan.root), "Duplicate ai-slices publisher")
         old = parse_workflow(change.before)
         _require(old.ownership != "custom_unowned", old.reason)
-        git = _Git(plan.root)
+        git = _Git(plan.root, cancel)
         if plan.action != "pause":
             _require(github_slug(git.run("ls-remote", "--get-url", "origin")[1]) == plan.slug,
                      "Origin changed since preview")
@@ -997,6 +999,9 @@ def apply_plan(plan: WorkflowPlan) -> None:
             _require(git.mirrors() == (), "Remote mirrors must be torn down first")
             from .trash import move_to_trash
             _verify(change.path, change.before)
+            if cancel and cancel.is_set():
+                raise InterruptedError("Cancelled")
+            # Approved mutation lifecycle: do not interrupt deletion once started.
             move_to_trash(change.path)
             return
         new = parse_workflow(change.after)
@@ -1012,9 +1017,16 @@ def apply_plan(plan: WorkflowPlan) -> None:
             _require(plan.action != "pause" and fix.path == plan.root / ".gitignore", "Invalid ignore target")
             _require(_exceptions(fix.before, checks) == fix.after, "Ignore rules changed since preview")
             _verify(change.path, change.before)
+            if cancel and cancel.is_set():
+                raise InterruptedError("Cancelled")
+            # Approved mutation lifecycle: protect both .gitignore and workflow replacement.
             _atomic(fix.path, fix.before, fix.after)
-            _require(not any(c.blocked for c in _ignore_checks(git, new.settings.inject_doc_banner)),
+            _require(not any(c.blocked for c in _ignore_checks(_Git(plan.root, None), new.settings.inject_doc_banner)),
                      "Exceptions saved but still blocked. Workflow unchanged.")
+            _atomic(change.path, change.before, change.after)
+            return
+        if cancel and cancel.is_set():
+            raise InterruptedError("Cancelled")
         _atomic(change.path, change.before, change.after)
 
 
@@ -1072,7 +1084,10 @@ def build_cli_command(root: Path, profile: Mapping[str, object] | None = None, *
                       ci_enabled: bool = False) -> Guidance:
     """Copy-only fallback. Never execute a local publish or bypass confirmation."""
     profile = profile or {}
-    handoff = str(profile.get("repo_handoff_dir") or "ai-code-slices").strip()
+    raw_handoff = profile.get("repo_handoff_dir")
+    _require(raw_handoff is None or isinstance(raw_handoff, str), "Invalid profile handoff directory")
+    handoff = (raw_handoff.strip() if isinstance(raw_handoff, str) else "") or "ai-code-slices"
+    _require(not handoff.startswith("-"), "Invalid profile handoff directory")
     args = ["riri", "split", str(root.absolute()), "--repo-mode", "--repo-handoff-dir=" + handoff]
     if manual_root:
         args.append("--manual-repo-root")
