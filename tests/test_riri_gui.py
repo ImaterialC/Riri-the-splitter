@@ -1465,8 +1465,11 @@ class GuiVisibilityAndDpiRegressionTests(unittest.TestCase):
                     center_y - (int(frame.winfo_rooty()) + int(frame.winfo_height()) // 2)
                 ),
             )
+            stacking = bar.winfo_children()
+            self.assertIn(row, stacking)
+            self.assertIn(widget, stacking)
             self.assertTrue(
-                bool(root.tk.call("winfo", "isabove", widget._w, row._w)),
+                stacking.index(row) < stacking.index(widget),
                 f"{widget!r} is stacked below its row frame",
             )
         for index, first in enumerate(rectangles):

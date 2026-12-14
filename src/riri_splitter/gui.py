@@ -1240,8 +1240,31 @@ class InlineNotice(ttk.Frame):
         )
         if self._dismiss_btn is not None:
             self._dismiss_btn.pack(side="right", padx=(4, 0))
+
+        def _compute_wrap(container_width: int) -> int:
+            actions_requested_width = int(self._actions.winfo_reqwidth())
+            visible_actions = any(
+                child.winfo_manager() == "pack" and child.winfo_ismapped()
+                for child in self._actions.winfo_children()
+            )
+            # The gridded empty frame still reserves its 1px Tk minimum width.
+            actions_width = (
+                actions_requested_width
+                if visible_actions else min(actions_requested_width, 1)
+            )
+            # Container border/padding, label's default 1px padx on each side,
+            # and the action column's 8px left grid gap are outside the text area.
+            horizontal_chrome = (
+                2 * int(self._container.cget("bd"))
+                + 2 * int(self._container.cget("padx"))
+                + 2 * int(self._label.cget("padx"))
+                + 8
+            )
+            return max(1, container_width - horizontal_chrome - actions_width)
+
         self._refresh_wraplength = _bind_coalesced_wraplength(
-            self._label, self._label, min_wrap=80, pad=0, min_width=1,
+            self._container, self._label, min_wrap=80, pad=0, min_width=1,
+            compute_wrap=_compute_wrap,
         )
         self._container.grid_remove()
 
