@@ -1,0 +1,492 @@
+def plan_to_estimate_view(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt a RepositoryPlan to compact, display-ready CI Preview data without fabricating missing metrics."""
+    selected = int(plan.get("selected_file_count", 0) or 0)
+    split = int(plan.get("split_file_count", 0) or 0)
+    parts = int(plan.get("projected_parts", 0) or 0)
+    output_bytes = int(plan.get("projected_output_bytes", 0) or 0)
+    selected_items = plan.get("selected_files", [])
+    if not isinstance(selected_items, list):
+        selected_items = []
+    total_lines = int(plan.get("total_lines", plan.get("selected_lines", 0)) or 0)
+    if not total_lines:
+        total_lines = sum(
+            int(item.get("lines", item.get("line_count", 0)) or 0)
+            for item in selected_items if isinstance(item, Mapping)
+        )
+    total_bytes = sum(
+        int(item.get("byte_size", item.get("size_bytes", item.get("bytes", 0))) or 0)
+        for item in selected_items if isinstance(item, Mapping)
+    )
+    if not total_bytes:
+        total_bytes = output_bytes
+    tokens_value = plan.get("estimated_tokens", plan.get("tokens"))
+    if tokens_value is None and any(
+        isinstance(item, Mapping) and "rough_token_estimate" in item for item in selected_items
+    ):
+        tokens_value = sum(
+            int(item.get("rough_token_estimate", 0) or 0)
+            for item in selected_items if isinstance(item, Mapping)
+        )
+    tokens = int(tokens_value) if tokens_value is not None else None
+    mapped = max(0, selected - split)
+    size_kib = total_bytes / 1024
+    size_mib = total_bytes / (1024 * 1024)
+    return {
+        "selected_file_count": selected,
+        "split_file_count": split,
+        "projected_parts": parts,
+        "projected_output_bytes": output_bytes,
+        "total_lines": total_lines,
+        "total_bytes": total_bytes,
+        "mapped_file_count": mapped,
+        "estimated_tokens": tokens,
+        "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
+        "inventory_complete": bool(plan.get("inventory_complete", False)),
+        "truncation_reasons": list(plan.get("truncation_reasons", []) or []),
+        "requires_confirmation": bool(plan.get("requires_confirmation", False)),
+        "confirmation_reasons": list(plan.get("confirmation_reasons", []) or []),
+        "requires_untracked_opt_in": bool(plan.get("requires_untracked_opt_in", False)),
+        "untracked_files": list(plan.get("untracked_files", []) or []),
+        "secret_warnings": list(plan.get("secret_warnings", []) or []),
+        "monolith_over_limit_candidates": list(plan.get("monolith_over_limit_candidates", []) or []),
+        "handoff_rel": str(plan.get("handoff_rel", "")),
+        "files": selected,
+        "split_candidates": split,
+        "parts": parts,
+        "tokens": tokens,
+        "output_mb": size_mib,
+        "output_kb": size_kib,
+        "projected_output_mb": output_bytes / (1024 * 1024),
+        "token_label": "Estimated tokens (heuristic)" if tokens is not None else "Estimated tokens unavailable",
+        "summary": (
+            f"{selected:,} selected files · {split:,} requiring splits · {mapped:,} mapped · "
+            f"{total_lines:,} lines · {size_kib:,.1f} KiB ({size_mib:.2f} MiB) · "
+            f"~{tokens:,} estimated tokens (heuristic)."
+            if tokens is not None else
+            f"{selected:,} selected files · {split:,} requiring splits · {mapped:,} mapped · "
+            f"{total_lines:,} lines · {size_kib:,.1f} KiB ({size_mib:.2f} MiB) · "
+            "Token estimate unavailable."
+        ),
+    }
+
+
+def _centered_window_origin(
+    parent_x: int,
+    parent_y: int,
+    parent_width: int,
+    parent_height: int,
+    window_width: int,
+    window_height: int,
+    screen_width: int,
+    screen_height: int,
+) -> tuple[int, int]:
+    """Center a dialog over its parent while keeping it inside the current screen."""
+    x = parent_x + (parent_width - window_width) // 2
+    y = parent_y + (parent_height - window_height) // 2
+    max_x = max(0, screen_width - window_width)
+    max_y = max(0, screen_height - window_height)
+    return min(max(0, x), max_x), min(max(0, y), max_y)
+
+
+class ToolTip:
+    """Small native Tk tooltip that does not intercept widget interaction."""
+
+    def __init__(self, widget: tk.Widget, message: str) -> None:
+        self.widget = widget
+        self.message = message
+        self.window: tk.Toplevel | None = None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self._destroyed, add="+")
+
+    def show(self, _event: Any = None) -> None:
+        if self.window is not None or not self.message:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            window = tk.Toplevel(self.widget)
+            window.wm_overrideredirect(True)
+            label = tk.Label(
+                window,
+                text=self.message,
+                justify="left",
+                wraplength=440,
+                background="#FFF8D8",
+                foreground="#262626",
+                relief="solid",
+                borderwidth=1,
+                padx=8,
+                pady=6,
+                font=("Segoe UI", 9),
+            )
+            label.pack()
+            window.update_idletasks()
+            x = self.widget.winfo_rootx() + 10
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 7
+            window.wm_geometry(f"+{x}+{y}")
+            self.window = window
+        except tk.TclError:
+            self.window = None
+
+    def hide(self, _event: Any = None) -> None:
+        if self.window is not None:
+            try:
+                self.window.destroy()
+            except tk.TclError:
+                pass
+            self.window = None
+
+    def _destroyed(self, event: Any = None) -> None:
+        if event is None or getattr(event, "widget", None) is self.widget:
+            self.hide()
+
+
+def _resolve_ci_secret_warning_obligation(
+    warnings: list[dict[str, Any]],
+    stale_obligation: bool,
+    warned_root: str,
+    resolved_root: str,
+) -> tuple[list[dict[str, Any]], bool, str, bool]:
+    """Resolve a prior secret warning only after inspection proves a different Git root."""
+    if warnings or stale_obligation:
+        if warned_root and resolved_root and resolved_root != warned_root:
+            return [], False, resolved_root, True
+        return warnings, stale_obligation, warned_root, False
+    return warnings, stale_obligation, resolved_root, False
+
+
+def _bind_coalesced_wraplength(
+    container: tk.Misc,
+    labels: Any,
+    *,
+    min_wrap: int = 200,
+    pad: int = 24,
+    min_width: int = 120,
+    compute_wrap: Optional[Callable[[int], int]] = None,
+) -> Callable[[], None]:
+    """Coalesce wrap updates and clamp them to the container's actual available width."""
+    label_list = [labels] if isinstance(labels, tk.Widget) else list(labels)
+    state: dict[str, Any] = {
+        "after_id": None,
+        "last_wrap": 0,
+        "destroyed": False,
+    }
+
+    def _target_for(width: int) -> Optional[int]:
+        if width <= 1:
+            return None
+        available = max(1, width - max(0, pad))
+        requested = compute_wrap(width) if compute_wrap is not None else max(min_wrap, available)
+        return max(1, min(available, int(requested)))
+
+    def _apply() -> None:
+        state["after_id"] = None
+        if state["destroyed"]:
+            return
+        try:
+            if not container.winfo_exists():
+                return
+            width = int(container.winfo_width() or 0)
+        except tk.TclError:
+            return
+        target = _target_for(width)
+        if target is None or target == state["last_wrap"]:
+            return
+        state["last_wrap"] = target
+        for lbl in label_list:
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(wraplength=target)
+            except tk.TclError:
+                pass
+
+    def _schedule() -> None:
+        if state["destroyed"] or state["after_id"] is not None:
+            return
+        try:
+            state["after_id"] = container.after_idle(_apply)
+        except tk.TclError:
+            state["after_id"] = None
+
+    def _on_configure(event: Any) -> None:
+        if state["destroyed"]:
+            return
+        width = int(getattr(event, "width", 0) or 0)
+        target = _target_for(width)
+        if target is None or target == state["last_wrap"]:
+            return
+        _schedule()
+
+    def _on_destroy(event: Any = None) -> None:
+        if event is not None and getattr(event, "widget", None) is not container:
+            return
+        state["destroyed"] = True
+        aid = state["after_id"]
+        state["after_id"] = None
+        if aid is not None:
+            try:
+                container.after_cancel(aid)
+            except tk.TclError:
+                pass
+
+    # min_width remains accepted for callers from older releases. Actual widget width
+    # is authoritative: even a narrow mapped widget must receive a non-clipping wrap.
+    _ = min_width
+    container.bind("<Configure>", _on_configure, add="+")
+    container.bind("<Destroy>", _on_destroy, add="+")
+    return _schedule
+
+def _release_modal_dialog(window: tk.Toplevel) -> None:
+    """Cancel pending modal grab retries and release any active grab before destroy."""
+    state = getattr(window, "_riri_modal_state", None)
+    if isinstance(state, dict):
+        state["released"] = True
+        aid = state.get("after_id")
+        state["after_id"] = None
+        if aid is not None:
+            try:
+                window.after_cancel(aid)
+            except tk.TclError:
+                pass
+    try:
+        if window.winfo_exists() and window.grab_current() is window:
+            window.grab_release()
+    except tk.TclError:
+        pass
+
+
+def _present_modal_dialog(
+    window: tk.Toplevel,
+    parent: tk.Misc,
+    *,
+    focus_widget: Optional[tk.Misc] = None,
+) -> None:
+    """Present a modal Toplevel safely on Windows, Linux, and macOS Aqua without blocking."""
+    try:
+        if parent.winfo_exists() and parent.winfo_viewable():
+            window.transient(parent)
+    except tk.TclError:
+        pass
+    try:
+        window.deiconify()
+        window.lift()
+    except tk.TclError:
+        return
+
+    state: dict[str, Any] = {"after_id": None, "released": False}
+    window._riri_modal_state = state  # type: ignore[attr-defined]
+
+    def _on_destroy(event: Any = None) -> None:
+        if event is None or getattr(event, "widget", None) is window:
+            _release_modal_dialog(window)
+
+    def _try_grab(attempt: int = 0) -> None:
+        state["after_id"] = None
+        if state["released"]:
+            return
+        try:
+            if not window.winfo_exists():
+                return
+            if window.winfo_viewable():
+                window.grab_set()
+                target = focus_widget if focus_widget is not None and focus_widget.winfo_exists() else window
+                target.focus_set()
+                return
+        except tk.TclError:
+            pass
+        if attempt < 12:
+            try:
+                state["after_id"] = window.after(15, _try_grab, attempt + 1)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                if window.winfo_exists():
+                    target = focus_widget if focus_widget is not None and focus_widget.winfo_exists() else window
+                    target.focus_set()
+            except tk.TclError:
+                pass
+
+    window.bind("<Destroy>", _on_destroy, add="+")
+    _try_grab(0)
+
+
+class InlineNotice(ttk.Frame):
+    """Persistent non-modal inline banner for actionable errors, warnings, and hints."""
+
+    _PALETTES = {
+        "info": ("#EAF2FB", "#1F4E79", "#B9D3EE"),
+        "success": ("#EAF7EE", "#1E6F43", "#B4DFC1"),
+        "warning": ("#FFF7E0", "#8A5300", "#E8CC86"),
+        "error": ("#FCECEC", "#9D1C1C", "#E8B0B0"),
+    }
+
+    def __init__(self, parent: tk.Misc, *, dismissible: bool = True) -> None:
+        super().__init__(parent)
+        self.columnconfigure(0, weight=1)
+        self._container = tk.Frame(self, bd=1, relief="solid", padx=8, pady=5)
+        self._container.grid(row=0, column=0, sticky="ew")
+        self._container.columnconfigure(0, weight=1)
+        self._text = tk.StringVar(value="")
+        self._label = tk.Label(
+            self._container,
+            textvariable=self._text,
+            justify="left",
+            anchor="w",
+            wraplength=640,
+            font=("Segoe UI", 9),
+        )
+        self._label.grid(row=0, column=0, sticky="ew")
+        self._actions = ttk.Frame(self._container)
+        self._actions.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self._action_btn = ttk.Button(self._actions, text="", command=self._invoke_action)
+        self._action_cb: Optional[Callable[[], Any]] = None
+        self._dismiss_btn = (
+            ttk.Button(self._actions, text="Dismiss", command=self.clear)
+            if dismissible else None
+        )
+        if self._dismiss_btn is not None:
+            self._dismiss_btn.pack(side="right", padx=(4, 0))
+
+        def _px(widget: tk.Misc, option: str, default: int = 0) -> int:
+            try:
+                raw = widget.cget(option)
+                if raw in ("", None):
+                    return default
+                return int(widget.winfo_pixels(raw))
+            except (tk.TclError, TypeError, ValueError):
+                return default
+
+        def _compute_wrap(container_width: int) -> int:
+            actions_requested_width = int(self._actions.winfo_reqwidth())
+            visible_actions = any(
+                child.winfo_manager() == "pack"
+                for child in self._actions.winfo_children()
+            )
+            # The gridded empty frame still reserves its 1px Tk minimum width.
+            actions_width = (
+                actions_requested_width
+                if visible_actions else min(actions_requested_width, 1)
+            )
+            # Container border/padding, label's default 1px padx on each side,
+            # and the action column's 8px left grid gap are outside the text area.
+            horizontal_chrome = (
+                2 * _px(self._container, "bd", 1)
+                + 2 * _px(self._container, "padx", 8)
+                + 2 * _px(self._label, "padx", 1)
+                + 8
+            )
+            return max(1, container_width - horizontal_chrome - actions_width)
+
+        self._refresh_wraplength = _bind_coalesced_wraplength(
+            self._container, self._label, min_wrap=80, pad=0, min_width=1,
+            compute_wrap=_compute_wrap,
+        )
+        last_actions_width = [0]
+
+        def _on_actions_configure(event: Any) -> None:
+            width = int(getattr(event, "width", 0) or 0)
+            if width > 1 and width != last_actions_width[0]:
+                last_actions_width[0] = width
+                self._refresh_wraplength()
+
+        self._actions.bind("<Configure>", _on_actions_configure, add="+")
+        self._container.grid_remove()
+
+    def _invoke_action(self) -> None:
+        if self._action_cb is not None:
+            self._action_cb()
+
+    def set(
+        self,
+        kind: str,
+        message: str,
+        *,
+        action_text: str = "",
+        action_cmd: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        if not message:
+            self.clear()
+            return
+        bg, fg, border = self._PALETTES.get(kind, self._PALETTES["info"])
+        self._container.configure(background=bg, highlightbackground=border, highlightthickness=0)
+        self._label.configure(background=bg, foreground=fg)
+        self._text.set(message)
+        self._action_cb = action_cmd
+        if action_text and action_cmd is not None:
+            self._action_btn.configure(text=action_text)
+            self._action_btn.pack(side="left")
+        else:
+            self._action_btn.pack_forget()
+        self._container.grid()
+        if self.winfo_manager() != "pack":
+            self.grid()
+        self._refresh_wraplength()
+
+    def clear(self) -> None:
+        self._text.set("")
+        self._action_cb = None
+        self._action_btn.pack_forget()
+        self._container.grid_remove()
+        if self.winfo_manager() == "grid":
+            self.grid_remove()
+
+
+class StatusToast:
+    """Non-blocking transient feedback helper for bottom status and tracked button flash."""
+
+    def __init__(self, root: tk.Misc, status_var: tk.StringVar) -> None:
+        self.root = root
+        self.status_var = status_var
+        self._flash_tokens: dict[int, int] = {}
+        self._flash_after_ids: dict[int, str] = {}
+        self._cancelled = False
+
+    def show(self, message: str) -> None:
+        self.status_var.set(message)
+
+    def cancel_all(self) -> None:
+        self._cancelled = True
+        for key, after_id in list(self._flash_after_ids.items()):
+            self._flash_after_ids.pop(key, None)
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
+    def flash_button(self, button: ttk.Button, original_text: str, flash_text: str = "Copied ✓", ms: int = 1500) -> None:
+        if self._cancelled:
+            return
+        key = id(button)
+        prev_after = self._flash_after_ids.pop(key, None)
+        if prev_after is not None:
+            try:
+                self.root.after_cancel(prev_after)
+            except tk.TclError:
+                pass
+        token = self._flash_tokens.get(key, 0) + 1
+        self._flash_tokens[key] = token
+        try:
+            if button.winfo_exists():
+                button.configure(text=flash_text)
+        except tk.TclError:
+            return
+
+        def restore() -> None:
+            self._flash_after_ids.pop(key, None)
+            if self._cancelled or self._flash_tokens.get(key) != token:
+                return
+            try:
+                if button.winfo_exists():
+                    button.configure(text=original_text)
+            except tk.TclError:
+                pass
+
+        try:
+            self._flash_after_ids[key] = self.root.after(ms, restore)
+        except tk.TclError:
+            pass
+
+

@@ -1,0 +1,474 @@
+def detect_manifest_free_pack_error(pack_dir: Path) -> Optional[str]:
+    """Return an actionable pre-flight refusal message if a Repository Mode pack lacks 1_MANIFEST.json."""
+    try:
+        if not pack_dir.is_dir() or pack_dir.is_symlink():
+            return None
+        for name in ("1_MANIFEST.json", "manifest.json", ".riri-integrity.json"):
+            if os.path.lexists(pack_dir / name):
+                return None
+        import stat
+        from . import repo_inventory, repo_ledger, repo_publish
+
+        if repo_publish._is_reparse(pack_dir):
+            return None
+
+        is_v1_pack = (
+            pack_dir.parent.name.casefold() == "packs"
+            and pack_dir.name.casefold().endswith("_part")
+        )
+        is_v2_pack = (
+            pack_dir.name.isdigit()
+            and int(pack_dir.name) >= 1
+            and str(int(pack_dir.name)) == pack_dir.name
+            and (os.path.lexists(pack_dir / "i.md") or os.path.lexists(pack_dir / "s.md"))
+        )
+        is_v2_1_pack = (
+            re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", pack_dir.name) is not None
+            and int(pack_dir.name.split("_", 1)[0]) >= 1
+            and os.path.lexists(pack_dir / "index.md")
+        )
+        is_v2_2_pack = (
+            bool(pack_dir.name)
+            and not pack_dir.name.startswith(".")
+            and os.path.lexists(pack_dir / "index.md")
+        )
+        if not (is_v1_pack or is_v2_pack or is_v2_1_pack or is_v2_2_pack):
+            return None
+
+        handoff_root = pack_dir.parent.parent if is_v1_pack else pack_dir.parent
+        marker_path = handoff_root / ".riri-handoff-marker.json"
+        manifest_path = handoff_root / "handoff-manifest.json"
+        marker_ok = (
+            os.path.lexists(marker_path)
+            and not repo_publish._is_reparse(marker_path)
+            and stat.S_ISREG(os.lstat(marker_path).st_mode)
+        )
+        manifest_ok = (
+            os.path.lexists(manifest_path)
+            and not repo_publish._is_reparse(manifest_path)
+            and stat.S_ISREG(os.lstat(manifest_path).st_mode)
+        )
+        if is_v1_pack:
+            has_pack_nav = (
+                os.path.lexists(pack_dir / "3_SYMBOL_CATALOG.md")
+                or any(pack_dir.glob("0_INDEX_*.md"))
+            )
+            if not ((marker_ok or manifest_ok) and has_pack_nav):
+                return None
+            if manifest_ok:
+                try:
+                    raw_manifest = repo_publish._read_raw_bounded(
+                        manifest_path,
+                        repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+                    )
+                    parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+                    if parent_manifest.get("pack_manifests_included") is False:
+                        return (
+                            f"Cannot join manifest-free Repository Mode pack '{pack_dir.name}': "
+                            "per-pack 1_MANIFEST.json was omitted (--no-pack-manifest). "
+                            "Regenerate the handoff with --full-integrity via CLI to use Join."
+                        )
+                except (OSError, repo_publish.PublishError):
+                    pass
+            return (
+                f"Cannot join Repository Mode pack '{pack_dir.name}': "
+                "required per-pack 1_MANIFEST.json is missing. "
+                "Verify the parent handoff root or regenerate the handoff."
+            )
+
+        found_ledger = repo_ledger.find_ledger_for_handoff_path(handoff_root)
+        if found_ledger is not None:
+            entry = found_ledger[2]
+            if not entry.get("full_integrity"):
+                return (
+                    f"Cannot join AI-Only Repository Mode pack '{pack_dir.name}': "
+                    "per-pack 1_MANIFEST.json is not generated in AI-Only mode. "
+                    "Regenerate with --full-integrity via CLI to use Join."
+                )
+            if entry.get("pack_manifests_included") is False:
+                return (
+                    f"Cannot join manifest-free Repository Mode pack '{pack_dir.name}': "
+                    "per-pack 1_MANIFEST.json was omitted (--no-pack-manifest). "
+                    "Regenerate with --full-integrity via CLI to use Join."
+                )
+            return (
+                f"Cannot join Repository Mode pack '{pack_dir.name}': "
+                "required per-pack 1_MANIFEST.json is missing."
+            )
+        if manifest_ok:
+            try:
+                raw_manifest = repo_publish._read_raw_bounded(
+                    manifest_path,
+                    repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+                )
+                parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+                if parent_manifest.get("pack_manifests_included") is False:
+                    return (
+                        f"Cannot join manifest-free Repository Mode pack '{pack_dir.name}': "
+                        "per-pack 1_MANIFEST.json was omitted (--no-pack-manifest). "
+                        "Regenerate with --full-integrity via CLI to use Join."
+                    )
+            except (OSError, repo_publish.PublishError):
+                pass
+            return (
+                f"Cannot join Repository Mode pack '{pack_dir.name}': "
+                "required per-pack 1_MANIFEST.json is missing. "
+                "Verify the parent handoff root or regenerate the handoff."
+            )
+        if marker_ok:
+            return (
+                f"Cannot join Repository Mode pack '{pack_dir.name}': "
+                "required per-pack 1_MANIFEST.json is missing."
+            )
+        if repo_inventory._is_v2_handoff_sentinel_dir(handoff_root):
+            return (
+                f"Cannot join AI-Only Repository Mode pack '{pack_dir.name}': "
+                "per-pack 1_MANIFEST.json is not generated in AI-Only mode. "
+                "Regenerate with --full-integrity via CLI to use Join."
+            )
+        return None
+    except OSError:
+        return None
+
+
+_LOCAL_SPLIT_VALUE_FLAGS = frozenset({
+    "--output",
+    "--max-lines",
+    "--parts",
+    "--max-bytes",
+    "--max-tokens",
+    "--threshold-lines",
+    "--threshold-bytes",
+    "--context-lines",
+    "--max-file-mb",
+    "--encoding",
+    "--extensions",
+})
+_LOCAL_SPLIT_BOOL_FLAGS = frozenset({
+    "--compact-output",
+    "--no-subpart",
+    "--create-gitignore",
+    "--no-recursive",
+    "--all-extensions",
+    "--include-sensitive",
+    "--force",
+    "--dry-run",
+    "--confirm-existing",
+    "--purge-existing",
+    "--check-integrity",
+})
+_LOCAL_SPLIT_EXISTING_ACTION_FLAGS = frozenset({
+    "--confirm-existing",
+    "--purge-existing",
+    "--check-integrity",
+})
+
+
+def assert_safe_subprocess_args(args: list[str] | tuple[str, ...]) -> None:
+    """Enforce a strict canonical allowlist grammar before GUI subprocess dispatch."""
+    if not isinstance(args, (list, tuple)) or not args:
+        raise ValueError("Empty engine command.")
+    if any(not isinstance(arg, str) or any(ch in arg for ch in "\x00\r\n") for arg in args):
+        raise ValueError("Engine command contains invalid argument characters.")
+
+    subcommand = args[0]
+    if subcommand not in {"split", "verify", "join", "clean"}:
+        raise ValueError(f"Unsupported GUI engine subcommand: {subcommand!r}")
+    if len(args) < 2 or not args[1].strip() or args[1].startswith("-"):
+        raise ValueError("Engine command requires a valid non-option target path.")
+
+    has_repo_mode = any(
+        arg == "--repo-mode" or arg.startswith("--repo-mode=") or arg.startswith("--repo-m")
+        for arg in args[1:]
+    )
+    if has_repo_mode:
+        if subcommand != "split" or "--dry-run" not in args[2:]:
+            raise ValueError("GUI refuses executable --repo-mode commands without --dry-run.")
+        required = {"--use-repo-root", "--confirm-broad-run", "--repo-handoff-dir=ai-code-slices", "--dry-run"}
+        if not required.issubset(set(args[2:])):
+            raise ValueError("CI Preview command is missing mandatory locked safety arguments.")
+        from .repo_ci_workflow import _assert_safe_preview_argv
+
+        _assert_safe_preview_argv(args)
+        return
+
+    rest = list(args[2:])
+    if subcommand == "verify":
+        if rest:
+            raise ValueError("Unexpected option or positional argument in verify command.")
+        return
+
+    if subcommand == "join":
+        if len(rest) != 2 or rest[0] != "--output" or not rest[1].strip():
+            raise ValueError("Join command must match ['join', <folder>, '--output', <destination>].")
+        return
+
+    if subcommand == "clean":
+        seen: set[str] = set()
+        idx = 0
+        while idx < len(rest):
+            token = rest[idx]
+            if token in {"--recycle-bin", "--permanent-delete", "--dry-run", "--yes"}:
+                if token in seen:
+                    raise ValueError(f"Duplicate option in clean command: {token}")
+                seen.add(token)
+                idx += 1
+            elif token == "--output-base":
+                if token in seen or idx + 1 >= len(rest) or not rest[idx + 1].strip():
+                    raise ValueError("Invalid --output-base option in clean command.")
+                seen.add(token)
+                idx += 2
+            else:
+                raise ValueError(f"Disallowed option or positional argument in clean command: {token}")
+        delete_modes = seen & {"--recycle-bin", "--permanent-delete"}
+        if len(delete_modes) != 1:
+            raise ValueError("Clean command must specify exactly one of --recycle-bin or --permanent-delete.")
+        return
+
+    # Local split canonical grammar
+    seen_split: set[str] = set()
+    idx = 0
+    while idx < len(rest):
+        token = rest[idx]
+        if token in _LOCAL_SPLIT_BOOL_FLAGS:
+            if token in seen_split:
+                raise ValueError(f"Duplicate option in split command: {token}")
+            seen_split.add(token)
+            idx += 1
+        elif token == "--ignore":
+            if idx + 1 >= len(rest):
+                raise ValueError("Missing value for --ignore in split command.")
+            idx += 2
+        elif token in _LOCAL_SPLIT_VALUE_FLAGS:
+            if token in seen_split or idx + 1 >= len(rest):
+                raise ValueError(f"Duplicate or incomplete option in split command: {token}")
+            val = rest[idx + 1]
+            if token == "--max-file-mb":
+                try:
+                    parsed_mb = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid --max-file-mb value in split command.") from None
+                if not math.isfinite(parsed_mb) or parsed_mb < 0:
+                    raise ValueError("Invalid --max-file-mb value in split command.")
+            seen_split.add(token)
+            idx += 2
+        else:
+            raise ValueError(f"Disallowed option, abbreviation, or positional argument in split command: {token}")
+    if len(seen_split & _LOCAL_SPLIT_EXISTING_ACTION_FLAGS) > 1:
+        raise ValueError("Split command cannot combine existing-output action flags.")
+
+
+def compute_local_widget_states(
+    *,
+    source_kind: str,
+    filter_extensions: bool,
+    subfolder_enabled: bool,
+    strategy: str,
+    busy: bool,
+    engine_active: bool = False,
+    mutating: bool = False,
+) -> dict[str, str]:
+    """Return authoritative enabled/disabled state for Local Split controls."""
+    folder_controls = source_kind == "folder"
+    states = {
+        "workspace_switcher": "disabled" if (busy or mutating) else "normal",
+        "source_entry": "normal",
+        "source_browse_button": "normal",
+        "source_folder_browse_button": "normal",
+        "output_entry": "normal",
+        "output_browse": "normal",
+        "output_open_button": "normal",
+        "output_subfolder_check": "normal",
+        "output_subfolder_entry": "normal" if subfolder_enabled else "disabled",
+        "include_subfolders_check": "normal" if folder_controls else "disabled",
+        "filter_extensions_check": "normal" if folder_controls else "disabled",
+        "extensions_edit_button": "normal" if (folder_controls and filter_extensions) else "disabled",
+        "encoding_combo": "readonly",
+        "ignore_entry": "normal",
+        "max_file_entry": "normal",
+        "include_sensitive_check": "normal",
+        "force_check": "normal",
+        "extended_context_check": "normal",
+        "group_parts_check": "normal",
+        "create_gitignore_check": "normal",
+        "clean_to_recycle_bin_check": "normal",
+        "parts_entry": "normal" if strategy == "exact_parts" else "disabled",
+        "parts_label": "normal" if strategy == "exact_parts" else "disabled",
+        "profile_save_button": "normal",
+        "profile_name_entry": "normal",
+        "profile_buttons": "normal",
+        "reset_defaults_button": "normal",
+        "local_actions": "normal",
+        "cancel_button": "normal" if (busy and engine_active) else "disabled",
+    }
+    if busy or mutating:
+        for key in states:
+            if key not in {"cancel_button", "workspace_switcher"}:
+                states[key] = "disabled"
+        states["cancel_button"] = "normal" if (busy and engine_active) else "disabled"
+    return states
+
+
+def compute_ci_capabilities(
+    repo: Optional["Repository"],
+    *,
+    explicit_branch: str = "",
+    unsaved_edits: bool = False,
+    update_pin: bool = False,
+    secret_warning_count: int = 0,
+    secret_acked: bool = False,
+    stale_previously_warned: bool = False,
+    busy: bool = False,
+    mutating: bool = False,
+) -> dict[str, Any]:
+    """Pure capability reducer for GitHub CI Mirror controls.
+
+    Button enablement is a UX convenience only; write operations still validate
+    through plan_workflow() and apply_plan().
+    """
+    if repo is None or repo.root is None or repo.caller is None:
+        return {
+            "primary_action": "install",
+            "primary_label": "Install Workflow (.yml)",
+            "primary_enabled": False,
+            "secondary_trigger_action": "pause",
+            "secondary_trigger_label": "Pause Auto-Sync",
+            "secondary_trigger_enabled": False,
+            "uninstall_enabled": False,
+            "preview_enabled": False,
+            "clean_legacy_enabled": False,
+            "legacy_targets": (),
+            "pin_upgrade_available": False,
+            "handoff_helpers_enabled": False,
+            "can_copy_cli": False,
+            "cancel_enabled": bool(busy and not mutating),
+            "blockers": ("Select a folder inside a Git repository.",),
+        }
+
+    caller = repo.caller
+    ownership = caller.ownership
+    blockers: list[str] = []
+    if not repo.slug:
+        blockers.append("Install/manage requires a valid github.com origin. Use Copy CLI --repo-mode Command.")
+    if repo.duplicates:
+        blockers.append("Duplicate ai-slices publishers found: " + ", ".join(repo.duplicates))
+    if ownership == "custom_unowned":
+        blockers.append(caller.reason or "Workflow is custom or unowned.")
+
+    effective_branch = repo.default_branch or explicit_branch.strip()
+    branch_ok = bool(effective_branch)
+    if not branch_ok:
+        blockers.append("Remote default branch is unknown; enter it explicitly.")
+    elif caller.branch and effective_branch and caller.branch != effective_branch:
+        blockers.append(
+            f"Workflow branch '{caller.branch}' differs from remote default '{effective_branch}'."
+        )
+
+    has_blocking_slices = any(name == "ai-code-slices" for name, _ in repo.legacy)
+    if has_blocking_slices:
+        blockers.append("Existing or unverified ai-code-slices/ blocks publication; clean it first.")
+
+    secret_blocked = (secret_warning_count > 0 and not secret_acked) or bool(stale_previously_warned)
+    if secret_blocked:
+        if secret_warning_count > 0 and not secret_acked:
+            blockers.append("Acknowledge secret-pattern warnings from CI Preview before writing.")
+        else:
+            blockers.append("Run a fresh complete CI Preview to resolve prior secret-pattern warnings before writing.")
+
+    pin_upgrade_available = (
+        ownership in {"riri_canonical_active", "riri_canonical_paused"}
+        and bool(caller.warnings)
+    )
+    can_write_base = (
+        not busy
+        and not mutating
+        and bool(repo.slug)
+        and not repo.duplicates
+        and ownership != "custom_unowned"
+        and branch_ok
+    )
+
+    if ownership == "absent":
+        primary_action = "install"
+        primary_label = "Install Workflow (.yml)"
+        primary_enabled = can_write_base and not has_blocking_slices and not secret_blocked
+        secondary_action = "pause"
+        secondary_label = "Pause Auto-Sync"
+        secondary_enabled = False
+    elif ownership == "legacy_riri_standalone":
+        primary_action = "migrate"
+        primary_label = "Migrate Legacy Workflow"
+        primary_enabled = can_write_base and not has_blocking_slices and not secret_blocked
+        secondary_action = "pause"
+        secondary_label = "Pause Auto-Sync"
+        secondary_enabled = False
+    elif ownership == "riri_canonical_paused":
+        primary_action = "update"
+        primary_label = "Update Workflow (.yml)"
+        primary_enabled = (
+            can_write_base
+            and (unsaved_edits or update_pin)
+            and not has_blocking_slices
+            and not secret_blocked
+        )
+        secondary_action = "resume"
+        secondary_label = "Resume Auto-Sync"
+        secondary_enabled = (
+            can_write_base
+            and not unsaved_edits
+            and not update_pin
+            and not has_blocking_slices
+            and not secret_blocked
+            and caller.branch == effective_branch
+        )
+    elif ownership == "riri_canonical_active":
+        primary_action = "update"
+        primary_label = "Update Workflow (.yml)"
+        primary_enabled = (
+            can_write_base
+            and (unsaved_edits or update_pin)
+            and not has_blocking_slices
+            and not secret_blocked
+        )
+        secondary_action = "pause"
+        secondary_label = "Pause Auto-Sync"
+        secondary_enabled = (
+            can_write_base
+            and not unsaved_edits
+            and not update_pin
+            and caller.branch == effective_branch
+        )
+    else:
+        primary_action = "install"
+        primary_label = "Install Workflow (.yml)"
+        primary_enabled = False
+        secondary_action = "pause"
+        secondary_label = "Pause Auto-Sync"
+        secondary_enabled = False
+
+    uninstall_enabled = (
+        not busy
+        and not mutating
+        and ownership in {"riri_canonical_active", "riri_canonical_paused"}
+        and bool(repo.slug)
+        and not repo.duplicates
+    )
+    return {
+        "primary_action": primary_action,
+        "primary_label": primary_label,
+        "primary_enabled": primary_enabled,
+        "secondary_trigger_action": secondary_action,
+        "secondary_trigger_label": secondary_label,
+        "secondary_trigger_enabled": secondary_enabled,
+        "uninstall_enabled": uninstall_enabled,
+        "preview_enabled": not busy and not mutating,
+        "clean_legacy_enabled": bool(repo.legacy) and not busy and not mutating,
+        "legacy_targets": repo.legacy,
+        "pin_upgrade_available": pin_upgrade_available,
+        "handoff_helpers_enabled": bool(repo.slug),
+        "can_copy_cli": True,
+        "cancel_enabled": bool(busy and not mutating),
+        "blockers": tuple(blockers),
+    }
+
+

@@ -1,0 +1,493 @@
+def split_one(source: Path, output_root: Path, input_root: Path, args: argparse.Namespace,
+              progress: Optional[Callable[[str], None]] = None, *,
+              part_dir_override: Optional[Path] = None,
+              write_pack_manifest: bool = True,
+              repo_v2_layout: bool = False,
+              canonical_repo_rel: Optional[str] = None,
+              git_head_short: Optional[str] = None) -> dict[str, Any]:
+    started = time.perf_counter()
+
+    def report(message: str) -> None:
+        if progress:
+            progress(message)
+
+    phase_name = "Start"
+    phase_started = started
+
+    def phase(name: str) -> None:
+        nonlocal phase_name, phase_started
+        now = time.perf_counter()
+        if phase_name != "Start":
+            report(f"[TIME] {phase_name}: {_format_elapsed(now - phase_started)}")
+        phase_name = name
+        phase_started = now
+        report(f"[PHASE] {name}")
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        now = time.perf_counter()
+        report(f"[TIME] {phase_name}: {_format_elapsed(now - phase_started)}")
+        result.setdefault("elapsed_seconds", now - started)
+        report(f"[TIME] Total file processing: {_format_elapsed(now - started)}")
+        return result
+
+    if source.is_symlink() or _is_junction(source):
+        return finish({
+            "status": "skipped",
+            "source": str(source),
+            "reason": "symbolic link or junction source",
+        })
+
+    phase("Read source")
+    try:
+        # O_NONBLOCK prevents a race-swapped FIFO from hanging the worker;
+        # fstat then rejects every non-regular file before reading any bytes.
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(str(source), open_flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            source_info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(source_info.st_mode):
+                return finish({
+                    "status": "skipped", "source": str(source),
+                    "reason": "not a regular file",
+                })
+            size = source_info.st_size
+            max_file_bytes = int(args.max_file_mb * 1024 * 1024) if args.max_file_mb > 0 else 0
+            if max_file_bytes and size > max_file_bytes:
+                return finish({"status": "skipped", "source": str(source), "bytes": size,
+                               "reason": f"file exceeds --max-file-mb ({size} bytes)"})
+            raw = handle.read(max_file_bytes + 1 if max_file_bytes else -1)
+        if max_file_bytes and len(raw) > max_file_bytes:
+            return finish({
+                "status": "skipped", "source": str(source), "bytes": len(raw),
+                "reason": "file grew beyond --max-file-mb while being read",
+            })
+    except OSError as exc:
+        return finish({"status": "error", "source": str(source), "reason": f"read failed: {exc}"})
+    phase("Classify and decode")
+    if _is_binary(raw, args.encoding):
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": "binary file"})
+    if _looks_sensitive(source, input_root) and not args.include_sensitive:
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw),
+                       "reason": "sensitive filename (use --include-sensitive to opt in)"})
+    try:
+        codec, bom, text = detect_encoding(raw, source, args.encoding)
+    except ValueError as exc:
+        return finish({"status": "skipped", "source": str(source), "bytes": len(raw), "reason": str(exc)})
+    phase("Count lines and estimate tokens")
+    lines = physical_lines(text)
+    total_lines = len(lines)
+    total_bytes = len(raw)
+    total_tokens = rough_tokens(text)
+    diagnostics = _split_diagnostics(total_lines, total_bytes, total_tokens, args)
+    try:
+        if part_dir_override is None:
+            if not write_pack_manifest:
+                raise RuntimeError("Omitting 1_MANIFEST.json is supported in Repository Mode only.")
+            part_dir = _source_part_dir(
+                output_root, source, input_root,
+                group_parts=bool(getattr(args, "group_parts", False)),
+                duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+                force=bool(getattr(args, "force", False)),
+            )
+        else:
+            output_absolute = Path(output_root).expanduser().absolute()
+            part_dir = Path(part_dir_override).expanduser().absolute()
+            if repo_v2_layout:
+                is_numeric_stage = (
+                    part_dir.name.isdigit()
+                    and int(part_dir.name) >= 1
+                    and str(int(part_dir.name)) == part_dir.name
+                )
+                is_v2_1_dir = (
+                    re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", part_dir.name) is not None
+                    and int(part_dir.name.split("_", 1)[0]) >= 1
+                )
+                is_v2_2_dir = (
+                    bool(part_dir.name)
+                    and not part_dir.name.startswith(".")
+                    and part_dir.name not in {".", ".."}
+                    and re.fullmatch(r"[A-Za-z0-9._-]+", part_dir.name) is not None
+                )
+                if part_dir.parent != output_absolute or not (is_numeric_stage or is_v2_1_dir or is_v2_2_dir):
+                    raise RuntimeError("Repository Mode part_dir_override must be one split folder child of output_root.")
+            elif part_dir.parent != output_absolute or not part_dir.name.casefold().endswith("_part"):
+                raise RuntimeError("part_dir_override must be one flat *_part child of output_root.")
+            if bool(getattr(args, "force", False)):
+                raise RuntimeError("part_dir_override cannot be combined with force.")
+        _assert_no_output_reparse_points(output_root, part_dir.parent)
+    except (OSError, RuntimeError) as exc:
+        return finish({
+            "status": "error",
+            "source": str(source),
+            "reason": f"unsafe output path: {exc}",
+        })
+    if not text:
+        stale_note = _remove_stale_owned_parts(part_dir)
+        return finish({"status": "kept", "source": str(source), "lines": 0, "bytes": total_bytes,
+                       "estimated_tokens": 0, "reason": "empty file" + (f"; {stale_note}" if stale_note else "")})
+    if total_lines < args.threshold_lines and total_bytes < args.threshold_bytes and total_tokens <= args.max_tokens:
+        stale_note = _remove_stale_owned_parts(part_dir)
+        return finish({"status": "kept", "source": str(source), "lines": total_lines, "bytes": total_bytes,
+                       "estimated_tokens": total_tokens,
+                       "reason": "below split thresholds" + (f"; {stale_note}" if stale_note else "")})
+
+    phase("Check cache and source hash")
+    source_sha = sha256_bytes(raw)
+    extended_output = not getattr(args, "compact_output", False)
+    config = {
+        "tool_version": TOOL_VERSION, "max_lines": args.max_lines, "max_bytes": args.max_bytes,
+        "max_tokens": args.max_tokens, "target_parts": getattr(args, "target_parts", None),
+        "context_lines": args.context_lines, "extended_output": extended_output,
+        "encoding": codec, "parser_mode": "auto-v1",
+    }
+    # Tool version remains in the manifest for provenance, but a patch
+    # release alone does not change the bytes or split configuration.
+    cache_config = {key: value for key, value in config.items() if key != "tool_version"}
+    config_sig = sha256_bytes(json.dumps(cache_config, sort_keys=True).encode("utf-8"))
+    if not args.force and part_dir_override is None:
+        duplicate_source = bool(
+            getattr(args, "duplicate_part_sources", None)
+            and source.resolve() in args.duplicate_part_sources
+        )
+        expected_name = _source_part_dir_name(source, disambiguate=duplicate_source).casefold()
+        cache_candidates = [
+            candidate for candidate in _matching_owned_part_dirs(
+                output_root, source, input_root,
+                group_parts=bool(getattr(args, "group_parts", False)),
+            )
+            if _is_standard_part_dir_name(candidate, source, disambiguate=duplicate_source)
+        ]
+        cache_candidates.sort(
+            key=lambda candidate: (candidate.name.casefold() != expected_name, candidate.name.casefold())
+        )
+        for cache_candidate in cache_candidates:
+            if not _part_dir_cache_valid(
+                cache_candidate, source_sha, config_sig, expected_config=cache_config
+            ):
+                continue
+            cached_parts = len(load_part_manifest(cache_candidate).get("parts", []))
+            return finish({
+                "status": "cached", "source": str(source), "parts": cached_parts,
+                "output": str(cache_candidate), "lines": total_lines,
+                "bytes": total_bytes, "estimated_tokens": total_tokens,
+                **diagnostics,
+            })
+    if part_dir.exists() and not args.force:
+        if part_dir_override is not None:
+            return finish({
+                "status": "error", "source": str(source),
+                "reason": "the requested flat Repository Mode pack directory already exists",
+            })
+        # Changed source/settings must not overwrite an existing result or
+        # manual additions silently. Publish to the next clean sibling instead.
+        part_dir = _source_part_dir(
+            output_root, source, input_root,
+            group_parts=bool(getattr(args, "group_parts", False)),
+            duplicate_part_sources=getattr(args, "duplicate_part_sources", None),
+            skip_existing=True,
+        )
+
+    phase("Parse source structure")
+    analysis = analyse_source(text, source)
+    phase("Build split atoms")
+    atoms = make_atoms(text, codec, bom, args.max_bytes, args.max_tokens, lines=lines)
+    phase(f"Plan parts from {len(atoms):,} atoms")
+    ranges = make_partition(atoms, analysis, args.max_lines, args.max_bytes, args.max_tokens,
+                            target_parts=getattr(args, "target_parts", None), progress=progress)
+    has_over_budget_atom = any(
+        (atoms[end - 1].line_end - atoms[start].line_start + 1)
+        > args.max_lines + (args.max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+        or sum(len(atom.data) for atom in atoms[start:end]) > args.max_bytes
+        or sum(atom.token_estimate for atom in atoms[start:end]) > args.max_tokens
+        for start, end, _before, _after in ranges
+        if end - start == 1
+    )
+    if len(ranges) <= 1 and not has_over_budget_atom:
+        # A file can remain whole when one complete semantic unit fits within
+        # the explicitly documented line tolerance and hard byte/token budgets.
+        stale_note = _remove_stale_owned_parts(part_dir)
+        if total_lines > args.max_lines:
+            reason = (
+                f"Kept whole as one structural unit at {total_lines} lines "
+                f"({total_lines - args.max_lines} above the {args.max_lines}-line target; "
+                f"maximum semantic allowance is {SEMANTIC_LINE_OVERSHOOT_PERCENT}%)."
+            )
+        else:
+            reason = "Fits configured part budgets; source remains whole."
+        return finish({"status": "kept", "source": str(source), "lines": total_lines,
+                       "bytes": total_bytes, "estimated_tokens": total_tokens,
+                       "reason": reason + (f"; {stale_note}" if stale_note else ""),
+                       **diagnostics})
+
+    if canonical_repo_rel and repo_v2_layout:
+        source_rel = canonical_repo_rel
+    elif source.resolve().is_relative_to(input_root.resolve()):
+        source_relative_path = source.resolve().relative_to(input_root.resolve())
+        source_rel = source_relative_path.as_posix() if part_dir_override is not None else str(source_relative_path)
+    else:
+        source_rel = source.name
+    source_lines = lines
+    secret_count = _secret_warning_count(text)
+    try:
+        _ensure_safe_output_parent(output_root, part_dir.parent)
+    except (OSError, RuntimeError) as exc:
+        return finish({
+            "status": "error",
+            "source": str(source),
+            "reason": f"unsafe output path: {exc}",
+        })
+    stage = Path(tempfile.mkdtemp(prefix=part_dir.name + ".tmp-", dir=str(part_dir.parent)))
+    parts: list[Part] = []
+    manifest_parts: list[dict[str, Any]] = []
+    try:
+        phase(f"Write {len(ranges):,} source part(s) and optional context")
+        for part_no, (a0, a1, cut_before, cut_after) in enumerate(ranges, 1):
+            report(f"Writing part {part_no:,}/{len(ranges):,}.")
+            subset = atoms[a0:a1]
+            data = b"".join(a.data for a in subset)
+            start_atom, end_atom = subset[0], subset[-1]
+            start_line, start_col = start_atom.line_start, start_atom.col_start
+            end_line, end_col = end_atom.line_end, end_atom.col_end
+            rel_part = (
+                v2_1_part_filename(source, part_no, len(ranges), start_line, end_line)
+                if repo_v2_layout
+                else _part_source_filename(source, part_no, len(ranges), start_line, end_line)
+            )
+            ctx_name = _part_context_filename(rel_part) if (extended_output and not repo_v2_layout) else ""
+            symbols_here = [s.qualified_name for s in _symbols_for_part(analysis.symbols, start_line, end_line)]
+            scopes_here = _scope_names_for_line(analysis.scopes, start_line)
+            byte_start = start_atom.source_byte_start
+            byte_end = end_atom.source_byte_end
+            line_count = end_line - start_line + 1
+            standalone_syntax = "not_checked"
+            if source.suffix.lower() in {".py", ".pyi"}:
+                try:
+                    syntax_bytes = data
+                    if part_no == 1 and bom and syntax_bytes.startswith(bom):
+                        syntax_bytes = syntax_bytes[len(bom):]
+                    part_text = syntax_bytes.decode(codec, errors="strict")
+                    ast.parse(part_text)
+                    standalone_syntax = "valid_python_unit"
+                except (SyntaxError, UnicodeError):
+                    standalone_syntax = "fragment_or_incomplete_unit"
+            part = Part(part_no, rel_part, ctx_name, start_line, end_line, start_col, end_col,
+                        byte_start, byte_end, line_count, len(data), rough_tokens("".join(a.text for a in subset)),
+                        cut_before, cut_after, scopes_here, symbols_here, sha256_bytes(data), "", standalone_syntax)
+            _atomic_write(stage / rel_part, data)
+            if extended_output:
+                context = _render_context(part, analysis, analysis.symbols, analysis.imports, atoms,
+                                          args.context_lines, source_lines, source_rel, source_sha)
+                context_bytes = context.encode("utf-8")
+                part.context_sha256 = sha256_bytes(context_bytes)
+                _atomic_write(stage / ctx_name, context_bytes)
+            parts.append(part)
+            part_record = {
+                key: value for key, value in asdict(part).items()
+                if key not in {"enclosing_scopes", "symbols"}
+            }
+            if repo_v2_layout:
+                part_record["enclosing_scope"] = _enclosing_scope_label_for_line(analysis.scopes, start_line)
+            manifest_parts.append(part_record)
+
+        # Verify each staged part incrementally against the original source. Do
+        # not concatenate all output files into another whole-file RAM buffer.
+        phase("Verify byte-exact reconstruction")
+        reconstruction_digest = hashlib.sha256()
+        reconstructed_bytes = 0
+        for part in parts:
+            with (stage / part.filename).open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    expected = raw[reconstructed_bytes:reconstructed_bytes + len(chunk)]
+                    if chunk != expected:
+                        raise RuntimeError("Pre-publish reconstruction check failed: output bytes differ from source.")
+                    reconstruction_digest.update(chunk)
+                    reconstructed_bytes += len(chunk)
+        if reconstructed_bytes != len(raw):
+            raise RuntimeError("Pre-publish reconstruction check failed: output length differs from source.")
+        reconstruction_sha256 = reconstruction_digest.hexdigest()
+
+        warnings = list(analysis.warnings)
+        if secret_count:
+            warnings.append(f"Potential secret-like literals detected ({secret_count} pattern matches). Output duplicates source content; review before sharing or committing.")
+        for p in parts:
+            if p.cut_before == "over_budget_single_atom" or p.cut_after == "over_budget_single_atom":
+                warnings.append(
+                    f"Part {p.number} contains one indivisible source atom above a configured part budget; "
+                    "it was preserved as a contiguous, byte-exact part."
+                )
+            if p.cut_before in {"line_fallback", "inside_line_fallback"} or p.cut_after in {"line_fallback", "inside_line_fallback"}:
+                warnings.append(f"Part {p.number} uses a forced fallback cut; treat it as a source fragment, not a standalone compilation unit.")
+            if p.line_count > args.max_lines:
+                over = p.line_count - args.max_lines
+                warnings.append(
+                    f"Part {p.number} keeps a complete structural span at {p.line_count} lines "
+                    f"({over} above the {args.max_lines}-line target; within the "
+                    f"{SEMANTIC_LINE_OVERSHOOT_PERCENT}% semantic allowance). Byte and token limits remain enforced."
+                )
+        index_filename = "index.md" if repo_v2_layout else f"0_INDEX_{_safe_filename(source.stem, 64)}.md"
+        manifest = {
+            "tool_id": TOOL_ID,
+            "index_filename": index_filename,
+            "manifest_version": 1,
+            "tool_version": TOOL_VERSION,
+            "index_format": 3,
+            "extended_output": False if repo_v2_layout else extended_output,
+            "created_at": utc_now(),
+            "source_relative_path": source_rel,
+            "source_name": source.name,
+            "source_sha256": source_sha,
+            "source_bytes": total_bytes,
+            "source_lines": total_lines,
+            "source_estimated_tokens": total_tokens,
+            "encoding": codec,
+            "bom_hex": bom.hex(),
+            "newline_types": {"CRLF": text.count("\r\n"), "LF_only": text.count("\n") - text.count("\r\n"), "CR_only": text.count("\r") - text.count("\r\n")},
+            "parser": analysis.parser,
+            "parse_status": analysis.parse_status,
+            "config": config,
+            "config_signature": config_sig,
+            "imports": analysis.imports,
+            "symbols": [
+                {
+                    "name": symbol.name,
+                    "qualified_name": symbol.qualified_name,
+                    "kind": symbol.kind,
+                    "start_line": symbol.start_line,
+                    "end_line": symbol.end_line,
+                    **({"self_attributes": symbol.self_attributes[:100]} if symbol.name == "__init__" and symbol.self_attributes else {}),
+                    **({"is_nested": True} if repo_v2_layout and symbol.is_nested else {}),
+                    **({"parent_qualified_name": symbol.parent_qualified_name} if repo_v2_layout and symbol.parent_qualified_name else {}),
+                    **({"decorator_kind": symbol.decorator_kind} if repo_v2_layout and symbol.decorator_kind else {}),
+                    **({"class_bases": symbol.class_bases} if repo_v2_layout and symbol.class_bases else {}),
+                }
+                for symbol in analysis.symbols
+                if symbol.kind in {"class", "function", "async_function"}
+            ],
+            "warnings": sorted(set(warnings)),
+            "parts": manifest_parts,
+            "reconstruction_sha256": reconstruction_sha256,
+            "reconstruction_verified": True,
+        }
+        if part_dir_override is not None:
+            manifest["repository_handoff_pack"] = True
+        if repo_v2_layout:
+            manifest.update(_source_lf_hash_fields(raw, codec, bom))
+            manifest["layout_version"] = 4
+            manifest["git_head_short"] = git_head_short
+            manifest["top_level_imports"] = list(analysis.top_level_imports[:40])
+            manifest["top_level_imports_total"] = len(analysis.top_level_imports)
+            manifest["deferred_import_count"] = int(analysis.deferred_import_count)
+            _atomic_write(stage / "index.md", render_v2_2_source_index(manifest).encode("utf-8"))
+            if write_pack_manifest:
+                manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
+        else:
+            index = render_source_index(manifest) if extended_output else render_compact_source_index(manifest)
+            _atomic_write(stage / index_filename, index.encode("utf-8"))
+            # V3 keeps integrity data machine-only and external in both output modes;
+            # Repository Mode may explicitly omit per-pack 1_MANIFEST.json (--no-pack-manifest).
+            if write_pack_manifest:
+                manifest_bytes = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                _atomic_write(stage / SOURCE_MANIFEST, manifest_bytes)
+            _atomic_write(stage / SYMBOL_CATALOG, render_symbol_catalog(manifest).encode("utf-8"))
+            if extended_output:
+                ai_readme = render_ai_readme(manifest)
+                _atomic_write(stage / README_AI, ai_readme.encode("utf-8"))
+        phase("Publish verified output directory")
+        _replace_owned_directory(stage, part_dir, args.force)
+        report(f"[TIME] {phase_name}: {_format_elapsed(time.perf_counter() - phase_started)}")
+        report(f"[TIME] Total file processing: {_format_elapsed(time.perf_counter() - started)}")
+    except Exception:
+        try:
+            shutil.rmtree(stage, ignore_errors=True)
+        except Exception:
+            pass
+        raise
+    result_payload: dict[str, Any] = {
+        "status": "split", "source": str(source), "parts": len(parts), "output": str(part_dir),
+        "lines": total_lines, "bytes": total_bytes, "estimated_tokens": total_tokens,
+        "elapsed_seconds": time.perf_counter() - started,
+        "parser": analysis.parser, "parse_status": analysis.parse_status,
+        "warnings": sorted(set(warnings)), **diagnostics,
+    }
+    if part_dir_override is not None:
+        result_payload["pack_manifest"] = manifest
+    return result_payload
+
+
+def _summarize_part_directory(part_dir: Path) -> dict[str, Any]:
+    """Inventory actual artifacts and estimate AI-facing token costs."""
+    manifest = load_part_manifest(part_dir)
+    parts_by_name = {item["filename"]: item for item in manifest.get("parts", [])}
+    contexts_by_name = {item.get("context_filename"): item for item in manifest.get("parts", []) if item.get("context_filename")}
+    artifacts: list[dict[str, Any]] = []
+    part_tokens_by_number: dict[int, int] = {}
+    context_tokens_by_number: dict[int, int] = {}
+    index_tokens = 0
+    catalog_tokens = 0
+    readme_tokens = 0
+    context_tokens = 0
+    machine_bytes = 0
+    part_bytes = 0
+    part_tokens = 0
+    output_bytes = 0
+    for path in sorted(part_dir.iterdir(), key=lambda item: item.name.casefold()):
+        if not path.is_file() or path.is_symlink() or _is_junction(path):
+            continue
+        size = path.stat().st_size
+        output_bytes += size
+        token_count: Optional[int] = None
+        if path.name in parts_by_name:
+            item = parts_by_name[path.name]
+            token_count = int(item.get("est_tokens", 0))
+            part_tokens_by_number[int(item["number"])] = token_count
+            part_tokens += token_count
+            part_bytes += size
+            kind = "source part"
+        elif path.name in contexts_by_name:
+            item = contexts_by_name[path.name]
+            token_count = rough_tokens(_read_text_limited(path))
+            context_tokens_by_number[int(item["number"])] = token_count
+            context_tokens += token_count
+            kind = "optional context sidecar"
+        elif path.name == _part_index_filename(part_dir, manifest):
+            index_text = _read_text_limited(path)
+            embedded = re.search(
+                re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END),
+                index_text,
+                flags=re.DOTALL,
+            )
+            if embedded:
+                machine_bytes += len(embedded.group(1).encode("utf-8"))
+            token_count = rough_tokens(index_text)
+            index_tokens = token_count
+            kind = "AI navigation index (integrity data embedded)" if embedded else "AI navigation index"
+        elif path.name == SYMBOL_CATALOG:
+            catalog_tokens = rough_tokens(_read_text_limited(path))
+            token_count = catalog_tokens
+            kind = "symbol catalog"
+        elif path.name == _part_readme_filename(part_dir):
+            token_count = rough_tokens(_read_text_limited(path))
+            readme_tokens = token_count
+            kind = "optional AI guide"
+        elif path.name in {SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, COMPACT_METADATA}:
+            machine_bytes += size
+            kind = "machine-only integrity metadata"
+        else:
+            kind = "additional output"
+        artifacts.append({"path": str(path), "name": path.name, "kind": kind, "bytes": size, "tokens": token_count})
+    return {
+        "manifest": manifest, "artifacts": artifacts, "output_bytes": output_bytes,
+        "part_bytes": part_bytes, "part_tokens": part_tokens,
+        "part_tokens_by_number": part_tokens_by_number,
+        "index_tokens": index_tokens, "catalog_tokens": catalog_tokens, "context_tokens": context_tokens,
+        "context_tokens_by_number": context_tokens_by_number,
+        "readme_tokens": readme_tokens, "machine_bytes": machine_bytes,
+    }
+
+

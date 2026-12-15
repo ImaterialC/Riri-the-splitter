@@ -1,0 +1,545 @@
+"""Read-only repository inventory and deterministic Repository Mode planning.
+
+Gate 3 never writes handoff artifacts and never hashes source files.
+"""
+from __future__ import annotations
+
+import codecs
+import fnmatch
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import time
+import tokenize
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+from . import repo_ledger
+from .repo_scope import (
+    MANUAL_NON_GIT_NOTICE,
+    ROOT_POINTER_FILENAME,
+    UNSPLIT_SYMBOLS_FILENAME,
+    V2_1_MAP_SENTINEL,
+    V2_1_POINTER_SENTINEL,
+    V2_2_MAP_SENTINEL,
+    V2_2_POINTER_SENTINEL,
+    V2_POINTER_SENTINEL,
+    V2_README_SENTINEL,
+    is_nested_repo_boundary,
+    is_verified_macos_root_symlink,
+)
+
+SCAN_TIMEOUT_SECONDS = 30.0
+MAX_DEPTH = 16
+MAX_DISCOVERED_ENTRIES = 25_000
+MAX_SELECTED_FILES = 500
+MAX_TOTAL_INPUT_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_PARTS = 1_000
+MAX_IGNORE_FILE_BYTES = 1024 * 1024
+MAX_MARKER_BYTES = 64 * 1024
+GIT_BATCH_PATHS = 256
+GIT_BATCH_BYTES = 256 * 1024
+FILE_CHUNK_BYTES = 64 * 1024
+SECRET_OVERLAP_CHARS = 512
+MAX_SECRET_PER_FILE = 20
+MAX_SECRET_PER_RUN = 200
+HANDOFF_MARKER_FILENAME = ".riri-handoff-marker.json"
+HANDOFF_MANIFEST_FILENAME = "handoff-manifest.json"
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+class RepositoryInventoryError(RuntimeError):
+    """A blocking, fail-closed Repository Mode inventory error."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+
+
+class _GitOperationalError(RuntimeError):
+    pass
+
+
+class _DubiousOwnershipError(RuntimeError):
+    pass
+
+
+class _IgnoreParseError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class IgnoreRule:
+    pattern: str
+    base_rel: str
+    negated: bool
+    directory_only: bool
+    has_slash: bool
+    regex: str
+    source: str
+    line_number: int
+
+
+@dataclass(frozen=True)
+class _GitContext:
+    executable: Path
+    repository_root: Path
+    git_dir: Path
+    env: dict[str, str]
+    trusted_excludes: str
+
+
+@dataclass(frozen=True)
+class _FileEntry:
+    path: Path
+    canonical_path: str
+    parent: Path
+    size: int
+
+
+class _Deadline:
+    def __init__(self, seconds: float = SCAN_TIMEOUT_SECONDS) -> None:
+        self.ends_at = time.monotonic() + float(seconds)
+
+    def remaining(self) -> float:
+        value = self.ends_at - time.monotonic()
+        if value <= 0:
+            raise RepositoryInventoryError(
+                f"Repository inventory exceeded the shared {SCAN_TIMEOUT_SECONDS:.1f}s deadline.",
+                2,
+            )
+        return value
+
+    def check(self) -> None:
+        self.remaining()
+
+
+def _canonical(path: Path) -> Path:
+    try:
+        return Path(os.path.abspath(os.fspath(path))).resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RepositoryInventoryError("A repository path could not be canonicalized safely.", 2) from exc
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        _canonical(path).relative_to(_canonical(root))
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _is_reparse(path: Path, info: Optional[os.stat_result] = None) -> bool:
+    try:
+        result = info if info is not None else os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if path.is_symlink():
+            return True
+    except (OSError, ValueError):
+        return True
+    if stat.S_ISLNK(result.st_mode):
+        return True
+    checker = getattr(os.path, "isjunction", None)
+    if checker is not None:
+        try:
+            if checker(path):
+                return True
+        except (OSError, ValueError):
+            return True
+    if os.name == "nt":
+        flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(getattr(result, "st_file_attributes", 0) & flag)
+    return False
+
+
+def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> None:
+    """Inspect each existing component without following links or reparse points."""
+    candidate = Path(os.path.abspath(os.fspath(path)))
+    current = Path(candidate.anchor)
+    parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            if require_exists:
+                raise _GitOperationalError(f"Required path does not exist: {current}")
+            break
+        except OSError as exc:
+            raise _GitOperationalError(f"Cannot inspect path component: {current}") from exc
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
+            raise _GitOperationalError(f"Path crosses a symlink, junction, or reparse point: {current}")
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
+            raise _GitOperationalError(f"Path component is not a directory: {current}")
+
+
+def _repo_rel(path: Path, root: Path) -> str:
+    try:
+        relative = _canonical(path).relative_to(_canonical(root))
+        value = relative.as_posix()
+        if not value or value == ".":
+            return ""
+        value.encode("utf-8", errors="strict")
+        if (
+            value.startswith("/")
+            or "\\" in value
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+        ):
+            raise ValueError("unsafe relative path")
+        return value
+    except UnicodeEncodeError as exc:
+        raise RepositoryInventoryError(
+            "A repository path is not valid UTF-8 and was excluded from inventory.",
+            2,
+        ) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RepositoryInventoryError(
+            "A discovered path escaped the canonical repository root.",
+            2,
+        ) from exc
+
+
+def _display_rel(path: Path, root: Path) -> str:
+    """Display the lexical in-repository entry path without following symlinks."""
+    try:
+        candidate = Path(os.path.abspath(os.fspath(path)))
+        root_path = Path(os.path.abspath(os.fspath(root)))
+        relative = candidate.relative_to(root_path)
+        value = relative.as_posix()
+        value.encode("utf-8", errors="strict")
+        if any(part in {"", ".", ".."} for part in value.split("/")):
+            raise ValueError("unsafe display path")
+        return value
+    except (OSError, RuntimeError, ValueError, UnicodeError):
+        return "<invalid-path>"
+
+
+def _resolve_git_executable(
+    repository_root: Path,
+    path_value: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve a trusted absolute Git executable without searching CWD."""
+    search_path = os.environ.get("PATH", "") if path_value is None else path_value
+    entries = search_path.split(os.pathsep)
+    if os.name == "nt":
+        extensions = [".exe", ".com"]
+        names = ["git" + extension for extension in extensions]
+    else:
+        names = ["git"]
+    seen: set[str] = set()
+    for entry in entries:
+        if not entry or entry.strip() in {".", os.curdir}:
+            continue
+        directory = Path(entry)
+        # Relative PATH entries are CWD-relative and therefore not trusted:
+        # the working directory may itself be attacker-controlled.
+        if not directory.is_absolute():
+            continue
+        for name in names:
+            try:
+                candidate = Path(os.path.abspath(os.fspath(directory / name)))
+                key = os.path.normcase(str(candidate))
+                if key in seen:
+                    continue
+                seen.add(key)
+                _assert_no_reparse_points(candidate, require_exists=True)
+                resolved = candidate.resolve(strict=True)
+                _assert_no_reparse_points(resolved, require_exists=True)
+                info = os.stat(resolved, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or _within(resolved, repository_root):
+                    continue
+                if os.name != "nt" and not os.access(resolved, os.X_OK):
+                    continue
+                return resolved
+            except (OSError, RuntimeError, ValueError, _GitOperationalError):
+                continue
+    return None
+
+
+def _git_environment() -> dict[str, str]:
+    """Keep ordinary OS/user config variables; remove every inherited GIT_*."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_PAGER"] = "cat"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _validated_git_dir(scope: Any) -> Path:
+    root = Path(scope.repository_root)
+    marker = root / ".git"
+    try:
+        info = os.lstat(marker)
+    except OSError as exc:
+        raise _GitOperationalError("The validated .git marker is no longer readable.") from exc
+    if _is_reparse(marker, info):
+        raise _GitOperationalError("The .git marker became a symlink or reparse point.")
+    if stat.S_ISDIR(info.st_mode):
+        _assert_no_reparse_points(marker, require_exists=True)
+        git_dir = marker.resolve(strict=True)
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_size > 4096:
+            raise _GitOperationalError("The .git pointer file exceeds 4096 bytes.")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(marker, flags)
+            with os.fdopen(descriptor, "rb") as stream:
+                payload = stream.read(4097)
+        except OSError as exc:
+            raise _GitOperationalError("The .git pointer file cannot be read safely.") from exc
+        if len(payload) > 4096:
+            raise _GitOperationalError("The .git pointer file exceeds 4096 bytes.")
+        try:
+            pointer = payload.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise _GitOperationalError("The .git pointer file is not UTF-8.") from exc
+        pointer = pointer.rstrip("\r\n")
+        if "\n" in pointer or "\r" in pointer or not pointer.startswith("gitdir: "):
+            raise _GitOperationalError("The .git pointer file is malformed.")
+        value = pointer[len("gitdir: "):]
+        if not value or value != value.strip() or value.startswith(("\\\\", "//")):
+            raise _GitOperationalError("UNC, empty, and padded gitdir targets are not allowed.")
+        target = Path(value)
+        if not target.is_absolute():
+            target = root / target
+        _assert_no_reparse_points(target, require_exists=True)
+        git_dir = target.resolve(strict=True)
+        if not git_dir.is_dir():
+            raise _GitOperationalError("The gitdir pointer does not target a directory.")
+    else:
+        raise _GitOperationalError("The .git marker is not a directory or regular pointer file.")
+
+    if not git_dir.is_dir():
+        raise _GitOperationalError("The resolved Git metadata directory is invalid.")
+
+    common_file = git_dir / "commondir"
+    try:
+        common_info = os.lstat(common_file)
+    except FileNotFoundError:
+        common_info = None
+    except OSError as exc:
+        raise _GitOperationalError("Cannot inspect the Git commondir pointer.") from exc
+    if common_info is not None:
+        if (
+            _is_reparse(common_file, common_info)
+            or not stat.S_ISREG(common_info.st_mode)
+            or common_info.st_size > 4096
+        ):
+            raise _GitOperationalError("The Git commondir pointer is unsafe.")
+        try:
+            value = common_file.read_bytes().decode("utf-8", errors="strict").strip()
+        except (OSError, UnicodeError) as exc:
+            raise _GitOperationalError("The Git commondir pointer is unreadable or not UTF-8.") from exc
+        if not value or value.startswith(("\\\\", "//")) or "\x00" in value:
+            raise _GitOperationalError("UNC or malformed commondir targets are not allowed.")
+        target = Path(value)
+        if not target.is_absolute():
+            target = git_dir / target
+        _assert_no_reparse_points(target, require_exists=True)
+        if not target.resolve(strict=True).is_dir():
+            raise _GitOperationalError("The Git commondir target is not a directory.")
+    return git_dir
+
+
+def _run_process(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    deadline: _Deadline,
+    input_bytes: Optional[bytes] = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=deadline.remaining(),
+            check=False,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RepositoryInventoryError(
+            f"Git or inventory traversal exceeded the shared {SCAN_TIMEOUT_SECONDS:.1f}s deadline.",
+            2,
+        ) from exc
+    except (FileNotFoundError, PermissionError, OSError) as exc:
+        raise _GitOperationalError(f"Git could not be started: {exc}") from exc
+    if (
+        result.returncode == 128
+        and b"dubious ownership" in (result.stderr or b"").lower()
+    ):
+        raise _DubiousOwnershipError(
+            "Git refused this repository because of dubious ownership; Repository Mode fails closed."
+        )
+    return result
+
+
+def _global_excludes_path(
+    executable: Path,
+    env: dict[str, str],
+    repository_root: Path,
+    deadline: _Deadline,
+) -> str:
+    cwd = Path(tempfile.gettempdir()).resolve()
+    if _within(cwd, repository_root):
+        cwd = Path.home().resolve()
+    if _within(cwd, repository_root):
+        raise _GitOperationalError("No Git config working directory is available outside the repository.")
+    command = [
+        str(executable), "--no-optional-locks", "--no-pager",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "config", "--global", "--path", "--get", "core.excludesFile",
+    ]
+    result = _run_process(command, cwd=cwd, env=env, deadline=deadline)
+    if result.returncode == 1:
+        return ""
+    if result.returncode != 0:
+        raise _GitOperationalError("Could not resolve the trusted user-global core.excludesFile.")
+    try:
+        value = result.stdout.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise _GitOperationalError("The user-global excludes path is not UTF-8.") from exc
+    if not value:
+        return ""
+    if "\x00" in value or any(ord(char) < 32 for char in value):
+        raise _GitOperationalError("The user-global excludes path contains control characters.")
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.home() / candidate
+    try:
+        # Inspect the configured spelling before resolving it: resolve() alone
+        # would hide a symlink that redirects outside the trusted config path.
+        _assert_no_reparse_points(candidate)
+    except _GitOperationalError as exc:
+        raise _GitOperationalError("The user-global excludes path crosses a reparse point.") from exc
+    candidate = _canonical(candidate)
+    if _within(candidate, repository_root):
+        raise _GitOperationalError("The user-global excludes file resolves inside the untrusted repository.")
+    try:
+        _assert_no_reparse_points(candidate)
+        if candidate.exists():
+            info = os.lstat(candidate)
+            if _is_reparse(candidate, info) or not stat.S_ISREG(info.st_mode):
+                raise _GitOperationalError("The user-global excludes path is not a regular local file.")
+    except OSError as exc:
+        raise _GitOperationalError("Cannot inspect the user-global excludes file safely.") from exc
+    return str(candidate)
+
+
+def _prepare_git_context(
+    scope: Any,
+    deadline: _Deadline,
+    validated_git_dir: Path,
+) -> Optional[_GitContext]:
+    deadline.check()
+    root = Path(scope.repository_root)
+    executable = _resolve_git_executable(root)
+    deadline.check()
+    if executable is None:
+        return None
+    env = _git_environment()
+    trusted_excludes = _global_excludes_path(executable, env, root, deadline)
+    return _GitContext(executable, root, validated_git_dir, env, trusted_excludes)
+
+
+def _git_base(context: _GitContext) -> list[str]:
+    return [
+        str(context.executable),
+        "--no-optional-locks",
+        "--no-pager",
+        f"--git-dir={context.git_dir}",
+        f"--work-tree={context.repository_root}",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", f"core.excludesFile={context.trusted_excludes}",
+    ]
+
+
+def _git_call(
+    context: _GitContext,
+    arguments: list[str],
+    deadline: _Deadline,
+    input_bytes: Optional[bytes] = None,
+) -> subprocess.CompletedProcess[bytes]:
+    return _run_process(
+        _git_base(context) + arguments,
+        cwd=context.repository_root,
+        env=context.env,
+        deadline=deadline,
+        input_bytes=input_bytes,
+    )
+
+
+def _parse_check_ignore_records(
+    payload: bytes,
+) -> tuple[list[tuple[Optional[str], Optional[str], Optional[str], Optional[str]]], int]:
+    if payload and not payload.endswith(b"\x00"):
+        raise _GitOperationalError("Git check-ignore output is not NUL terminated.")
+    fields = payload.split(b"\x00")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 4:
+        raise _GitOperationalError("Git check-ignore returned malformed NUL-delimited output.")
+    records: list[tuple[Optional[str], Optional[str], Optional[str], Optional[str]]] = []
+    invalid = 0
+    for offset in range(0, len(fields), 4):
+        decoded: list[Optional[str]] = []
+        bad = False
+        for value in fields[offset:offset + 4]:
+            try:
+                decoded.append(value.decode("utf-8", errors="strict"))
+            except UnicodeDecodeError:
+                decoded.append(None)
+                bad = True
+        invalid += int(bad)
+        records.append((decoded[0], decoded[1], decoded[2], decoded[3]))
+    return records, invalid
+
+
+def _parse_ls_files(payload: bytes) -> tuple[set[str], int]:
+    if payload and not payload.endswith(b"\x00"):
+        raise _GitOperationalError("Git ls-files output is not NUL terminated.")
+    fields = payload.split(b"\x00")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    paths: set[str] = set()
+    invalid = 0
+    for raw in fields:
+        try:
+            path = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            invalid += 1
+            continue
+        if (
+            not path
+            or path.startswith(("/", "\\"))
+            or "\x00" in path
+            or any(part in {"", ".", ".."} for part in path.replace("\\", "/").split("/"))
+        ):
+            invalid += 1
+            continue
+        paths.add(path)
+    return paths, invalid
+
+

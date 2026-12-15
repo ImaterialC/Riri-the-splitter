@@ -1,0 +1,469 @@
+    def _save_log(self) -> None:
+        initial_name = f"Riri-activity-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+        destination = filedialog.asksaveasfilename(
+            title="Save Riri activity log",
+            defaultextension=".log",
+            initialfile=initial_name,
+            filetypes=[("Log files", "*.log"), ("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not destination or self._log_exporting:
+            return
+        self._log_exporting = True
+        if self.save_log_button is not None:
+            self.save_log_button.configure(state="disabled")
+        self.status.set("Exporting complete activity history...")
+
+        def worker() -> None:
+            try:
+                with open(destination, "w", encoding="utf-8", newline="\n") as handle:
+                    self.history.write_to(handle)
+            except Exception as exc:
+                self.messages.put(("log_export_error", (destination, str(exc))))
+            else:
+                self.messages.put(("log_export_done", destination))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_messages(self) -> None:
+        self._drain_after_id = None
+        if self._closing:
+            return
+        self._drain_pending_messages()
+        if self._startup_root_exists():
+            self._drain_after_id = self._schedule_after(100, self._drain_messages)
+
+    @staticmethod
+    def _finish_busy_from_op(dashboard: Any, op_id: Optional[int]) -> None:
+        if hasattr(dashboard, "_release_busy"):
+            dashboard._release_busy(op_id)
+        else:
+            dashboard._set_busy(False)
+
+    def _drain_pending_messages(self) -> None:
+        if self._closing:
+            return
+        for _ in range(500):
+            try:
+                kind, payload = self.messages.get_nowait()
+            except queue.Empty:
+                break
+
+            if kind in {"existing_output_confirmation", "open_folder_target", "process_done", "process_error"}:
+                context = payload[0] if isinstance(payload, tuple) and payload else None
+                if not self._run_context_is_current(context):
+                    if (
+                        kind in {"process_done", "process_error"}
+                        and isinstance(context, tuple)
+                        and self._active_run_context == context
+                    ):
+                        op_id = payload[7] if kind == "process_done" and len(payload) > 7 else (
+                            payload[2] if kind == "process_error" and len(payload) > 2 else None
+                        )
+                        RiriDashboard._finish_busy_from_op(self, op_id)
+                        self._active_run_context = None
+                        self.pending_split_args = None
+                        self.pending_existing_outputs = None
+                        self.pending_clean = None
+                        with self._process_lock:
+                            if self._active_process_run_id == context[0]:
+                                self._active_process = None
+                                self._active_process_run_id = None
+                            self._cancelled_runs.discard(context[0])
+                        self.status.set("The operation ended for a workspace that has since changed; no results were applied.")
+                    continue
+
+            if kind == "engine_started":
+                if self._run_context_is_current(payload):
+                    self._apply_widget_states()
+                    self._refresh_ci_capabilities()
+            elif kind == "source_probe_done":
+                token, raw, probed_kind, git_root = payload
+                if token == self._source_probe_token and raw == self.source.get().strip().strip('"'):
+                    self._source_kind = probed_kind
+                    self._detected_git_root = str(git_root or "")
+                    self._update_source_indicator()
+                    self._update_extensions_summary()
+                    self._apply_widget_states()
+                    if self._detected_git_root:
+                        self.git_hint_notice.set(
+                            "info",
+                            "Git repository detected. Switch to GitHub CI Mirror.",
+                            action_text="Switch to GitHub CI Mirror",
+                            action_cmd=self._switch_to_ci_from_hint,
+                        )
+                    else:
+                        self.git_hint_notice.clear()
+                    if self._pending_drop_raw == raw:
+                        self._pending_drop_raw = None
+                        if probed_kind == "missing":
+                            self.status.set("Dropped source could not be found or accessed.")
+                            self.local_notice.set("warning", f"Dropped source is not accessible: {raw}")
+                        elif probed_kind == "file":
+                            self.status.set(f"Loaded source file: {Path(raw).name}")
+                            self._log(f"[DROP] FILE — {raw}")
+                        else:
+                            self.status.set(f"Loaded source folder: {Path(raw).name}")
+                            self._log(f"[DROP] FOLDER — {raw}")
+            elif kind == "estimate_done":
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    op_id, _status_tag, result = payload
+                else:
+                    op_id, result = None, payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                self._show_estimate(result)
+            elif kind == "estimate_error":
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    op_id, _status_tag, err_text = payload
+                else:
+                    op_id, err_text = None, payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                self.status.set("Preview failed.")
+                self._log(f"[ERROR] Estimate failed: {err_text}")
+                self.local_notice.set("error", f"Preview failed: {err_text}")
+            elif kind == "open_folder_target":
+                _context, target = payload
+                self.last_generated_folder = Path(str(target))
+                if self.open_generated_button is not None and not self.busy:
+                    self.open_generated_button.configure(state="normal")
+            elif kind == "existing_output_confirmation":
+                _context, confirmation = payload
+                self.pending_existing_outputs = confirmation if isinstance(confirmation, dict) else {"paths": []}
+            elif kind == "normal_join_preflight_done":
+                if len(payload) == 4:
+                    op_id, _status_tag, folder, refusal = payload
+                else:
+                    op_id = None
+                    folder, refusal = payload
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                if refusal:
+                    self.local_notice.set("error", refusal)
+                    self.status.set("Join refused: selected pack has no per-pack 1_MANIFEST.json.")
+                    continue
+                initial = Path(folder).name.removesuffix("_part").removesuffix(".parts")
+                destination = filedialog.asksaveasfilename(title="Save reconstructed source as", initialfile=initial)
+                if destination:
+                    self._run_engine(["join", folder, "--output", destination], "join")
+            elif kind == "ci_mru_loaded":
+                self._ci_recent_repos = tuple(payload)
+                if hasattr(self, "ci_mru_combo"):
+                    self.ci_mru_combo.configure(values=self._ci_recent_repos)
+            elif kind == "ci_inspect_done":
+                gen, repo, recent = payload
+                if gen != self._ci_generation:
+                    continue
+                new_canon = _canonical_path_str(repo.root) if repo.root is not None else ""
+                (
+                    self._ci_secret_warnings,
+                    self._ci_secret_stale_obligation,
+                    self._ci_secret_repo_root,
+                    resolved_prior_warning,
+                ) = _resolve_ci_secret_warning_obligation(
+                    self._ci_secret_warnings,
+                    self._ci_secret_stale_obligation,
+                    getattr(self, "_ci_secret_repo_root", ""),
+                    new_canon,
+                )
+                if resolved_prior_warning:
+                    self._ci_secret_ack_binding = None
+                    self.ci_secret_ack.set(False)
+                    if hasattr(self, "ci_secret_frame"):
+                        self.ci_secret_frame.grid_remove()
+                self._ci_repo = repo
+                if recent is not None:
+                    self._ci_recent_repos = tuple(recent)
+                    if hasattr(self, "ci_mru_combo"):
+                        self.ci_mru_combo.configure(values=self._ci_recent_repos)
+                self._hydrate_ci_from_repo(repo)
+                self.status.set("Repository inspection complete.")
+            elif kind == "ci_inspect_error":
+                gen, err = payload
+                if gen != self._ci_generation:
+                    continue
+                self._handle_ci_inspect_error(err)
+            elif kind == "ci_doc_banner_done":
+                if len(payload) == 4:
+                    gen, banner_root, banner_settings_key, res = payload
+                    repo = getattr(self, "_ci_repo", None)
+                    cur_root = _canonical_path_str(repo.root) if repo is not None and repo.root is not None else ""
+                    try:
+                        cur_key = self._ci_settings_key(self._ci_settings_from_ui())
+                    except Exception:
+                        cur_key = ""
+                    if (
+                        gen == self._ci_generation
+                        and cur_root == banner_root
+                        and cur_key == banner_settings_key
+                        and isinstance(res, Mapping)
+                        and res.get("reminder")
+                    ):
+                        self._log(f"[CI] {res['reminder']}")
+                else:
+                    gen, res = payload
+                    if gen == self._ci_generation and isinstance(res, Mapping) and res.get("reminder"):
+                        self._log(f"[CI] {res['reminder']}")
+            elif kind == "ci_plan_outcome":
+                identity, status_tag, outcome_payload, repo, cancel = payload
+                RiriDashboard._finish_busy_from_op(self, identity.operation_id)
+                if status_tag == "CANCELLED" or cancel.is_set():
+                    if identity.repo_generation == self._ci_generation:
+                        self.status.set("Workflow planning cancelled.")
+                    continue
+                if status_tag == "FAILED":
+                    if identity.repo_generation == self._ci_generation:
+                        self.ci_notice.set("error", str(outcome_payload))
+                        self.status.set("Could not prepare workflow plan.")
+                    continue
+                if not self._ci_identity_matches(
+                    identity, check_settings=(outcome_payload.action not in {"pause", "resume"}),
+                ):
+                    self.ci_notice.set("warning", "Repository or settings changed before review. Plan discarded.")
+                    continue
+                self._present_plan_sheet(
+                    identity.repo_generation, outcome_payload, repo, identity=identity, cancel=cancel,
+                )
+            elif kind == "ci_plan_ready":
+                gen, plan, repo, _settings = payload
+                RiriDashboard._finish_busy_from_op(self, None)
+                if gen != self._ci_generation:
+                    continue
+                self._present_plan_sheet(gen, plan, repo)
+            elif kind == "ci_plan_cancelled":
+                gen = payload
+                RiriDashboard._finish_busy_from_op(self, None)
+                if gen == self._ci_generation:
+                    self.status.set("Workflow planning cancelled.")
+            elif kind == "ci_plan_error":
+                gen, err = payload
+                RiriDashboard._finish_busy_from_op(self, None)
+                if gen == self._ci_generation:
+                    self.ci_notice.set("error", err)
+                    self.status.set("Could not prepare workflow plan.")
+            elif kind == "ci_apply_done":
+                if len(payload) == 4:
+                    gen, plan, op_id, _status_tag = payload
+                else:
+                    gen, plan = payload
+                    op_id = None
+                self._ci_mutation_active = False
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                if gen == self._ci_generation:
+                    self._ci_secret_warnings = []
+                    self._ci_secret_stale_obligation = False
+                    if hasattr(self, "ci_secret_frame"):
+                        self.ci_secret_frame.grid_remove()
+                    if hasattr(self, "ci_partial_write_notice"):
+                        self.ci_partial_write_notice.clear()
+                    self._log(f"[CI] Applied {plan.action} locally for {plan.slug}.")
+                    guidance = plan.post_write_commands()
+                    if guidance:
+                        self.ci_post_write_text.set(guidance)
+                        self.ci_post_write_box.grid()
+                    else:
+                        self.ci_post_write_box.grid_remove()
+                    self.status.set(f"Applied {plan.action} locally (Riri never commits or pushes).")
+                    self._ci_refresh_repository(plan.root, remember=False, clear_post_write=False)
+            elif kind == "ci_apply_cancelled":
+                if isinstance(payload, tuple) and len(payload) == 3:
+                    gen, op_id, _status_tag = payload
+                else:
+                    gen, op_id = payload, None
+                self._ci_mutation_active = False
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                if gen == self._ci_generation:
+                    self.status.set("Cancelled before file modification.")
+            elif kind == "ci_apply_error":
+                if len(payload) == 5:
+                    gen, err, op_id, _status_tag, partial = payload
+                else:
+                    gen, err = payload
+                    op_id, partial = None, ""
+                self._ci_mutation_active = False
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                if gen == self._ci_generation:
+                    if partial and hasattr(self, "ci_partial_write_notice"):
+                        self.ci_partial_write_notice.set("error", err)
+                    else:
+                        self.ci_notice.set("error", err)
+                    self.status.set("Workflow update failed.")
+                    self._log(f"[ERROR] CI apply failed: {err}")
+                    if self._ci_repo and self._ci_repo.root:
+                        self._ci_refresh_repository(
+                            self._ci_repo.root,
+                            remember=False,
+                            preserve_notices=True,
+                            clear_post_write=False,
+                        )
+            elif kind == "ci_uninstall_mirrors":
+                gen, mirrors, err, cb = payload
+                if gen == self._ci_generation:
+                    cb(mirrors, err)
+            elif kind == "process_done":
+                if len(payload) == 9:
+                    context, label, code, repo_plan, clean_plan, cancelled, settings_key, op_id, _outcome = payload
+                else:
+                    context, label, code, repo_plan, clean_plan, cancelled, settings_key = payload
+                    op_id = None
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                self._active_run_context = None
+                with self._process_lock:
+                    if self._active_process_run_id == context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
+                    self._cancelled_runs.discard(context[0])
+                if cancelled:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    self.pending_clean = None
+                    if label == "ci_preview":
+                        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+                    self.status.set("Operation cancelled.")
+                    self._log("[CANCEL] Operation stopped.")
+                    continue
+                if label == "ci_preview":
+                    if code == 0 and isinstance(repo_plan, dict):
+                        self._show_ci_preview(repo_plan, settings_key)
+                    else:
+                        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+                        self.ci_notice.set(
+                            "error",
+                            f"CI Preview failed (exit code {code}) or returned an incomplete plan. Review the log drawer.",
+                        )
+                        self.status.set(f"CI Preview failed (exit code {code}).")
+                elif label in {"clean_preview", "ci_legacy_clean_preview"}:
+                    self._show_clean_preview(label, code, clean_plan)
+                elif label in {"clean", "ci_legacy_clean"}:
+                    self.pending_clean = None
+                    if code == 0:
+                        self.status.set("Clean completed.")
+                        if label == "ci_legacy_clean" and self._ci_repo and self._ci_repo.root:
+                            self._ci_refresh_repository(self._ci_repo.root, remember=False)
+                    else:
+                        notice = self.ci_notice if label == "ci_legacy_clean" else self.local_notice
+                        notice.set("error", f"Clean returned exit code {code}. Review the log drawer.")
+                        self.status.set(f"Clean finished with exit code {code}.")
+                elif label == "split" and code == 3 and self.pending_split_args is not None:
+                    action = self._ask_existing_output_action(self.pending_existing_outputs or {"paths": []})
+                    split_args = self.pending_split_args
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    if action == "purge":
+                        self.last_generated_folder = None
+                        if self.open_generated_button is not None:
+                            self.open_generated_button.configure(state="disabled")
+                        self._run_engine([*split_args, "--purge-existing"], "split")
+                    elif action == "check":
+                        self._run_engine([*split_args, "--check-integrity"], "integrity_check")
+                    else:
+                        self.status.set("Split cancelled; existing output was left untouched.")
+                        self._log("[CANCEL] Existing split output was left unchanged.")
+                else:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    if code == 0:
+                        self.status.set(f"{label.replace('_', ' ').title()} finished.")
+                    else:
+                        self.status.set(f"{label.replace('_', ' ').title()} returned exit code {code}.")
+                        self.local_notice.set("warning", f"{label.replace('_', ' ').title()} returned exit code {code}. Check the log drawer.")
+                    self._log(f"[{label.upper()}] Exit code: {code}")
+            elif kind == "history_error":
+                if not self._history_error_reported:
+                    self._history_error_reported = True
+                    self.status.set("Activity history storage failed; exported log may be incomplete.")
+                    self.local_notice.set("warning", f"Activity log spool warning: {payload}")
+            elif kind == "log_export_done":
+                self._log_exporting = False
+                if self.save_log_button is not None:
+                    self.save_log_button.configure(state="normal")
+                self.status.set(f"Complete log saved: {payload}")
+            elif kind == "log_export_error":
+                destination, error = payload
+                self._log_exporting = False
+                if self.save_log_button is not None:
+                    self.save_log_button.configure(state="normal")
+                self.status.set("Could not export the complete activity log.")
+                self.local_notice.set("error", f"Could not save log to {destination}: {error}")
+            elif kind == "open_folder_done":
+                self.status.set(f"Opened folder: {payload}")
+            elif kind == "open_folder_error":
+                self.status.set("Could not open folder.")
+                self.local_notice.set("error", str(payload))
+            elif kind == "process_error":
+                if len(payload) == 4:
+                    context, error, op_id, _outcome = payload
+                else:
+                    context, error = payload
+                    op_id = None
+                RiriDashboard._finish_busy_from_op(self, op_id)
+                self._active_run_context = None
+                self.pending_clean = None
+                with self._process_lock:
+                    cancelled = context[0] in self._cancelled_runs
+                    self._cancelled_runs.discard(context[0])
+                if cancelled:
+                    self.pending_split_args = None
+                    self.pending_existing_outputs = None
+                    self.status.set("Operation cancelled.")
+                    continue
+                self.status.set("The operation could not be started.")
+                self._log(f"[ERROR] Could not start operation: {error}")
+                if context[1] == "ci":
+                    self.ci_notice.set("error", str(error))
+                else:
+                    self.local_notice.set("error", str(error))
+
+        try:
+            records = self.history.read_new(limit=500)
+            if self.log_drawer is not None:
+                self.log_drawer.append_records(records)
+        except Exception as exc:
+            if not self._history_error_reported:
+                self.messages.put(("history_error", str(exc)))
+
+    def _close(self) -> None:
+        if self._log_exporting:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A log export is still running. Wait for it to finish before closing the application.",
+            )
+            return
+        if self._ci_mutation_active:
+            messagebox.showwarning(
+                "Workflow Update in Progress",
+                "An approved workflow file update is finishing. Wait for it to complete before closing.",
+            )
+            return
+        if (
+            self.profile_ready
+            and self.profile_store_writable
+            and self.local_profile_dirty
+            and not self.default_preset_active
+        ):
+            try:
+                self.profiles[self.active_profile] = self._capture_profile()
+                save_store(
+                    {"active_profile": self.active_profile, "profiles": self.profiles},
+                    preserve_legacy_repo=True,
+                )
+                self.local_profile_dirty = False
+            except OSError as exc:
+                if not messagebox.askyesno(
+                    "Profile Save Error",
+                    f"Could not save the current profile:\n{exc}\n\nExit without saving?",
+                ):
+                    return
+        self._destroy_window()
+
+
+def main() -> None:
+    from .bootstrap import apply_windows_tk_scaling, configure_windows_dpi_awareness
+
+    configure_windows_dpi_awareness()
+    startup_paths = sys.argv[1:]
+    root = tk.Tk()
+    apply_windows_tk_scaling(root)
+    RiriDashboard(root, startup_paths)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

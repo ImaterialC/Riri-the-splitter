@@ -1,0 +1,515 @@
+def _v2_1_pack_file_record(
+    pack_dir: Path,
+    folder_id: int,
+    folder_name: str,
+    source_record: dict[str, Any],
+    engine_module: Any,
+    *,
+    pack_manifest: Optional[Mapping[str, Any]] = None,
+    pack_manifest_included: bool = False,
+) -> dict[str, Any]:
+    if pack_manifest_included:
+        resolved_manifest: Mapping[str, Any] = engine_module.load_part_manifest(pack_dir)
+    else:
+        if not isinstance(pack_manifest, Mapping):
+            raise repo_publish.PublishSafetyError("Native pack generation did not return pack metadata.")
+        resolved_manifest = pack_manifest
+    if (
+        resolved_manifest.get("source_sha256") != source_record["source_sha256_raw"]
+        or resolved_manifest.get("source_bytes") != source_record["byte_size"]
+    ):
+        raise repo_publish.SourceDriftError("Generated pack metadata does not match the source snapshot.")
+    raw_parts = sorted(
+        resolved_manifest.get("parts", []),
+        key=lambda item: int(item.get("number", 0)),
+    )
+    expected_width = max(2, len(str(max(1, len(raw_parts)))))
+    parts = []
+    for expected_number, part in enumerate(raw_parts, 1):
+        number = int(part.get("number", -1))
+        if number != expected_number:
+            raise repo_publish.PublishSafetyError("Generated part numbers are not sequential from 1.")
+        filename = engine_module._safe_manifest_filename(part.get("filename"))
+        start_byte = int(part.get("start_byte", -1))
+        end_byte = int(part.get("end_byte", -1))
+        start_line = int(part.get("start_line", -1))
+        end_line = int(part.get("end_line", -1))
+        if start_byte < 0 or end_byte <= start_byte or start_line < 1 or end_line < start_line:
+            raise repo_publish.PublishSafetyError("A generated part has invalid byte or line ranges.")
+        m = _V2_1_PART_NUM_RE.fullmatch(filename)
+        if (
+            m is None
+            or len(m.group(1)) != expected_width
+            or int(m.group(1)) != expected_number
+            or int(m.group(2)) != start_line
+            or int(m.group(3)) != end_line
+        ):
+            raise repo_publish.PublishSafetyError(f"Generated v2.1 part filename {filename!r} is invalid.")
+        parts.append({
+            "number": number,
+            "filename": filename,
+            "rel_path": f"{folder_name}/{filename}",
+            "start_byte": start_byte,
+            "end_byte": end_byte,
+            "start_line": start_line,
+            "end_line": end_line,
+            "sha256": part["sha256"],
+        })
+    source_record.update({
+        "folder_id": folder_id,
+        "folder_name": folder_name,
+        "pack_manifest_included": bool(pack_manifest_included),
+        "pack_rel_path": folder_name,
+        "index_rel_path": f"{folder_name}/index.md",
+        "part_count": len(parts),
+        "parts": parts,
+    })
+    return source_record
+
+
+def _v2_pack_file_record(
+    pack_dir: Path,
+    folder_id: int,
+    source_record: dict[str, Any],
+    engine_module: Any,
+    *,
+    pack_manifest: Optional[Mapping[str, Any]] = None,
+    pack_manifest_included: bool = False,
+) -> dict[str, Any]:
+    if pack_manifest_included:
+        resolved_manifest: Mapping[str, Any] = engine_module.load_part_manifest(pack_dir)
+    else:
+        if not isinstance(pack_manifest, Mapping):
+            raise repo_publish.PublishSafetyError("Native pack generation did not return pack metadata.")
+        resolved_manifest = pack_manifest
+    if (
+        resolved_manifest.get("source_sha256") != source_record["source_sha256_raw"]
+        or resolved_manifest.get("source_bytes") != source_record["byte_size"]
+    ):
+        raise repo_publish.SourceDriftError("Generated pack metadata does not match the source snapshot.")
+    raw_parts = sorted(
+        resolved_manifest.get("parts", []),
+        key=lambda item: int(item.get("number", 0)),
+    )
+    pack_rel = str(folder_id)
+    parts = []
+    for expected_number, part in enumerate(raw_parts, 1):
+        number = int(part.get("number", -1))
+        if number != expected_number:
+            raise repo_publish.PublishSafetyError("Generated part numbers are not sequential from 1.")
+        filename = engine_module._safe_manifest_filename(part.get("filename"))
+        m = _V2_PART_NUM_RE.fullmatch(filename)
+        if m is None or int(m.group(1)) != expected_number:
+            raise repo_publish.PublishSafetyError(f"Generated v2 part filename {filename!r} is invalid.")
+        start_byte = int(part.get("start_byte", -1))
+        end_byte = int(part.get("end_byte", -1))
+        start_line = int(part.get("start_line", -1))
+        end_line = int(part.get("end_line", -1))
+        if start_byte < 0 or end_byte <= start_byte or start_line < 1 or end_line < start_line:
+            raise repo_publish.PublishSafetyError("A generated part has invalid byte or line ranges.")
+        parts.append({
+            "number": number,
+            "filename": filename,
+            "rel_path": f"{pack_rel}/{filename}",
+            "start_byte": start_byte,
+            "end_byte": end_byte,
+            "start_line": start_line,
+            "end_line": end_line,
+            "sha256": part["sha256"],
+        })
+    source_record.update({
+        "folder_id": folder_id,
+        "pack_manifest_included": bool(pack_manifest_included),
+        "pack_rel_path": pack_rel,
+        "index_rel_path": f"{pack_rel}/i.md",
+        "catalog_rel_path": f"{pack_rel}/s.md",
+        "part_count": len(parts),
+        "parts": parts,
+    })
+    return source_record
+
+
+def _build_v2_stage(
+    stage_dir: Path,
+    run_id: str,
+    scope: Any,
+    plan: Mapping[str, Any],
+    args: Any,
+    engine_module: Any,
+    snapshots: list[Any],
+    deadline: float,
+    *,
+    allocated_handoff_rel: str,
+    allocated_pointer_rel: Optional[str],
+    injected_docs: Sequence[str] = (),
+) -> dict[str, Any]:
+    root = Path(scope.repository_root).resolve(strict=True)
+    # Deterministic sort freeze: UTF-8 codepoint order of POSIX-normalized repo-relative paths.
+    selected = sorted(
+        list(plan.get("selected_files", []) or []),
+        key=lambda item: str(item["canonical_path"]).encode("utf-8"),
+    )
+    files: list[dict[str, Any]] = []
+    mapped_hashed_bytes = 0
+    mapped_hashes_complete = True
+    encoding = str(getattr(args, "encoding", "auto") or "auto")
+    full_integrity = getattr(args, "full_integrity", False) is True
+    pack_manifests_included = full_integrity and not (getattr(args, "no_pack_manifest", False) is True)
+    map_hashes = getattr(args, "map_hashes", False) is True
+
+    pack_args = type("PackArgs", (), {})()
+    for key, value in vars(args).items():
+        setattr(pack_args, key, value)
+    pack_args.compact_output = True
+    pack_args.extended_output = False
+    pack_args.force = False
+    pack_args.create_gitignore = False
+    pack_args.group_parts = False
+    pack_args.duplicate_part_sources = None
+
+    next_folder_id = 1
+    git_head_sha, git_ref, git_head_status = _read_git_head(scope)
+    git_head_short = git_head_sha[:7] if git_head_sha else None
+    staged_splits: list[tuple[int, Path, dict[str, Any], dict[str, Any], Path]] = []
+    staged_pack_root = stage_dir / ".riri-staging"
+    staged_pack_root.mkdir()
+
+    for item in selected:
+        _check_deadline(deadline)
+        canonical = _safe_rel(item["canonical_path"])
+        source = _safe_source_path(root, canonical)
+        before = os.lstat(source)
+        if int(before.st_size) != int(item["byte_size"]):
+            raise repo_publish.SourceDriftError("Selected source size changed after inventory.")
+        record: dict[str, Any] = {
+            "canonical_path": canonical,
+            "byte_size": int(item["byte_size"]),
+            "line_count": int(item["line_count"]),
+            "detected_eol": str(item.get("detected_eol", "none")),
+            "source_sha256_raw": None,
+            "source_sha256_lf": None,
+            "lf_hash_applicable": False,
+            "hashes_omitted_reason": None,
+            "tracking_status": str(item.get("tracking_status", "unknown")),
+            "split": bool(item.get("split")),
+            "encoding": encoding,
+        }
+        if record["split"]:
+            raw_hash, lf_hash, size, lf_applicable = hash_source_dual(source, encoding=encoding)
+            if size != int(item["byte_size"]):
+                raise repo_publish.SourceDriftError("Split source byte size changed during hashing.")
+            record.update({
+                "source_sha256_raw": raw_hash,
+                "source_sha256_lf": lf_hash,
+                "lf_hash_applicable": lf_applicable,
+            })
+            snapshots.append(repo_publish.HashSnapshot(source, raw_hash, size))
+            candidate_id = next_folder_id
+            worst_folder = repo_scope.make_v2_2_folder_names([canonical])[canonical]
+            _check_v2_1_windows_path_budget(
+                root, allocated_handoff_rel, worst_folder, source, engine_module,
+            )
+            repo_publish._assert_no_reparse_points(stage_dir, require_exists=True)
+            pack_dir = staged_pack_root / str(candidate_id)
+            result = engine_module.split_one(
+                source,
+                staged_pack_root,
+                root,
+                pack_args,
+                part_dir_override=pack_dir,
+                write_pack_manifest=pack_manifests_included,
+                repo_v2_layout=True,
+                canonical_repo_rel=canonical,
+                git_head_short=git_head_short,
+            )
+            _check_deadline(deadline)
+            if isinstance(result, Mapping) and result.get("status") == "kept":
+                if pack_dir.is_symlink():
+                    raise repo_publish.PublishSafetyError(
+                        "Native pack generation left an unsafe directory for a kept source."
+                    )
+                if pack_dir.exists():
+                    repo_publish._assert_no_reparse_points(pack_dir, require_exists=True)
+                    if not pack_dir.is_dir():
+                        raise repo_publish.PublishSafetyError(
+                            "Native pack generation left a non-directory artifact for a kept source."
+                        )
+                    try:
+                        next(pack_dir.iterdir())
+                    except StopIteration:
+                        pack_dir.rmdir()
+                    else:
+                        raise repo_publish.PublishSafetyError(
+                            "Native pack generation left files for a source it kept whole."
+                        )
+                record["split"] = False
+            elif not isinstance(result, Mapping) or result.get("status") != "split":
+                reason = result.get("reason", result.get("status", "unknown")) if isinstance(result, Mapping) else "invalid result"
+                raise repo_publish.PublishSafetyError(
+                    "Native pack generation did not split the selected source: " + _scrub_host_text(reason, root)
+                )
+            else:
+                next_folder_id += 1
+                staged_splits.append((candidate_id, pack_dir, record, dict(result), source))
+        else:
+            if mapped_hashed_bytes + int(item["byte_size"]) <= MAX_MAPPED_HASH_BYTES:
+                raw_hash, lf_hash, size, lf_applicable = hash_source_dual(source, encoding=encoding)
+                if size != int(item["byte_size"]):
+                    raise repo_publish.SourceDriftError("Mapped source byte size changed during hashing.")
+                mapped_hashed_bytes += size
+                record.update({
+                    "source_sha256_raw": raw_hash,
+                    "source_sha256_lf": lf_hash,
+                    "lf_hash_applicable": lf_applicable,
+                })
+                snapshots.append(repo_publish.HashSnapshot(source, raw_hash, size))
+            else:
+                mapped_hashes_complete = False
+                record.update({
+                    "source_sha256_raw": None,
+                    "source_sha256_lf": None,
+                    "lf_hash_applicable": False,
+                    "hashes_omitted_reason": "mapped_hash_budget_exceeded",
+                })
+                snapshots.append(_stat_snapshot(source, before))
+        files.append(record)
+
+    # Finalize prefixless v2.2 folder names as a single batch only after all
+    # kept downgrades are known, then record all manifest/ledger/map paths.
+    v2_2_folder_map = repo_scope.make_v2_2_folder_names(
+        [rec["canonical_path"] for _fid, _sp, rec, _res, _src in staged_splits]
+    )
+    for folder_id, staged_pack_dir, record, result, source in staged_splits:
+        _check_deadline(deadline)
+        final_folder_name = v2_2_folder_map[record["canonical_path"]]
+        final_pack_dir = stage_dir / final_folder_name
+        if os.path.lexists(final_pack_dir):
+            raise repo_publish.PublishSafetyError(
+                f"Staged v2.2 folder name collision: {final_folder_name}"
+            )
+        repo_publish._assert_no_reparse_points(staged_pack_dir, require_exists=True)
+        os.rename(staged_pack_dir, final_pack_dir)
+        _v2_1_pack_file_record(
+            final_pack_dir,
+            folder_id,
+            final_folder_name,
+            record,
+            engine_module,
+            pack_manifest=result.get("pack_manifest"),
+            pack_manifest_included=pack_manifests_included,
+        )
+        for part_rec in record.get("parts", []):
+            _check_v2_1_windows_path_budget(
+                root,
+                allocated_handoff_rel,
+                final_folder_name,
+                source,
+                engine_module,
+                part_filename=str(part_rec["filename"]),
+            )
+
+    try:
+        staged_pack_root.rmdir()
+    except OSError as exc:
+        raise repo_publish.PublishSafetyError("Temporary pack staging directory is not empty.") from exc
+
+    _check_deadline(deadline)
+    git_dirty = _probe_git_dirty(
+        scope,
+        allocated_handoff_rel,
+        deadline,
+        stage_name=stage_dir.name,
+        pointer_rel=allocated_pointer_rel,
+    )
+
+    unsplit_bytes, unsplit_truncated, docstring_summaries = render_v2_2_unsplit_symbols(
+        files,
+        root,
+        engine_module,
+        encoding=encoding,
+        deadline=deadline,
+    )
+    pii_checker = _build_host_pii_checker(root)
+    for _fid, _sp, record, _res, source in staged_splits:
+        _check_deadline(deadline)
+        canonical = str(record["canonical_path"])
+        if canonical.lower().endswith((".py", ".pyi")):
+            docstring_summaries[canonical] = _extract_python_docstring_from_file(
+                source,
+                encoding=encoding,
+                engine_module=engine_module,
+                pii_checker=pii_checker,
+            )
+
+    has_unsplit_symbols = unsplit_bytes is not None
+    if unsplit_bytes is not None:
+        _write_new(stage_dir / repo_scope.UNSPLIT_SYMBOLS_FILENAME, unsplit_bytes)
+
+    split_config = {
+        "threshold_lines": getattr(args, "threshold_lines", None),
+        "threshold_bytes": getattr(args, "threshold_bytes", None),
+        "max_lines": getattr(args, "max_lines", None),
+        "max_bytes": getattr(args, "max_bytes", None),
+        "max_tokens": getattr(args, "max_tokens", None),
+    }
+    map_plan = dict(plan)
+    map_plan["handoff_rel"] = allocated_handoff_rel
+    map_bytes, map_truncated = render_v2_2_map(
+        map_plan, files, root, allocated_handoff_rel, git_head_sha,
+        mapped_hashes_complete, engine_module,
+        git_ref=git_ref,
+        git_dirty=git_dirty,
+        map_hashes=map_hashes,
+        split_config=split_config,
+        has_unsplit_symbols=has_unsplit_symbols,
+        pointer_rel=allocated_pointer_rel,
+        docstring_summaries=docstring_summaries,
+        injected_docs=injected_docs,
+    )
+    _write_new(stage_dir / "00_MAP.md", map_bytes)
+
+    if full_integrity:
+        exclusions, exclusions_truncated = _build_exclusions(plan, root, engine_module)
+        _write_new(stage_dir / "exclusions.json", _json_bytes(exclusions))
+        reasons = sorted(set(str(value) for value in plan.get("truncation_reasons", []) or []))
+        if map_truncated:
+            reasons.append("map_byte_limit")
+        if unsplit_truncated:
+            reasons.append("unsplit_symbols_byte_limit")
+        if exclusions_truncated:
+            reasons.append("exclusions_byte_limit")
+        extra = {
+            "schema_version": 2,
+            "layout_version": 4,
+            "full_integrity": True,
+            "riri_version": VERSION,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "scan_scope_rel": str(plan.get("scan_scope_rel", ".")),
+            "handoff_rel": allocated_handoff_rel,
+            "pack_manifests_included": bool(pack_manifests_included),
+            "map_hashes": bool(map_hashes),
+            "ignore_evaluation_mode": str(plan.get("ignore_evaluation_mode", "unknown")),
+            "gitignore_bypassed": bool(plan.get("gitignore_bypassed", False)),
+            "active_ignore_patterns": list(plan.get("active_ignore_patterns", []) or []),
+            "inventory_complete": bool(plan.get("inventory_complete")),
+            "mapped_hashes_complete": bool(mapped_hashes_complete),
+            "truncation_reasons": sorted(set(reasons)),
+            "git_head_sha": git_head_sha,
+            "git_head_short": git_head_short,
+            "git_ref": git_ref,
+            "git_head_status": git_head_status,
+            "git_dirty": git_dirty,
+            "budgets": {
+                **dict(plan.get("budgets", {}) or {}),
+                "max_mapped_hash_bytes": MAX_MAPPED_HASH_BYTES,
+                "generation_timeout_seconds": GENERATION_TIMEOUT_SECONDS,
+            },
+            "files": files,
+        }
+        _check_deadline(deadline)
+        repo_publish.write_handoff_manifest(stage_dir, run_id, extra_fields=extra)
+
+    _assert_no_host_pii(stage_dir, root)
+
+    # Collect exact owned artifacts and directories for external ledger.
+    excluded_from_owned = (
+        {repo_inventory.HANDOFF_MARKER_FILENAME, repo_inventory.HANDOFF_MANIFEST_FILENAME}
+        if full_integrity else set()
+    )
+    owned_artifacts: dict[str, dict[str, Any]] = {}
+    for file_path, rel in repo_publish._iter_regular_files(stage_dir, excluded=excluded_from_owned):
+        digest, size = repo_publish.hash_source_raw(file_path)
+        owned_artifacts[rel] = {"sha256": digest, "byte_size": size}
+    owned_dirs = sorted(
+        {
+            "/".join(rel.split("/")[:-1])
+            for rel in owned_artifacts
+            if "/" in rel
+        }
+    )
+    git_common_dir: Optional[str] = None
+    if getattr(scope, "is_git_repo", False):
+        try:
+            git_dir = repo_inventory._validated_git_dir(scope)
+            git_common_dir = os.path.realpath(os.fspath(git_dir))
+            if os.name == "nt":
+                git_common_dir = os.path.normcase(git_common_dir)
+        except Exception:
+            git_common_dir = None
+
+    return {
+        "layout_version": 4,
+        "owned_dirs": owned_dirs,
+        "owned_artifacts": owned_artifacts,
+        "split_sources": [f for f in files if f.get("split") is True],
+        "mapped_sources": [f for f in files if not f.get("split")],
+        "pack_manifests_included": bool(pack_manifests_included),
+        "map_hashes": bool(map_hashes),
+        "git_head_sha": git_head_sha,
+        "git_ref": git_ref,
+        "git_dirty": git_dirty,
+        "git_common_dir": git_common_dir,
+    }
+
+
+def _pack_file_record(
+    pack_dir: Path,
+    pack_rel: str,
+    source_record: dict[str, Any],
+    engine_module: Any,
+    *,
+    pack_manifest: Optional[Mapping[str, Any]] = None,
+    pack_manifest_included: bool = True,
+) -> dict[str, Any]:
+    if pack_manifest_included:
+        resolved_manifest: Mapping[str, Any] = engine_module.load_part_manifest(pack_dir)
+    else:
+        if not isinstance(pack_manifest, Mapping):
+            raise repo_publish.PublishSafetyError("Native pack generation did not return pack metadata.")
+        resolved_manifest = pack_manifest
+    if (
+        resolved_manifest.get("source_sha256") != source_record["source_sha256_raw"]
+        or resolved_manifest.get("source_bytes") != source_record["byte_size"]
+    ):
+        raise repo_publish.SourceDriftError("Generated pack manifest does not match the source snapshot.")
+    raw_parts = sorted(
+        resolved_manifest.get("parts", []),
+        key=lambda item: int(item.get("number", 0)),
+    )
+    parts = []
+    for expected_number, part in enumerate(raw_parts, 1):
+        number = int(part.get("number", -1))
+        if number != expected_number:
+            raise repo_publish.PublishSafetyError("Generated part numbers are not sequential from 1.")
+        filename = engine_module._safe_manifest_filename(part.get("filename"))
+        start_byte = int(part.get("start_byte", -1))
+        end_byte = int(part.get("end_byte", -1))
+        start_line = int(part.get("start_line", -1))
+        end_line = int(part.get("end_line", -1))
+        if start_byte < 0 or end_byte <= start_byte or start_line < 1 or end_line < start_line:
+            raise repo_publish.PublishSafetyError("A generated part has invalid byte or line ranges.")
+        parts.append({
+            "number": number,
+            "filename": filename,
+            "rel_path": f"{pack_rel}/{filename}",
+            "start_byte": start_byte,
+            "end_byte": end_byte,
+            "start_line": start_line,
+            "end_line": end_line,
+            "sha256": part["sha256"],
+        })
+    index_name = str(resolved_manifest.get("index_filename", ""))
+    if not index_name or "/" in index_name or "\\" in index_name:
+        raise repo_publish.PublishSafetyError("Generated pack index filename is unsafe.")
+    catalog_name = "3_SYMBOL_CATALOG.md"
+    source_record.update({
+        "pack_manifest_included": bool(pack_manifest_included),
+        "pack_rel_path": pack_rel,
+        "index_rel_path": f"{pack_rel}/{index_name}",
+        "catalog_rel_path": f"{pack_rel}/{catalog_name}",
+        "part_count": len(parts),
+        "parts": parts,
+    })
+    return source_record
+
+

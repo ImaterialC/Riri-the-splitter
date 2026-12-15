@@ -1,0 +1,504 @@
+    def _engine_args(self, config: dict[str, Any], dry_run: bool = False) -> list[str]:
+        args = [
+            "split", str(config["source"]), "--output", str(config["output"]),
+            "--max-lines", str(config["max_lines"]),
+            "--max-bytes", str(config["max_bytes"]),
+            "--max-tokens", str(config["max_tokens"]),
+            "--threshold-lines", str(config["threshold_lines"]),
+            "--threshold-bytes", str(config["threshold_bytes"]),
+            "--context-lines", str(config["context_lines"]),
+            "--max-file-mb", str(config["max_file_mb"]),
+            "--encoding", str(config["encoding"]),
+        ]
+        if config["strategy"] == "exact_parts":
+            args.extend(["--parts", str(config["target_parts"])])
+        if not config["extended_context"]:
+            args.append("--compact-output")
+        if config["source_kind"] == "folder" and not config["group_multi_file_parts"]:
+            args.append("--no-subpart")
+        if config["create_gitignore"]:
+            args.append("--create-gitignore")
+        if config["source_kind"] == "folder":
+            if not config["include_subfolders"]:
+                args.append("--no-recursive")
+            if not config["filter_extensions"]:
+                args.append("--all-extensions")
+        if config["extensions"]:
+            args.extend(["--extensions", config["extensions"]])
+        for pattern in (item.strip() for item in config["ignore_patterns"].split(",") if item.strip()):
+            args.extend(["--ignore", pattern])
+        if config["include_sensitive"]:
+            args.append("--include-sensitive")
+        if config["force"]:
+            args.append("--force")
+        if dry_run:
+            args.append("--dry-run")
+        return args
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        self._apply_widget_states()
+        self._refresh_ci_capabilities()
+
+    def _engine_process_active(self) -> bool:
+        with self._process_lock:
+            return (
+                self._active_process is not None
+                and self._active_process.poll() is None
+                and self._active_process_run_id not in self._cancelled_runs
+            )
+
+    def _run_context_is_current(self, context: Any) -> bool:
+        if not isinstance(context, tuple) or len(context) != 4 or self._active_run_context != context:
+            return False
+        _, ws, token, ident = context
+        if ws == "ci":
+            return token == self._ci_generation and ident == self.ci_repo_path.get().strip().strip('"')
+        return token == self._source_probe_token and ident == self.source.get().strip().strip('"')
+
+    def _cancel_active_operation(self) -> None:
+        if not getattr(self, "_ci_mutation_active", False):
+            cancelled_ci = False
+            ci_cancel = getattr(self, "_ci_cancel_event", None)
+            if ci_cancel is not None and not ci_cancel.is_set():
+                ci_cancel.set()
+                cancelled_ci = True
+            uninstall_cancel = getattr(self, "_uninstall_refresh_cancel", None)
+            if uninstall_cancel is not None and not uninstall_cancel.is_set():
+                uninstall_cancel.set()
+                cancelled_ci = True
+            if cancelled_ci:
+                self._log("[CANCEL] Cancellation requested for background CI task.")
+                self.status.set("Cancellation requested...")
+        if not self.busy:
+            return
+        context = self._active_run_context
+        if context is None:
+            return
+        run_id = context[0]
+        with self._process_lock:
+            if run_id in self._cancelled_runs:
+                return
+            self._cancelled_runs.add(run_id)
+            process = self._active_process if self._active_process_run_id == run_id else None
+        self._log("[CANCEL] Cancellation requested for the running operation.")
+        self.status.set("Cancellation requested; waiting for the engine to stop...")
+        self._apply_widget_states()
+        if process is not None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            threading.Thread(target=RiriDashboard._wait_and_kill_process, args=(process,), daemon=True).start()
+
+    @staticmethod
+    def _wait_and_kill_process(process: subprocess.Popen[str]) -> None:
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[str]) -> None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    def _on_close(self) -> None:
+        if not self._closing:
+            self._drain_pending_messages()
+        if self._log_exporting:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A log export is still running. Wait for it to finish before closing the application.",
+            )
+            return
+        if self._ci_mutation_active:
+            messagebox.showwarning(
+                "Workflow Update in Progress",
+                "An approved workflow file update is finishing. Wait for it to complete before closing.",
+            )
+            return
+        if self.busy:
+            if not messagebox.askyesno(
+                "Cancel Operation and Close?",
+                "A Riri operation is running. Cancel it and close the application?",
+            ):
+                return
+            self._cancel_active_operation()
+            self._close()
+            return
+        self._close()
+
+    def _reap_active_children_bounded(self) -> None:
+        """Terminate and reap tracked child processes safely without unbounded UI-thread waits."""
+        with self._process_lock:
+            procs = list(self._tracked_processes.values())
+            if self._active_process is not None and self._active_process not in procs:
+                procs.append(self._active_process)
+        live = []
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    live.append(proc)
+            except OSError:
+                pass
+        if live:
+            deadline = time.monotonic() + 0.15
+            while live and time.monotonic() < deadline:
+                still_live = []
+                for proc in live:
+                    try:
+                        if proc.poll() is None:
+                            still_live.append(proc)
+                    except OSError:
+                        pass
+                live = still_live
+                if live:
+                    time.sleep(0.01)
+            for proc in live:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+    def _destroy_window(self) -> None:
+        self._closing = True
+        if self._ci_cancel_event is not None:
+            self._ci_cancel_event.set()
+        if self._uninstall_refresh_cancel is not None:
+            self._uninstall_refresh_cancel.set()
+        for event in list(self._active_cancel_events):
+            event.set()
+        self._active_cancel_events.clear()
+        for aid in list(self._after_ids):
+            self._cancel_after(aid)
+        for attr in ("_source_probe_after", "_drain_after_id", "_drop_after_id", "_geometry_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                self._cancel_after(after_id)
+                setattr(self, attr, None)
+        if hasattr(self, "toast"):
+            self.toast.cancel_all()
+        for tip in list(getattr(self, "tooltips", ())):
+            try:
+                tip.hide()
+            except Exception:
+                pass
+        self.tooltips.clear()
+        self._reap_active_children_bounded()
+        if self.drop_target is not None:
+            try:
+                self.drop_target.close()
+            except Exception as exc:
+                self._log(f"[WARN] Could not detach the Explorer drop handler cleanly: {exc}")
+        self.history.close()
+        self._icon_photo = None
+        try:
+            self.root._riri_icon_photo = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _estimate(self) -> None:
+        if self._closing or self.busy:
+            return
+        self.local_notice.clear()
+        try:
+            config = self._read_settings()
+        except (ValueError, OSError) as exc:
+            self.local_notice.set("error", str(exc))
+            self.status.set("Check settings before running Preview.")
+            return
+        estimate_config = {
+            **config,
+            "max_bytes_kb": config["max_bytes"] // 1024,
+            "threshold_bytes_kb": config["threshold_bytes"] // 1024,
+        }
+        op_id = self._next_operation_id()
+        self._active_operation_id = op_id
+        self._set_busy(True)
+        self.status.set("Estimating file and per-part budgets in the background...")
+        self._log("[ESTIMATE] Reading metadata and up to 64 KiB per candidate file.")
+
+        def worker() -> None:
+            status_tag = "FAILED"
+            payload: Any = "Estimate aborted unexpectedly."
+            try:
+                from .estimator import estimate_source
+
+                result = estimate_source(config["source"], config["output"], estimate_config)
+                status_tag = "SUCCESS"
+                payload = result
+            except Exception as exc:
+                status_tag = "FAILED"
+                payload = str(exc)
+            finally:
+                if status_tag == "SUCCESS":
+                    self.messages.put(("estimate_done", (op_id, status_tag, payload)))
+                else:
+                    self.messages.put(("estimate_error", (op_id, status_tag, payload)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _format_time(self, low: float, high: float) -> str:
+        def format_value(seconds: float) -> str:
+            if seconds < 60:
+                return f"{max(1, round(seconds))} s"
+            return f"{seconds / 60:.1f} min"
+
+        return f"~{format_value(low)} – {format_value(high)}"
+
+    def _show_estimate(self, result: dict[str, Any]) -> None:
+        self.metrics["files"].set(f"{result['files']:,}")
+        self.metrics["split"].set(f"{result['split_candidates']:,}")
+        parts_low = int(result.get("parts_min", result["parts"]))
+        parts_high = int(result.get("parts_max", result["parts"]))
+        if parts_low == parts_high:
+            parts_label = f"~{parts_high:,}"
+        else:
+            parts_delta = int(result.get("parts_delta", (parts_high - parts_low + 1) // 2))
+            parts_label = f"~{parts_low:,}–{parts_high:,} (±{parts_delta:,})"
+        self.metrics["parts"].set(parts_label)
+        self.metrics["tokens"].set(f"~{result['tokens']:,}")
+        self.metrics["output"].set(f"~{result['output_mb']:.2f} MiB")
+        self.metrics["time"].set(self._format_time(result["time_min"], result["time_max"]))
+
+        infeasible = result.get("infeasible_files", 0)
+        skipped = (
+            result["skipped_sensitive"] + result["skipped_binary"]
+            + result["skipped_large"] + result.get("skipped_unreadable", 0)
+        )
+        scan_errors = result.get("scan_errors", [])
+        sampled_files = sum(1 for item in result.get("files_detail", []) if item.get("sampled"))
+        sample_note = (
+            f"Samples: {sampled_files} file(s), up to 64 KiB each; Lines/Tokens are scaled estimates."
+            if sampled_files else "Samples: complete file reads; no prefix scaling."
+        )
+        range_note = (
+            "Exact-parts mode is strict; no structural line allowance."
+            if result.get("exact_parts_mode") else
+            "Lower bound allows +10% only at complete structural boundaries; upper bound is strict."
+        )
+        self.estimate_note.set(
+            f"{sample_note} Parts: {parts_low:,}–{parts_high:,} "
+            f"(±{int(result.get('parts_delta', 0)):,}). {range_note} "
+            f"Size/Token limits are always hard. Conflicts: {infeasible}; skipped: {skipped}; "
+            f"scan errors: {len(scan_errors)}"
+            + (" — scan incomplete." if scan_errors else ".")
+        )
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+            shown = 0
+            row_limit = 500
+            for file_item in result.get("files_detail", []):
+                if shown >= row_limit:
+                    break
+                required = file_item.get("parts_by_budget", {})
+                tolerant = file_item.get("parts_by_tolerance", {})
+                file_parts_min = int(file_item.get("estimated_parts_min", 0))
+                file_parts_max = int(file_item.get("estimated_parts_max", 0))
+                state_text = file_item.get("status", "").upper()
+                if file_parts_max:
+                    state_text += f" {file_parts_min}-{file_parts_max}"
+                drivers = {"lines": "L", "size": "S", "tokens": "T"}
+                driver_text = ",".join(
+                    drivers[name] for name in file_item.get("part_count_drivers", [])
+                    if name in drivers
+                )
+                parent = self.estimate_tree.insert(
+                    "",
+                    "end",
+                    text=file_item.get("source", ""),
+                    values=(
+                        state_text,
+                        f"{file_item.get('lines', 0):,}",
+                        f"{file_item.get('bytes', 0):,}",
+                        f"~{file_item.get('tokens', 0):,}",
+                        f"L{required.get('lines', 1)}/{tolerant.get('lines', 1)} "
+                        f"S{required.get('size', 1)} T{required.get('tokens', 1)} [{driver_text}]",
+                        "Sample" if file_item.get("sampled") else "Full",
+                    ),
+                    tags=("infeasible",) if file_item.get("status") == "infeasible" else (
+                        ("kept",) if file_item.get("status") == "kept" else ("file",)
+                    ),
+                )
+                shown += 1
+                for part in file_item.get("parts", []):
+                    if shown >= row_limit:
+                        break
+                    self.estimate_tree.insert(
+                        parent,
+                        "end",
+                        text=f"Part {part['number']:03d} · L{part['start_line']}–L{part['end_line']}",
+                        values=(
+                            "PROJECTED",
+                            f"{part['lines']:,}",
+                            f"{part['bytes']:,}",
+                            f"~{part['tokens']:,}",
+                            f"{part['utilization']:.0%} · {part['limiting_budget']}",
+                            "Upper projection",
+                        ),
+                        tags=("part",),
+                    )
+                    shown += 1
+            total_rows = sum(1 + len(item.get("parts", [])) for item in result.get("files_detail", []))
+            if total_rows > shown:
+                self.estimate_note.set(
+                    self.estimate_note.get()
+                    + f" Detail table capped at {row_limit} rows; {total_rows - shown} additional rows omitted."
+                )
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.item(item, open=True)
+
+        self.status.set(
+            f"Preview complete: {result['files']} files · "
+            f"{result['split_candidates']} to split · {infeasible} conflicts · {skipped} skipped."
+        )
+        self._log(
+            f"[ESTIMATE] {result['files']} files · {result['split_candidates']} to split · "
+            f"{parts_label} parts · ~{result['output_mb']:.2f} MiB · ~{result['tokens']:,} source tokens."
+        )
+
+    def _python_executable(self) -> Path:
+        executable = Path(sys.executable)
+        if executable.name.lower() == "pythonw.exe":
+            console = executable.with_name("python.exe")
+            if console.exists():
+                return console
+        return executable
+
+    def _run_engine(
+        self,
+        args: list[str],
+        label: str,
+        *,
+        workspace: str = "local",
+        ci_generation: Optional[int] = None,
+        ci_root: str = "",
+        ci_settings_key: str = "",
+    ) -> None:
+        if getattr(self, "_closing", False) or self.busy:
+            return
+        assert_safe_subprocess_args(args)
+        if workspace == "ci" and args[0] == "clean" and "--recycle-bin" not in args:
+            raise ValueError("GitHub CI Mirror Clean is locked to --recycle-bin.")
+        self._run_counter += 1
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else self._run_counter
+        self._active_operation_id = op_id
+        token = ci_generation if workspace == "ci" and ci_generation is not None else self._source_probe_token
+        ident = ci_root if workspace == "ci" else self.source.get().strip().strip('"')
+        run_context = (self._run_counter, workspace, token, ident)
+        self._active_run_context = run_context
+        with self._process_lock:
+            self._active_process = None
+            self._active_process_run_id = run_context[0]
+        self._set_busy(True)
+        self.status.set(f"{label.replace('_', ' ').title()} running...")
+        self._log(f"[{label.upper()}] Starting.")
+        command = [str(self._python_executable()), "-u", "-m", "riri_splitter.engine", *args]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+        def worker() -> None:
+            process: Any = None
+            terminal_sent = False
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=flags,
+                )
+                with self._process_lock:
+                    self._active_process = process
+                    self._active_process_run_id = run_context[0]
+                    if hasattr(self, "_tracked_processes"):
+                        self._tracked_processes[id(process)] = process
+                    cancelled_before_start = run_context[0] in self._cancelled_runs
+                self.messages.put(("engine_started", run_context))
+                if cancelled_before_start:
+                    threading.Thread(target=self._terminate_process, args=(process,), daemon=True).start()
+                assert process.stdout is not None
+                history_error = ""
+                repo_plan: dict[str, Any] | None = None
+                clean_plan: dict[str, Any] | None = None
+                for line in process.stdout:
+                    parsed_clean_plan = parse_clean_protocol_line(line)
+                    if parsed_clean_plan is not None:
+                        clean_plan = parsed_clean_plan
+                    parsed_repo_plan = parse_repository_plan_line(line)
+                    if parsed_repo_plan is not None:
+                        repo_plan = parsed_repo_plan
+                    confirmation = parse_confirm_protocol_line(line.rstrip("\r\n"))
+                    if confirmation is not None:
+                        self.messages.put(("existing_output_confirmation", (run_context, confirmation)))
+                    target = parse_open_protocol_line(line.rstrip("\r\n"))
+                    if target is not None:
+                        self.messages.put(("open_folder_target", (run_context, target)))
+                    if not history_error:
+                        try:
+                            self.history.append(line.rstrip("\r\n"))
+                        except Exception as exc:
+                            history_error = str(exc)
+                if history_error:
+                    self.messages.put(("history_error", history_error))
+                code = process.wait()
+                with self._process_lock:
+                    cancelled = run_context[0] in self._cancelled_runs
+                    if self._active_process_run_id == run_context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
+                    if hasattr(self, "_tracked_processes"):
+                        self._tracked_processes.pop(id(process), None)
+                outcome = "CANCELLED" if cancelled else ("SUCCESS" if code == 0 else "FAILED")
+                self.messages.put((
+                    "process_done",
+                    (run_context, label, code, repo_plan, clean_plan, cancelled, ci_settings_key, op_id, outcome),
+                ))
+                terminal_sent = True
+            except Exception as exc:
+                with self._process_lock:
+                    cancelled = run_context[0] in self._cancelled_runs
+                    if self._active_process_run_id == run_context[0]:
+                        self._active_process = None
+                        self._active_process_run_id = None
+                    if process is not None and hasattr(self, "_tracked_processes"):
+                        self._tracked_processes.pop(id(process), None)
+                outcome = "CANCELLED" if cancelled else "FAILED"
+                self.messages.put(("process_error", (run_context, str(exc), op_id, outcome)))
+                terminal_sent = True
+            finally:
+                if process is not None:
+                    with self._process_lock:
+                        if hasattr(self, "_tracked_processes"):
+                            self._tracked_processes.pop(id(process), None)
+                if not terminal_sent:
+                    self.messages.put(("process_error", (run_context, "Worker stopped unexpectedly.", op_id, "FAILED")))
+
+        threading.Thread(target=worker, daemon=True).start()
+

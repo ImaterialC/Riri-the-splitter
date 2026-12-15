@@ -1,0 +1,556 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from riri_splitter import engine, repo_inventory
+from riri_splitter.repo_scope import manual_repository_scope
+
+
+class RepositoryInventoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.base = Path(self._temporary.name)
+
+    def make_scope(self, *, git: bool = True, root: Path | None = None):
+        root = root or (self.base / "project")
+        root.mkdir(parents=True, exist_ok=True)
+        if git:
+            (root / ".git").mkdir(exist_ok=True)
+        if git:
+            scope = SimpleNamespace(
+                repository_root=root.resolve(),
+                scan_scope=root.resolve(),
+                handoff_root=(root / "riri-ai-handoff").resolve(),
+                is_git_repo=True,
+                notice="",
+            )
+        else:
+            scope = manual_repository_scope(root)
+        return root, scope
+
+    @staticmethod
+    def args(**overrides):
+        values = {
+            "threshold_lines": 300,
+            "threshold_bytes": 32 * 1024,
+            "max_lines": 600,
+            "max_bytes": 64 * 1024,
+            "max_tokens": 9000,
+            "target_parts": None,
+            "max_file_mb": 128,
+            "encoding": "auto",
+            "extensions": {".py"},
+            "all_extensions": False,
+            "include_sensitive": False,
+            "include_untracked": False,
+            "no_gitignore": False,
+            "no_recursive": False,
+            "ignore": [],
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system root aliases are platform-specific")
+    def test_macos_temp_root_alias_passes_inventory_ancestor_preflight(self) -> None:
+        repo_inventory._assert_no_reparse_points(Path("/var/tmp"), require_exists=True)
+
+    def build_fallback(self, scope, args=None):
+        with mock.patch.object(repo_inventory, "_resolve_git_executable", return_value=None):
+            return repo_inventory.build_repository_plan(
+                scope, args or self.args(), engine_module=engine
+            )
+
+    def init_real_git_repo(self, root: Path, *, force_paths: tuple[str, ...] = ()) -> None:
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git executable is unavailable.")
+        git_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        subprocess.run(
+            [git, "init", "-q"], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        subprocess.run(
+            [git, "config", "--local", "user.name", "Riri Inventory Tests"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        subprocess.run(
+            [git, "config", "--local", "user.email", "riri-inventory-tests@example.invalid"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        subprocess.run(
+            [git, "add", "--", "."], cwd=root, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+        if force_paths:
+            subprocess.run(
+                [git, "add", "-f", "--", *force_paths], cwd=root, check=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+            )
+        subprocess.run(
+            [git, "-c", "commit.gpgsign=false", "commit", "-qm", "Real Git integration fixture"],
+            cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env,
+        )
+
+    @staticmethod
+    def snapshot(root: Path) -> tuple[tuple[str, int], ...]:
+        items = []
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                items.append((path.relative_to(root).as_posix(), path.stat().st_size))
+            else:
+                items.append((path.relative_to(root).as_posix() + "/", -1))
+        return tuple(items)
+
+    def test_env_strips_all_inherited_git_variables_and_keeps_os_config(self):
+        supplied = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.base),
+            "USERPROFILE": str(self.base),
+            "GIT_DIR": "/hostile/repo",
+            "GIT_WORK_TREE": "/hostile/worktree",
+            "GIT_INDEX_FILE": "/hostile/index",
+            "GIT_CONFIG_PARAMETERS": "core.fsmonitor=true",
+            "GIT_EXEC_PATH": "/hostile/bin",
+        }
+        with mock.patch.dict(os.environ, supplied, clear=True):
+            env = repo_inventory._git_environment()
+        self.assertEqual(
+            {key for key in env if key.startswith("GIT_")},
+            {"GIT_TERMINAL_PROMPT", "GIT_PAGER", "GIT_OPTIONAL_LOCKS"},
+        )
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["GIT_PAGER"], "cat")
+        self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertEqual(env["HOME"], str(self.base))
+        self.assertEqual(env["USERPROFILE"], str(self.base))
+
+    def test_git_executable_planted_inside_repository_is_rejected(self):
+        root, _scope = self.make_scope()
+        binary_name = "git.exe" if os.name == "nt" else "git"
+        planted = root / binary_name
+        planted.write_bytes(b"not an executable")
+        try:
+            planted.chmod(0o755)
+        except OSError:
+            pass
+        self.assertIsNone(
+            repo_inventory._resolve_git_executable(root, path_value=str(root))
+        )
+
+    def test_git_path_resolution_ignores_empty_and_dot_path_entries(self):
+        root, _scope = self.make_scope()
+        elsewhere = self.base / "trusted-bin"
+        elsewhere.mkdir()
+        binary_name = "git.exe" if os.name == "nt" else "git"
+        binary = elsewhere / binary_name
+        binary.write_bytes(b"not executed by this test")
+        try:
+            binary.chmod(0o755)
+        except OSError:
+            pass
+        resolved = repo_inventory._resolve_git_executable(
+            root,
+            path_value=os.pathsep.join(["", ".", str(elsewhere)]),
+        )
+        self.assertEqual(resolved, binary.resolve())
+
+    def test_dubious_ownership_is_not_treated_as_operational_fallback(self):
+        deadline = repo_inventory._Deadline()
+        response = subprocess.CompletedProcess(
+            args=["git"], returncode=128, stdout=b"",
+            stderr=b"fatal: detected dubious ownership in repository",
+        )
+        with mock.patch.object(repo_inventory.subprocess, "run", return_value=response):
+            with self.assertRaises(repo_inventory._DubiousOwnershipError):
+                repo_inventory._run_process(
+                    ["git"], cwd=self.base,
+                    env=repo_inventory._git_environment(), deadline=deadline,
+                )
+
+    def test_missing_git_falls_back_and_marks_tracking_unknown(self):
+        root, scope = self.make_scope()
+        (root / "example.py").write_text("print('safe')\n", encoding="utf-8")
+        plan = self.build_fallback(scope)
+        self.assertEqual(plan["ignore_evaluation_mode"], "fallback_subset_global_unknown")
+        self.assertTrue(plan["requires_untracked_opt_in"])
+        self.assertEqual(plan["selected_files"][0]["tracking_status"], "tracked_unknown")
+
+    def test_manual_non_git_marks_candidates_and_exposes_notice(self):
+        root, scope = self.make_scope(git=False)
+        (root / "module.py").write_text("x = 1\n", encoding="utf-8")
+        plan = self.build_fallback(scope)
+        self.assertEqual(plan["ignore_evaluation_mode"], "manual_non_git")
+        self.assertEqual(plan["selected_files"][0]["tracking_status"], "manual_non_git")
+        self.assertEqual(plan["manual_non_git_notice"], repo_inventory.MANUAL_NON_GIT_NOTICE)
+        self.assertFalse(plan["requires_untracked_opt_in"])
+
+    def test_git_handoff_check_uses_no_index_nul_quadruples_and_rejects_positive_rule(self):
+        root, scope = self.make_scope()
+        context = repo_inventory._GitContext(
+            executable=Path("git"),
+            repository_root=root,
+            git_dir=root / ".git",
+            env={},
+            trusted_excludes="",
+        )
+        payload = (
+            b".gitignore\x0012\x00riri-ai-handoff/\x00riri-ai-handoff/\x00"
+        )
+        completed = subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout=payload, stderr=b""
+        )
+        with mock.patch.object(repo_inventory, "_git_call", return_value=completed) as call:
+            rules = repo_inventory._git_handoff_visibility(context, scope, repo_inventory._Deadline())
+        self.assertTrue(rules)
+        self.assertEqual(
+            call.call_args.args[1],
+            ["check-ignore", "--no-index", "--stdin", "-v", "-z"],
+        )
+        self.assertEqual(
+            call.call_args.kwargs["input_bytes"],
+            (
+                b"riri-ai-handoff\x00"
+                b"riri-ai-handoff/\x00"
+                b"riri-ai-handoff/handoff-manifest.json\x00"
+                b"riri-ai-handoff/00_MAP.md\x00"
+                b"riri-ai-handoff/01_UNSPLIT_SYMBOLS.md\x00"
+            ),
+        )
+
+
+    def test_real_stock_git_cli_tracks_committed_files_and_excludes_untracked_by_default(self):
+        root = self.base / "real-stock-git"
+        root.mkdir()
+        (root / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        (root / "untracked.py").write_text("value = 2\n", encoding="utf-8")
+        _root, scope = self.make_scope(root=root)
+
+        plan = repo_inventory.build_repository_plan(
+            scope, self.args(), engine_module=engine
+        )
+
+        self.assertEqual(plan["ignore_evaluation_mode"], "git_cli")
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in plan["selected_files"]
+        }
+        self.assertEqual(selected, {"tracked.py": "tracked"})
+        self.assertIn("untracked.py", plan["untracked_files"])
+        exclusions = {
+            item.get("path"): item["reason"]
+            for item in plan["exclusions"]
+            if item.get("path")
+        }
+        self.assertEqual(exclusions["untracked.py"], "untracked_not_opted_in")
+
+    def test_real_stock_git_cli_fails_closed_for_ignored_handoff_with_tracked_child(self):
+        cases = (
+            ("ignored-directory", "riri-ai-handoff/\n", "riri-ai-handoff/existing.py"),
+            (
+                "ignored-manifest",
+                "riri-ai-handoff/handoff-manifest.json\n",
+                "riri-ai-handoff/handoff-manifest.json",
+            ),
+        )
+        for name, rule, forced_path in cases:
+            with self.subTest(name=name):
+                root = self.base / name
+                root.mkdir()
+                (root / ".gitignore").write_text(rule, encoding="utf-8")
+                source_dir = root / "src"
+                source_dir.mkdir()
+                (source_dir / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+                ignored_child = root / forced_path
+                ignored_child.parent.mkdir(parents=True, exist_ok=True)
+                ignored_child.write_text("{}\n", encoding="utf-8")
+                self.init_real_git_repo(root, force_paths=(forced_path,))
+                _root, scope = self.make_scope(root=root)
+
+                with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                    repo_inventory.build_repository_plan(
+                        scope, self.args(), engine_module=engine
+                    )
+
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertIn("ignored by Git", str(caught.exception))
+
+    def test_real_stock_git_cli_recognizes_negated_handoff_directory_rule_as_visible(self):
+        root = self.base / "real-stock-git-negation"
+        root.mkdir()
+        (root / ".gitignore").write_text(
+            "riri-ai-handoff/\n!riri-ai-handoff/\n",
+            encoding="utf-8",
+        )
+        source_dir = root / "src"
+        source_dir.mkdir()
+        (source_dir / "tracked.py").write_text("value = 1\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        _root, scope = self.make_scope(root=root)
+
+        plan = repo_inventory.build_repository_plan(
+            scope, self.args(), engine_module=engine
+        )
+
+        self.assertEqual(plan["ignore_evaluation_mode"], "git_cli")
+        self.assertEqual(
+            [item["tracking_status"] for item in plan["selected_files"]],
+            ["tracked"],
+        )
+
+    def test_git_handoff_negation_record_is_not_an_ignore_conflict(self):
+        root, scope = self.make_scope()
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        payload = (
+            b".gitignore\x0012\x00!riri-ai-handoff/\x00riri-ai-handoff/\x00"
+        )
+        completed = subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout=payload, stderr=b""
+        )
+        with mock.patch.object(repo_inventory, "_git_call", return_value=completed):
+            self.assertEqual(
+                repo_inventory._git_handoff_visibility(
+                    context, scope, repo_inventory._Deadline()
+                ),
+                [],
+            )
+
+    def test_check_ignore_quadruple_and_ls_files_parsers_are_nul_safe(self):
+        records, invalid = repo_inventory._parse_check_ignore_records(
+            b".gitignore\x007\x00*.tmp\x00file.tmp\x00"
+        )
+        self.assertEqual(invalid, 0)
+        self.assertEqual(records[0], (".gitignore", "7", "*.tmp", "file.tmp"))
+        paths, invalid_paths = repo_inventory._parse_ls_files(
+            b"src/a.py\x00dir/file name.py\x00"
+        )
+        self.assertEqual(paths, {"src/a.py", "dir/file name.py"})
+        self.assertEqual(invalid_paths, 0)
+        _records, invalid = repo_inventory._parse_check_ignore_records(
+            b".gitignore\x001\x00*.py\x00bad-\xff.py\x00"
+        )
+        self.assertEqual(invalid, 1)
+
+    def test_ls_files_uses_literal_top_anchored_pathspec(self):
+        root, _scope = self.make_scope()
+        nested = root / "special[dir]"
+        nested.mkdir()
+        scope = SimpleNamespace(
+            repository_root=root.resolve(),
+            scan_scope=nested.resolve(),
+            handoff_root=root / "riri-ai-handoff",
+            is_git_repo=True,
+        )
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        completed = subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout=b"special[dir]/file.py\x00", stderr=b""
+        )
+        with mock.patch.object(repo_inventory, "_git_call", return_value=completed) as call:
+            paths, invalid = repo_inventory._git_tracked_paths(
+                context, scope, repo_inventory._Deadline()
+            )
+        self.assertEqual(paths, {"special[dir]/file.py"})
+        self.assertEqual(invalid, 0)
+        argv = call.call_args.args[1]
+        self.assertIn(":(literal,top)special[dir]", argv)
+
+    def test_missing_tracked_path_is_reported_not_crashed(self):
+        root, scope = self.make_scope()
+        (root / "present.py").write_text("x = 1\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(
+                repo_inventory, "_git_tracked_paths",
+                return_value=({"present.py", "deleted.py"}, 0),
+            ),
+            mock.patch.object(repo_inventory, "_git_ignore_candidates", return_value=({}, {}, 0)),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+        self.assertEqual(plan["ignore_evaluation_mode"], "git_cli")
+        self.assertEqual(plan["missing_from_worktree"], ["deleted.py"])
+        self.assertEqual(plan["selected_files"][0]["tracking_status"], "tracked")
+
+    def test_git_operational_failure_discards_partial_tracked_results_before_fallback(self):
+        root, scope = self.make_scope()
+        (root / "sample.py").write_text("print('x')\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(repo_inventory, "_git_tracked_paths", return_value=({"sample.py"}, 0)),
+            mock.patch.object(
+                repo_inventory, "_git_ignore_candidates",
+                side_effect=repo_inventory._GitOperationalError("simulated failure"),
+            ),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+        self.assertEqual(plan["ignore_evaluation_mode"], "fallback_subset_global_unknown")
+        self.assertEqual(plan["selected_files"][0]["tracking_status"], "tracked_unknown")
+        self.assertTrue(plan["requires_untracked_opt_in"])
+
+    def test_git_mode_excludes_untracked_by_default_but_keeps_tracked(self):
+        root, scope = self.make_scope()
+        (root / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "untracked.py").write_text("y = 2\n", encoding="utf-8")
+        (root / "ignored.py").write_text("z = 3\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(repo_inventory, "_git_tracked_paths", return_value=({"tracked.py"}, 0)),
+            mock.patch.object(
+                repo_inventory, "_git_ignore_candidates",
+                return_value=({"ignored.py": ".gitignore:1:ignored.py"}, {}, 0),
+            ),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+        self.assertEqual(
+            [item["canonical_path"] for item in plan["selected_files"]],
+            ["tracked.py"],
+        )
+        self.assertIn("untracked.py", plan["untracked_files"])
+        reasons = {item.get("path"): item["reason"] for item in plan["exclusions"] if item.get("path")}
+        self.assertEqual(reasons["untracked.py"], "untracked_not_opted_in")
+        self.assertEqual(reasons["ignored.py"], "git_ignored")
+
+    def test_git_mode_include_untracked_is_explicit_and_ignored_files_stay_excluded(self):
+        root, scope = self.make_scope()
+        for name in ("tracked.py", "untracked.py", "ignored.py"):
+            (root / name).write_text("x = 1\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(repo_inventory, "_git_tracked_paths", return_value=({"tracked.py"}, 0)),
+            mock.patch.object(
+                repo_inventory, "_git_ignore_candidates",
+                return_value=({"ignored.py": ".gitignore:1:ignored.py"}, {}, 0),
+            ),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(include_untracked=True), engine_module=engine
+            )
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"tracked.py", "untracked.py"})
+        statuses = {item["canonical_path"]: item["tracking_status"] for item in plan["selected_files"]}
+        self.assertEqual(statuses["untracked.py"], "untracked")
+
+    def test_tracked_files_inside_an_ignored_directory_remain_included(self):
+        root, scope = self.make_scope()
+        cache = root / "cache"
+        cache.mkdir()
+        (cache / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+        (cache / "local.py").write_text("y = 2\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(
+                repo_inventory, "_git_tracked_paths",
+                return_value=({"cache/tracked.py"}, 0),
+            ),
+            mock.patch.object(
+                repo_inventory, "_git_ignore_candidates",
+                return_value=({}, {"cache": ".gitignore:1:cache/"}, 0),
+            ),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+        self.assertEqual(
+            [item["canonical_path"] for item in plan["selected_files"]],
+            ["cache/tracked.py"],
+        )
+        rollups = [
+            item for item in plan["exclusion_rollups"]
+            if item.get("path") == "cache"
+        ]
+        self.assertEqual(len(rollups), 1)
+        self.assertEqual(
+            rollups[0]["reason"],
+            "ignored_directory_with_tracked_descendants",
+        )
+
+    def test_gitignore_excluded_docs_parent_cannot_be_reincluded_by_child(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text(
+            "docs/\n!docs/keep.py\n",
+            encoding="utf-8",
+        )
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('kept?')\n", encoding="utf-8")
+        (root / "main.py").write_text("print('main')\n", encoding="utf-8")
+        plan = self.build_fallback(scope, self.args())
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"main.py"})
+        self.assertTrue(any(
+            item.get("reason") == "gitignore_directory" and item.get("path") == "docs"
+            for item in plan["exclusion_rollups"]
+        ))
+
+    def test_gitignore_docs_star_allows_negated_child_to_be_reincluded(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text(
+            "docs/*\n!docs/keep.py\n",
+            encoding="utf-8",
+        )
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('keep')\n", encoding="utf-8")
+        (docs / "drop.py").write_text("print('drop')\n", encoding="utf-8")
+        plan = self.build_fallback(scope, self.args())
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"docs/keep.py"})
+
+    def test_gitignore_docs_parent_can_be_reincluded_and_traversed(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text("docs/\n!docs/\n", encoding="utf-8")
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "keep.py").write_text("print('keep')\n", encoding="utf-8")
+        (docs / "drop.py").write_text("print('drop')\n", encoding="utf-8")
+        plan = self.build_fallback(scope, self.args())
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"docs/keep.py", "docs/drop.py"})
+

@@ -1,0 +1,458 @@
+class ScrollableFrame(ttk.Frame):
+    """Scrollable viewport whose inner content adapts to width without Configure loops."""
+
+    _INDEPENDENT_SCROLL_TYPES = (tk.Text, ttk.Treeview, ttk.Combobox)
+
+    def __init__(self, parent: tk.Misc, *, initial_height: int = 160) -> None:
+        super().__init__(parent)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, height=initial_height)
+        self.vscroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vscroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vscroll.grid(row=0, column=1, sticky="ns")
+        self.inner = ttk.Frame(self.canvas, padding=4)
+        self._window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self._last_canvas_w = 0
+        self._pending_canvas_w = 0
+        self._last_scrollregion: tuple[int, int, int, int] | None = None
+        self._scroll_after_id: str | None = None
+        self._width_after_id: str | None = None
+        self._destroyed = False
+        self._wheel_tag = f"RiriScroll_{id(self)}"
+
+        self.canvas.bind_class(self._wheel_tag, "<MouseWheel>", self._on_mousewheel, add="+")
+        self.canvas.bind_class(self._wheel_tag, "<Button-4>", self._on_mousewheel_button, add="+")
+        self.canvas.bind_class(self._wheel_tag, "<Button-5>", self._on_mousewheel_button, add="+")
+        self._attach_wheel_tag(self.canvas)
+        self._attach_wheel_tag(self.inner)
+
+        self.inner.bind("<Configure>", self._on_inner_configure, add="+")
+        self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _attach_wheel_tag(self, widget: tk.Misc) -> None:
+        if isinstance(widget, self._INDEPENDENT_SCROLL_TYPES):
+            return
+        try:
+            tags = widget.bindtags()
+            if self._wheel_tag not in tags:
+                widget.bindtags((*tags, self._wheel_tag))
+        except tk.TclError:
+            pass
+
+    def bind_wheel_scope(self) -> None:
+        """Attach scoped wheel bindtag to non-scrolling descendants without bind_all."""
+        if self._destroyed:
+            return
+        pending: list[tk.Misc] = [self.inner]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, self._INDEPENDENT_SCROLL_TYPES):
+                continue
+            self._attach_wheel_tag(current)
+            try:
+                pending.extend(current.winfo_children())
+            except tk.TclError:
+                pass
+
+    def _on_inner_configure(self, _event: Any = None) -> None:
+        if self._destroyed:
+            return
+        if self._scroll_after_id is not None:
+            try:
+                self.after_cancel(self._scroll_after_id)
+            except tk.TclError:
+                pass
+        try:
+            self._scroll_after_id = self.after_idle(self._sync_scrollregion)
+        except tk.TclError:
+            self._scroll_after_id = None
+
+    def _sync_scrollregion(self) -> None:
+        self._scroll_after_id = None
+        if self._destroyed:
+            return
+        try:
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            if bbox and bbox != self._last_scrollregion:
+                self._last_scrollregion = bbox
+                self.canvas.configure(scrollregion=bbox)
+            self.bind_wheel_scope()
+        except tk.TclError:
+            pass
+
+    def _on_canvas_configure(self, event: Any) -> None:
+        if self._destroyed:
+            return
+        width = int(getattr(event, "width", 0) or 0)
+        if width > 20 and width != self._last_canvas_w:
+            self._pending_canvas_w = width
+            if self._width_after_id is not None:
+                try:
+                    self.after_cancel(self._width_after_id)
+                except tk.TclError:
+                    pass
+            try:
+                self._width_after_id = self.after_idle(self._sync_canvas_width)
+            except tk.TclError:
+                self._width_after_id = None
+
+    def _sync_canvas_width(self) -> None:
+        self._width_after_id = None
+        if self._destroyed:
+            return
+        width = self._pending_canvas_w
+        if width <= 20 or width == self._last_canvas_w:
+            return
+        try:
+            if self.canvas.winfo_exists():
+                self._last_canvas_w = width
+                self.canvas.itemconfigure(self._window_id, width=width)
+        except tk.TclError:
+            pass
+
+    def _can_scroll_event(self, event: Any) -> bool:
+        if self._destroyed:
+            return False
+        widget = getattr(event, "widget", None)
+        if isinstance(widget, self._INDEPENDENT_SCROLL_TYPES):
+            return False
+        try:
+            if not self.canvas.winfo_exists() or not self.canvas.winfo_ismapped():
+                return False
+            bbox = self.canvas.bbox("all")
+            if not bbox:
+                return False
+            content_h = bbox[3] - bbox[1]
+            return content_h > self.canvas.winfo_height()
+        except tk.TclError:
+            return False
+
+    def _on_mousewheel(self, event: Any) -> None:
+        if not self._can_scroll_event(event):
+            return
+        delta = int(getattr(event, "delta", 0) or 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+            try:
+                self.canvas.yview_scroll(step, "units")
+            except tk.TclError:
+                pass
+
+    def _on_mousewheel_button(self, event: Any) -> None:
+        if not self._can_scroll_event(event):
+            return
+        num = getattr(event, "num", None)
+        if num in (4, 5):
+            try:
+                self.canvas.yview_scroll(-1 if num == 4 else 1, "units")
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event: Any = None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._destroyed = True
+        for attr in ("_scroll_after_id", "_width_after_id"):
+            aid = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.canvas.unbind_class(self._wheel_tag, seq)
+            except tk.TclError:
+                pass
+
+
+class WrappingButtonBar(ttk.Frame):
+    """Action bar that wraps controls into independent row frames without shared-column overflow."""
+
+    def __init__(self, parent: tk.Misc, *, on_layout_change: Optional[Callable[[], Any]] = None) -> None:
+        super().__init__(parent)
+        self.columnconfigure(0, weight=1)
+        self._items: list[tk.Widget] = []
+        self._row_frames: list[ttk.Frame] = []
+        self._last_layout_sig: tuple[tuple[int, ...], ...] = ()
+        self._last_configure_width = 0
+        self._relayout_after_id: str | None = None
+        self._destroyed = False
+        self._on_layout_change = on_layout_change
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def add_button(self, button: tk.Widget) -> Any:
+        self._items.append(button)
+        return button
+
+    def relayout(self) -> None:
+        self._last_layout_sig = ()
+        self._perform_relayout(force=True)
+
+    def _on_configure(self, event: Any) -> None:
+        if self._destroyed:
+            return
+        avail = int(getattr(event, "width", 0) or 0)
+        if avail <= 1:
+            self._last_configure_width = avail
+            return
+        if avail == self._last_configure_width:
+            return
+        self._last_configure_width = avail
+        if self._relayout_after_id is not None:
+            return
+        try:
+            self._relayout_after_id = self.after_idle(self._perform_relayout)
+        except tk.TclError:
+            self._relayout_after_id = None
+
+    def _perform_relayout(self, *, force: bool = False) -> None:
+        self._relayout_after_id = None
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            avail = int(self.winfo_width() or 0)
+        except tk.TclError:
+            return
+        if avail <= 1:
+            return
+        pad = 6
+        rows: list[list[tk.Widget]] = []
+        current_row: list[tk.Widget] = []
+        used_w = 0
+        live: list[tk.Widget] = []
+        for child in self._items:
+            try:
+                if not child.winfo_exists():
+                    continue
+                live.append(child)
+                req_w = max(48, int(child.winfo_reqwidth()))
+                needed = req_w if not current_row else (req_w + pad)
+                if current_row and used_w + needed > avail:
+                    rows.append(current_row)
+                    current_row = [child]
+                    used_w = req_w
+                else:
+                    current_row.append(child)
+                    used_w += needed
+            except tk.TclError:
+                pass
+        if current_row:
+            rows.append(current_row)
+
+        sig = tuple(tuple(id(w) for w in row) for row in rows)
+        if not force and sig == self._last_layout_sig:
+            return
+        prev_row_count = len(self._row_frames)
+        self._last_layout_sig = sig
+
+        for child in live:
+            try:
+                child.pack_forget()
+                child.grid_forget()
+            except tk.TclError:
+                pass
+        for frame in self._row_frames:
+            try:
+                if frame.winfo_exists():
+                    frame.destroy()
+            except tk.TclError:
+                pass
+        self._row_frames = []
+
+        for row_idx, row_widgets in enumerate(rows):
+            row_frame = ttk.Frame(self)
+            row_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 3))
+            # The row frame and its packed controls are siblings. Keep the frame
+            # below those controls so it cannot occlude their Tk windows.
+            row_frame.lower()
+            self._row_frames.append(row_frame)
+            for child in row_widgets:
+                try:
+                    child.pack(in_=row_frame, side="left", padx=(0, pad))
+                    child.lift()
+                except tk.TclError:
+                    pass
+        if self._on_layout_change is not None and len(rows) != prev_row_count:
+            try:
+                self._on_layout_change()
+            except Exception:
+                pass
+
+    def _on_destroy(self, event: Any = None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._destroyed = True
+        aid = self._relayout_after_id
+        self._relayout_after_id = None
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+
+
+class LogDrawer(ttk.Frame):
+    """Collapsible bottom activity log drawer with unread badge and full export."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        save_command: Callable[[], Any],
+        *,
+        on_toggle: Optional[Callable[[bool], Any]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.columnconfigure(0, weight=1)
+        self._expanded = False
+        self._unread = 0
+        self._trimmed = False
+        self._on_toggle = on_toggle
+        self._toggle_var = tk.StringVar(value="Show Log")
+
+        header = ttk.Frame(self)
+        header.grid(row=0, column=0, sticky="ew")
+        self.toggle_button = ttk.Button(
+            header, textvariable=self._toggle_var, command=self.toggle,
+        )
+        self.toggle_button.pack(side="left")
+        self.save_log_button = ttk.Button(
+            header, text="Save Log…", command=save_command,
+        )
+        self.save_log_button.pack(side="right")
+
+        self.body = ttk.Frame(self)
+        self.body.grid(row=1, column=0, sticky="nsew", pady=(3, 0))
+        self.body.columnconfigure(0, weight=1)
+        self.body.rowconfigure(0, weight=1)
+        self.text = scrolledtext.ScrolledText(
+            self.body, wrap="word", height=6, font=("Consolas", 9),
+            state="disabled", undo=False,
+        )
+        self.text.grid(row=0, column=0, sticky="nsew")
+        self.text.tag_configure("timestamp", foreground="#777777")
+        self.text.tag_configure("error", foreground="#B3261E")
+        self.text.tag_configure("warn", foreground="#9A6700")
+        self.text.tag_configure("result", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("phase", foreground="#245B91")
+        self.body.grid_remove()
+
+    def _update_label(self) -> None:
+        if self._expanded:
+            self._toggle_var.set("Hide Log")
+        elif self._unread > 0:
+            self._toggle_var.set(f"Show Log ({self._unread} unread)")
+        else:
+            self._toggle_var.set("Show Log")
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        if self._expanded:
+            self._unread = 0
+            self.body.grid()
+            try:
+                self.text.see("end")
+            except tk.TclError:
+                pass
+        else:
+            self.body.grid_remove()
+        self._update_label()
+        if self._on_toggle is not None:
+            try:
+                self._on_toggle(self._expanded)
+            except Exception:
+                pass
+
+    def append_records(self, records: list[tuple[str, str, str]]) -> None:
+        if not records:
+            return
+        self.text.configure(state="normal")
+        for stamp, level, message in records:
+            tag = level.casefold().replace(" ", "_")
+            self.text.insert("end", f"{stamp}  ", ("timestamp",))
+            self.text.insert("end", f"[{level}] ", (tag,))
+            message_lines = message.split("\n")
+            self.text.insert("end", (message_lines[0] if message_lines else "") + "\n")
+            continuation_indent = " " * (len(stamp) + len(level) + 5)
+            for line in message_lines[1:]:
+                self.text.insert("end", continuation_indent + line + "\n")
+        line_count = int(self.text.index("end-1c").split(".")[0])
+        if line_count > MAX_LOG_LINES:
+            remove_count = line_count - MAX_LOG_LINES
+            self.text.delete("1.0", f"{remove_count + 1}.0")
+            if not self._trimmed:
+                self.text.insert("1.0", "[Earlier log lines trimmed to keep the viewer responsive.]\n")
+                self._trimmed = True
+        self.text.see("end")
+        self.text.configure(state="disabled")
+        if not self._expanded:
+            self._unread += len(records)
+            self._update_label()
+
+
+class ExtensionsDialog(tk.Toplevel):
+    """Modal editor for Local Split file extension allowlist."""
+
+    def __init__(self, parent: tk.Misc, current: str) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.title("Edit Target Extensions")
+        self.transient(parent)
+        self.result: Optional[str] = None
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        ttk.Label(
+            frame,
+            text="Comma-separated extension allowlist (e.g. .py,.ts,.md). Empty restores supported defaults.",
+            wraplength=520,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.box = scrolledtext.ScrolledText(frame, width=64, height=8, wrap="word", font=("Consolas", 9))
+        self.box.insert("1.0", current)
+        self.box.grid(row=1, column=0, sticky="nsew")
+        btns = ttk.Frame(frame)
+        btns.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Restore Defaults", command=self._reset).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="right")
+        ttk.Button(btns, text="Apply Extensions", style="Primary.TButton", command=self._apply).pack(side="right", padx=(0, 6))
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.update_idletasks()
+        w, h = min(620, max(440, self.winfo_reqwidth())), min(380, max(240, self.winfo_reqheight()))
+        x, y = _centered_window_origin(
+            parent.winfo_rootx(), parent.winfo_rooty(),
+            max(1, parent.winfo_width()), max(1, parent.winfo_height()),
+            w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        _present_modal_dialog(self, parent, focus_widget=self.box)
+
+    def _reset(self) -> None:
+        self.box.delete("1.0", "end")
+        self.box.insert("1.0", DEFAULT_EXTENSIONS_TEXT)
+
+    def _apply(self) -> None:
+        self.result = self.box.get("1.0", "end-1c").strip() or DEFAULT_EXTENSIONS_TEXT
+        _release_modal_dialog(self)
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        _release_modal_dialog(self)
+        self.destroy()
+
+

@@ -1,0 +1,326 @@
+    def test_b3_s3_roll_forward_after_swap_at_before_doc_inject_and_between_docs(self) -> None:
+        for hook_name in ("before_doc_inject", "between_docs"):
+            with self.subTest(hook=hook_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                ledger_dir = Path(td) / "ledgers"
+                root.mkdir()
+                _init_git_repo(root, {
+                    "README.md": "# Readme\n",
+                    "AGENTS.md": "# Agents\n",
+                    "app.py": "x = 1\n",
+                })
+                scope = repo_scope.detect_repository_root(root).to_scope("ai-code-slices")
+                args = self._make_args(root, ledger_dir, inject_doc_banner="both")
+                plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+
+                def _crash(point: str) -> None:
+                    if point == hook_name:
+                        raise RuntimeError(f"simulated crash at {point}")
+
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    repo_handoff.generate_repository_handoff(
+                        scope, plan, args, ledger_dir=ledger_dir, fault_hook=_crash,
+                    )
+
+                # Plant a stale .riri-doc-banner-*.tmp file to ensure reclaim sweeps it.
+                stale_tmp = root / ".riri-doc-banner-stale.tmp"
+                stale_tmp.write_text("junk", encoding="utf-8")
+
+                orphan_state = repo_publish.inspect_v2_orphans_for_repo(root, ledger_dir=ledger_dir)
+                self.assertEqual(orphan_state.status, "orphans_pending_recovery")
+
+                recovered = repo_publish.reclaim_v2_orphans(root, ledger_dir=ledger_dir)
+                self.assertEqual(recovered.status, "recovered")
+                self.assertFalse(stale_tmp.exists())
+                self.assertIn("## AI Code Audit — Start Here (", (root / "README.md").read_text(encoding="utf-8"))
+                self.assertIn("## AI Code Audit — Start Here (", (root / "AGENTS.md").read_text(encoding="utf-8"))
+                self.assertFalse((root / "AI_CODE_SLICES.md").exists())
+                self.assertEqual(
+                    repo_handoff.verify_repository_handoff(root / "ai-code-slices", ledger_dir=ledger_dir),
+                    0,
+                )
+
+    def test_s2_clean_order_recycle_bin_safety_and_remaining_doc_injections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            ledger_dir = Path(td) / "ledgers"
+            root.mkdir()
+            _init_git_repo(root, {
+                "README.md": "# Original Readme\n",
+                "AGENTS.md": "# Original Agents\n",
+                "app.py": "x = 1\n",
+            })
+            scope = repo_scope.detect_repository_root(root).to_scope("ai-code-slices")
+            args = self._make_args(root, ledger_dir, inject_doc_banner="both")
+            plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+            repo_handoff.generate_repository_handoff(scope, plan, args, ledger_dir=ledger_dir)
+
+            # S2: If Recycle Bin fails closed before removing anything, user docs and .bak are untouched.
+            with mock.patch.object(repo_handoff, "_recycle_path_strict", side_effect=repo_publish.PublishSafetyError("trash unavailable", 2)):
+                code = repo_handoff.clean_repository_handoff(
+                    root / "ai-code-slices", yes=True, recycle_bin=True, ledger_dir=ledger_dir,
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("## AI Code Audit — Start Here (", (root / "README.md").read_text(encoding="utf-8"))
+            entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
+            assert entry is not None
+            self.assertFalse(entry["pending_clean"])
+            self.assertTrue((ledger_dir / "backups" / entry["doc_injections"]["README.md"]["backup_filename"]).exists())
+
+            # CleanPlan puts user docs in restore_in_place, NEVER targets.
+            cplan = repo_handoff.plan_repository_handoff_clean(
+                root / "ai-code-slices", recycle_bin=True, ledger_dir=ledger_dir,
+            )
+            self.assertEqual(cplan["status"], "ready")
+            self.assertNotIn("README.md", cplan["targets"])
+            self.assertNotIn("AGENTS.md", cplan["targets"])
+            self.assertEqual([r["path"] for r in cplan["restore_in_place"]], ["AGENTS.md", "README.md"])
+
+            # Recycle Bin Clean NEVER moves README.md or AGENTS.md to trash.
+            recycled: list[Path] = []
+            def _fake_recycle(p: Path) -> None:
+                recycled.append(p)
+                if p.is_dir():
+                    import shutil
+                    shutil.rmtree(p)
+                elif p.exists():
+                    p.unlink()
+
+            with mock.patch.object(repo_handoff, "_recycle_path_strict", side_effect=_fake_recycle):
+                code_ok = repo_handoff.clean_repository_handoff(
+                    root / "ai-code-slices", yes=True, recycle_bin=True, ledger_dir=ledger_dir,
+                )
+            self.assertEqual(code_ok, 0)
+            self.assertNotIn(root / "README.md", recycled)
+            self.assertNotIn(root / "AGENTS.md", recycled)
+            self.assertEqual((root / "README.md").read_text(encoding="utf-8"), "# Original Readme\n")
+            self.assertEqual((root / "AGENTS.md").read_text(encoding="utf-8"), "# Original Agents\n")
+            self.assertIsNone(repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir))
+
+    def test_b2_trap2_absent_handoff_with_remaining_doc_injections_still_strips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            ledger_dir = Path(td) / "ledgers"
+            root.mkdir()
+            _init_git_repo(root, {"README.md": "# Original\n", "app.py": "x = 1\n"})
+            scope = repo_scope.detect_repository_root(root).to_scope("ai-code-slices")
+            args = self._make_args(root, ledger_dir, inject_doc_banner="readme")
+            plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+            repo_handoff.generate_repository_handoff(scope, plan, args, ledger_dir=ledger_dir)
+
+            # Simulate crash after deleting handoff + pointer, before stripping README.md.
+            import shutil
+            shutil.rmtree(root / "ai-code-slices")
+            (root / "AI_CODE_SLICES.md").unlink(missing_ok=True)
+
+            entry = repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir)
+            assert entry is not None
+            insp = repo_ledger.inspect_handoff_against_ledger(
+                root, "ai-code-slices", entry, include_pointer=True, allow_pending_clean=True,
+            )
+            self.assertEqual(insp.status, "owned_clean")  # NEVER "absent" while doc_injections remain!
+
+            code = repo_handoff.clean_repository_handoff(
+                root / "ai-code-slices", yes=True, recycle_bin=False, ledger_dir=ledger_dir,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual((root / "README.md").read_text(encoding="utf-8"), "# Original\n")
+            self.assertIsNone(repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir))
+
+    def test_b4_machine_b_absent_and_full_integrity_clean_with_sibling_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            ledger_a = Path(td) / "ledger_a"
+            ledger_b = Path(td) / "ledger_b"
+            root.mkdir()
+            _init_git_repo(root, {"README.md": "# Readme\n", "app.py": "x = 1\n"})
+            scope = repo_scope.detect_repository_root(root).to_scope("ai-code-slices")
+            args = self._make_args(root, ledger_a, inject_doc_banner="readme", full_integrity=True)
+            plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+            repo_handoff.generate_repository_handoff(scope, plan, args, ledger_dir=ledger_a)
+
+            # Machine B Full-Integrity refresh over existing banner without local ledger fails closed exit 3.
+            args_b = self._make_args(root, ledger_b, inject_doc_banner="readme", full_integrity=True, no_root_pointer=True)
+            with self.assertRaises(repo_publish.PublishSafetyError) as ctx_mb:
+                repo_handoff.generate_repository_handoff(scope, plan, args_b, ledger_dir=ledger_b)
+            self.assertEqual(ctx_mb.exception.exit_code, 3)
+
+            # Machine B sibling isolation: cleaning ai-code-slices-2 NEVER touches banner for ai-code-slices.
+            sib_plan = repo_handoff.plan_repository_handoff_clean(
+                root / "ai-code-slices-2", recycle_bin=False, ledger_dir=ledger_b,
+            )
+            self.assertEqual(sib_plan["restore_in_place"], [])
+
+            # Machine B Full-Integrity Clean strips README.md in-place!
+            fi_plan = repo_handoff.plan_repository_handoff_clean(
+                root / "ai-code-slices", recycle_bin=False, ledger_dir=ledger_b,
+            )
+            self.assertEqual(fi_plan["status"], "ready")
+            self.assertEqual([r["path"] for r in fi_plan["restore_in_place"]], ["README.md"])
+            code = repo_handoff.clean_repository_handoff(
+                root / "ai-code-slices", yes=True, recycle_bin=False, ledger_dir=ledger_b,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual((root / "README.md").read_text(encoding="utf-8"), "# Readme\n")
+
+    def test_s1_cli_flags_isolation_dry_run_and_typed_repo_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            _init_git_repo(root, {"README.md": "# Readme\n", "app.py": "x = 1\n"})
+
+            # --inject-doc-banner and --yes fail closed exit 2 outside --repo-mode.
+            self.assertEqual(riri_engine.main(["split", str(root), "--inject-doc-banner", "readme"]), 2)
+            self.assertEqual(riri_engine.main(["split", str(root), "--yes"]), 2)
+
+            # --dry-run Estimate never prompts or fails on missing --yes.
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                dry_code = riri_engine.main([
+                    "split", str(root), "--repo-mode", "--dry-run", "--inject-doc-banner", "readme",
+                ])
+            self.assertEqual(dry_code, 0)
+            self.assertEqual((root / "README.md").read_text(encoding="utf-8"), "# Readme\n")
+
+            # Non-TTY without --yes emits typed RepoDecision(requires_doc_banner_confirmation) and exits 3.
+            buf_refuse = io.StringIO()
+            with mock.patch.object(riri_engine.sys.stdin, "isatty", return_value=False), \
+                 mock.patch.object(riri_engine.sys.stdout, "isatty", return_value=False), \
+                 redirect_stdout(buf_refuse):
+                code_refuse = riri_engine.main([
+                    "split", str(root), "--repo-mode", "--inject-doc-banner", "readme",
+                ])
+            self.assertEqual(code_refuse, 3)
+            decision_lines = [
+                ln for ln in buf_refuse.getvalue().splitlines()
+                if "RepoDecision:" in ln
+            ]
+            self.assertEqual(len(decision_lines), 1)
+            parsed = riri_gui.parse_repo_protocol_line(decision_lines[0])
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            kind, payload = parsed
+            self.assertEqual(kind, "RepoDecision")
+            self.assertEqual(payload["reason"], "requires_doc_banner_confirmation")
+            self.assertEqual(payload["retry_flag"], "--yes")
+            self.assertEqual(payload["inject_paths"], ["README.md"])
+            self.assertTrue(payload["readme_publish_warning"])
+            self.assertEqual(riri_gui.repo_exit3_route(payload), "requires_doc_banner_confirmation")
+
+            # --yes does NOT bypass --on-collision=sibling when an unowned collision exists.
+            (root / "ai-code-slices").mkdir()
+            (root / "ai-code-slices" / "user.txt").write_text("keep", encoding="utf-8")
+            buf_col = io.StringIO()
+            with redirect_stdout(buf_col):
+                code_col = riri_engine.main([
+                    "split", str(root), "--repo-mode", "--inject-doc-banner", "readme", "--yes",
+                ])
+            self.assertEqual(code_col, 3)
+            self.assertIn("collision_detected", buf_col.getvalue())
+
+    def test_sibling_allocation_is_used_for_doc_banner_decisions_and_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            _init_git_repo(root, {
+                "README.md": "# Readme\n",
+                "ai-code-slices/user.txt": "keep\n",
+                "app.py": "x = 1\n",
+            })
+            buf = io.StringIO()
+            with mock.patch.object(riri_engine.sys.stdin, "isatty", return_value=False), \
+                 mock.patch.object(riri_engine.sys.stdout, "isatty", return_value=False), \
+                 redirect_stdout(buf):
+                code = riri_engine.main([
+                    "split", str(root), "--repo-mode", "--on-collision", "sibling",
+                    "--inject-doc-banner", "readme",
+                ])
+            self.assertEqual(code, 3)
+            payload = next(
+                riri_gui.parse_repo_protocol_line(ln)[1]
+                for ln in buf.getvalue().splitlines()
+                if "RepoDecision:" in ln and riri_gui.parse_repo_protocol_line(ln)
+            )
+            self.assertEqual(payload["handoff_rel"], "ai-code-slices-2")
+
+            with redirect_stdout(io.StringIO()):
+                yes_code = riri_engine.main([
+                    "split", str(root), "--repo-mode", "--on-collision", "sibling",
+                    "--inject-doc-banner", "readme", "--yes",
+                ])
+            self.assertEqual(yes_code, 0)
+            self.assertTrue((root / "ai-code-slices-2" / "00_MAP.md").exists())
+            self.assertIn("ai-code-slices-2/00_MAP.md", (root / "README.md").read_text(encoding="utf-8"))
+
+    def test_doc_failure_unwinds_and_removes_stage_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            ledger_dir = Path(td) / "ledgers"
+            root.mkdir()
+            _init_git_repo(root, {"README.md": "# Readme\n", "AGENTS.md": "# Agents\n", "app.py": "x=1\n"})
+            scope = repo_scope.detect_repository_root(root).to_scope("ai-code-slices")
+            args = self._make_args(root, ledger_dir, inject_doc_banner="both")
+            plan = repo_inventory.build_repository_plan(scope, args, engine_module=riri_engine)
+            original_write = repo_doc_banner.atomic_write_doc_with_toctou_guard
+            calls = 0
+
+            def fail_second(*a: object, **kw: object) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("injected second document failure")
+                original_write(*a, **kw)
+
+            with mock.patch.object(repo_doc_banner, "atomic_write_doc_with_toctou_guard", side_effect=fail_second):
+                with self.assertRaises(repo_publish.PublishSafetyError) as ctx:
+                    repo_handoff.generate_repository_handoff(scope, plan, args, ledger_dir=ledger_dir)
+            self.assertEqual(ctx.exception.exit_code, 2)
+            self.assertEqual((root / "README.md").read_text(encoding="utf-8"), "# Readme\n")
+            self.assertFalse((root / "ai-code-slices").exists())
+            self.assertIsNone(repo_ledger.load_ledger_entry(root, "ai-code-slices", ledger_dir=ledger_dir))
+            self.assertEqual(list(root.glob(".riri-handoff-stage-*")), [])
+            self.assertEqual(list(ledger_dir.glob("stage-*.json")), [])
+
+    def test_profiles_and_gui_clean_plan_restore_in_place_formatting(self) -> None:
+        # Profile normalization & 6 · Default reset.
+        self.assertEqual(riri_profiles.DEFAULT_PROFILE["repo_inject_doc_banner"], "off")
+        norm_bad = riri_profiles.normalize_profile({"repo_inject_doc_banner": "invalid"}, 1)
+        self.assertEqual(norm_bad["repo_inject_doc_banner"], "off")
+        norm_ok = riri_profiles.normalize_profile({"repo_inject_doc_banner": "both"}, 1)
+        self.assertEqual(norm_ok["repo_inject_doc_banner"], "both")
+        preset = riri_profiles.make_default_preset(source="C:/repo", name="Project 1")
+        self.assertEqual(preset["repo_inject_doc_banner"], "off")
+
+        # CleanPlan restore_in_place protocol validation & formatting.
+        plan_obj = {
+            "schema_version": 1,
+            "mode": "repository_handoff",
+            "status": "ready",
+            "delete_mode": "recycle_bin",
+            "target_root": "C:/repo/ai-code-slices",
+            "will_remove_subfolder": False,
+            "targets": [],
+            "restore_in_place": [{"path": "README.md", "reason": "Strip Riri banner in-place"}],
+            "preserved": [],
+            "message": "Ready.",
+        }
+        line = "[00:00:00.000] [CLEAN] CleanPlan: " + json.dumps(plan_obj)
+        parsed = riri_gui.parse_clean_protocol_line(line)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["restore_in_place"][0]["path"], "README.md")
+        rendered = riri_gui.format_clean_confirmation_text(parsed)
+        self.assertIn("Restore (strip Riri banner in-place):", rendered)
+        self.assertIn("README.md", rendered)
+
+        # check_repo_doc_banners reminder no longer claims "Riri never modifies repo docs".
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            chk = riri_gui.check_repo_doc_banners(repo, "ai-code-slices")
+            self.assertIsNotNone(chk["reminder"])
+            self.assertNotIn("Riri never modifies repo docs", chk["reminder"])
+
+
+if __name__ == "__main__":
+    unittest.main()

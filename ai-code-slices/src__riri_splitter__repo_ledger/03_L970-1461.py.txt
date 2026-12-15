@@ -1,0 +1,492 @@
+def load_ledger_entry(
+    repository_root: PathLike,
+    handoff_rel: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Optional[dict[str, Any]]:
+    """Load and strictly validate the ledger entry for (repository_root, handoff_rel)."""
+    repo_key = canonical_repo_key(repository_root)
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    resolved_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    path = _ledger_file_path(resolved_dir, repo_key, norm_rel)
+    if not os.path.lexists(path):
+        return None
+    payload = _read_regular_no_follow(path, MAX_LEDGER_BYTES, reject_hardlinks=True)
+    raw_obj = _strict_json_loads(payload, label=f"Ledger {path.name}")
+    validated = validate_ledger_entry(raw_obj)
+    if validated["repo_key"] != repo_key:
+        raise LedgerSafetyError("Ledger entry repo_key does not match the target repository.")
+    expected_rel = validated["handoff_rel"]
+    if (expected_rel.casefold() if os.name == "nt" else expected_rel) != (
+        norm_rel.casefold() if os.name == "nt" else norm_rel
+    ):
+        raise LedgerSafetyError("Ledger entry handoff_rel does not match the requested handoff.")
+    return validated
+
+
+def save_ledger_entry(
+    repository_root: PathLike,
+    handoff_rel: str,
+    entry: Mapping[str, Any],
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Path:
+    """Atomically persist a validated v2 ledger entry using mkstemp + fsync + os.replace."""
+    repo_key = canonical_repo_key(repository_root)
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    resolved_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=True)
+    validated = validate_ledger_entry(entry)
+    if validated["repo_key"] != repo_key:
+        raise LedgerSafetyError("Refusing to write ledger entry with mismatched repo_key.")
+    serialized = json.dumps(validated, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded = serialized.encode("utf-8")
+    if len(encoded) > MAX_LEDGER_BYTES:
+        raise LedgerSafetyError("Ledger entry exceeds the 32 MiB safety limit.")
+
+    target = _ledger_file_path(resolved_dir, repo_key, norm_rel)
+    if os.path.lexists(target):
+        _assert_no_reparse_points(target, require_exists=True)
+        info = os.lstat(target)
+        if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+            raise LedgerSafetyError("Existing ledger file is a reparse point, hardlink, or non-regular file.")
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(resolved_dir),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _ensure_posix_mode(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        _ensure_posix_mode(target, 0o600)
+        return target
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def delete_ledger_entry(
+    repository_root: PathLike,
+    handoff_rel: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> bool:
+    """Delete the ledger JSON (and lockfile if safe) for (repository_root, handoff_rel)."""
+    repo_key = canonical_repo_key(repository_root)
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    resolved_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    target = _ledger_file_path(resolved_dir, repo_key, norm_rel)
+    if not os.path.lexists(target):
+        return False
+    _assert_no_reparse_points(target, require_exists=True)
+    info = os.lstat(target)
+    if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode):
+        raise LedgerSafetyError("Refusing to delete unsafe ledger entry.")
+    os.unlink(target)
+    return True
+
+
+def list_entries_for_repo(
+    repository_root: PathLike,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> list[dict[str, Any]]:
+    """Return all valid ledger entries matching repository_root."""
+    repo_key = canonical_repo_key(repository_root)
+    try:
+        resolved_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    except LedgerSafetyError:
+        return []
+    if not os.path.lexists(resolved_dir):
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        children = sorted(resolved_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for child in children:
+        if not child.name.endswith(".json") or child.name.startswith((".", "stage-")):
+            continue
+        try:
+            payload = _read_regular_no_follow(child, MAX_LEDGER_BYTES, reject_hardlinks=True)
+            obj = _strict_json_loads(payload, label=child.name)
+            if obj.get("repo_key") != repo_key:
+                continue
+            entries.append(validate_ledger_entry(obj))
+        except (LedgerError, OSError, ValueError):
+            continue
+    return entries
+
+
+def list_owned_paths_for_repo(
+    repository_root: PathLike,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> dict[str, set[str]]:
+    """Return all active and pending handoff dirs and root pointers owned for this repo."""
+    handoff_dirs: set[str] = set()
+    pointers: set[str] = set()
+    for entry in list_entries_for_repo(repository_root, ledger_dir=ledger_dir):
+        handoff_dirs.add(entry["handoff_rel"])
+        if entry.get("root_pointer"):
+            pointers.add(entry["root_pointer"]["rel_path"])
+        pending = entry.get("pending_publish")
+        if isinstance(pending, Mapping):
+            p_rel = pending.get("handoff_rel")
+            if isinstance(p_rel, str) and p_rel:
+                handoff_dirs.add(p_rel)
+            for ptr_key in ("root_pointer", "previous_root_pointer"):
+                ptr = pending.get(ptr_key)
+                if isinstance(ptr, Mapping) and isinstance(ptr.get("rel_path"), str):
+                    pointers.add(ptr["rel_path"])
+    return {"handoff_dirs": handoff_dirs, "pointers": pointers}
+
+
+def find_reusable_sibling_entry(
+    repository_root: PathLike,
+    requested_handoff_rel: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Optional[dict[str, Any]]:
+    """Find an existing ledger entry previously allocated for requested_handoff_rel."""
+    norm_req = normalize_handoff_rel(requested_handoff_rel)
+    req_key = norm_req.casefold() if os.name == "nt" else norm_req
+    matches = []
+    for entry in list_entries_for_repo(repository_root, ledger_dir=ledger_dir):
+        stored_req = entry.get("requested_handoff_rel", entry["handoff_rel"])
+        stored_key = stored_req.casefold() if os.name == "nt" else stored_req
+        if stored_key == req_key:
+            matches.append(entry)
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item["handoff_rel"])
+    return matches[0]
+
+
+def find_ledger_for_handoff_path(
+    handoff_root: PathLike,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Optional[tuple[Path, str, dict[str, Any]]]:
+    """Resolve (repository_root, handoff_rel, ledger_entry) for an arbitrary handoff path."""
+    candidate = Path(os.path.abspath(os.fspath(Path(handoff_root).expanduser())))
+    _assert_no_reparse_points(candidate.parent, require_exists=False)
+    if os.path.lexists(candidate):
+        _assert_no_reparse_points(candidate, require_exists=True)
+        resolved_handoff = Path(os.path.realpath(os.fspath(candidate)))
+    else:
+        resolved_parent = Path(os.path.realpath(os.fspath(candidate.parent)))
+        resolved_handoff = resolved_parent / candidate.name
+
+    current = resolved_handoff.parent
+    for _ in range(MAX_PARENT_WALK):
+        if current == resolved_handoff:
+            break
+        try:
+            rel = resolved_handoff.relative_to(current).as_posix()
+        except ValueError:
+            break
+        if os.path.isdir(current):
+            try:
+                entry = load_ledger_entry(current, rel, ledger_dir=ledger_dir)
+            except LedgerSafetyError:
+                entry = None
+            if entry is not None:
+                return current, rel, entry
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def inspect_handoff_against_ledger(
+    repository_root: PathLike,
+    handoff_rel: str,
+    entry: Mapping[str, Any],
+    *,
+    include_pointer: bool = True,
+    allow_pending_clean: bool = False,
+) -> LedgerInspection:
+    """Layer A fail-closed verification of on-disk handoff and pointer against ledger."""
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    try:
+        validated = validate_ledger_entry(entry)
+        repo_key = canonical_repo_key(repository_root)
+    except LedgerSafetyError as exc:
+        root_guess = Path(os.path.abspath(os.fspath(repository_root)))
+        return LedgerInspection("unowned_or_corrupt", root_guess / norm_rel, norm_rel, str(exc))
+
+    root = Path(os.path.realpath(os.fspath(repository_root)))
+    destination = root.joinpath(*norm_rel.split("/"))
+    if validated["repo_key"] != repo_key:
+        return LedgerInspection(
+            "unowned_or_corrupt",
+            destination,
+            norm_rel,
+            "Repository path does not match the ledger's recorded canonical repository identity (moved or copied repo).",
+        )
+
+    pending_clean = bool(allow_pending_clean and validated.get("pending_clean"))
+    pointer_rec = validated.get("root_pointer") if include_pointer else None
+    pointer_path: Optional[Path] = (root / pointer_rec["rel_path"]) if pointer_rec else None
+
+    try:
+        _assert_no_reparse_points(destination.parent, require_exists=False)
+    except LedgerSafetyError as exc:
+        return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc))
+
+    handoff_exists = os.path.lexists(destination)
+    pointer_exists = bool(pointer_path is not None and os.path.lexists(pointer_path))
+    has_doc_injections = bool(validated.get("doc_injections"))
+
+    if not handoff_exists and not pointer_exists:
+        if has_doc_injections:
+            if allow_pending_clean:
+                return LedgerInspection(
+                    "owned_clean",
+                    destination,
+                    norm_rel,
+                    "",
+                    (),
+                    remaining_handoff_exists=False,
+                    remaining_pointer_path=None,
+                    owned_artifacts=validated["owned_artifacts"],
+                )
+            doc_names = tuple(sorted(validated["doc_injections"]))
+            return LedgerInspection(
+                "modified_or_extra",
+                destination,
+                norm_rel,
+                f"Handoff directory is missing while injected doc banners remain ({', '.join(doc_names)}).",
+                doc_names,
+                remaining_handoff_exists=False,
+                remaining_pointer_path=None,
+                owned_artifacts=validated["owned_artifacts"],
+            )
+        return LedgerInspection("absent", destination, norm_rel, "Handoff and pointer are absent.")
+
+    offending: list[str] = []
+    expected_artifacts = validated["owned_artifacts"]
+    expected_dirs = set(validated["owned_dirs"])
+
+    if not handoff_exists:
+        if not pending_clean:
+            return LedgerInspection(
+                "modified_or_extra",
+                destination,
+                norm_rel,
+                f"Handoff directory is missing while root pointer '{pointer_rec['rel_path']}' still exists.",
+                (pointer_rec["rel_path"],),
+                remaining_handoff_exists=False,
+                remaining_pointer_path=pointer_path,
+                owned_artifacts=expected_artifacts,
+            )
+    else:
+        try:
+            _assert_no_reparse_points(destination, require_exists=True)
+            dest_info = os.lstat(destination)
+            if _is_reparse(destination, dest_info) or not stat.S_ISDIR(dest_info.st_mode):
+                return LedgerInspection(
+                    "unsafe_reparse_or_unreadable",
+                    destination,
+                    norm_rel,
+                    f"Handoff root '{norm_rel}' is a reparse point or non-directory.",
+                    (norm_rel,),
+                )
+        except LedgerSafetyError as exc:
+            return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc), (norm_rel,))
+        except OSError as exc:
+            return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc), (norm_rel,))
+
+        actual_files: dict[str, dict[str, Any]] = {}
+        actual_dirs: set[str] = set()
+
+        def walk_err(exc: OSError) -> None:
+            raise LedgerSafetyError(f"Unreadable directory in handoff: {exc.filename or exc}")
+
+        try:
+            for current, dirnames, filenames in os.walk(destination, topdown=True, onerror=walk_err, followlinks=False):
+                cur_path = Path(current)
+                for name in sorted(dirnames):
+                    child = cur_path / name
+                    info = os.lstat(child)
+                    if _is_reparse(child, info) or not stat.S_ISDIR(info.st_mode):
+                        return LedgerInspection(
+                            "unsafe_reparse_or_unreadable",
+                            destination,
+                            norm_rel,
+                            f"Handoff contains unsafe directory or reparse point: {child.relative_to(destination).as_posix()}",
+                            (f"{norm_rel}/{child.relative_to(destination).as_posix()}",),
+                        )
+                    actual_dirs.add(child.relative_to(destination).as_posix())
+                for name in sorted(filenames):
+                    child = cur_path / name
+                    info = os.lstat(child)
+                    rel = child.relative_to(destination).as_posix()
+                    if _is_reparse(child, info) or not stat.S_ISREG(info.st_mode):
+                        return LedgerInspection(
+                            "unsafe_reparse_or_unreadable",
+                            destination,
+                            norm_rel,
+                            f"Handoff contains symlink, reparse point, or special file (e.g. FIFO): {rel}",
+                            (f"{norm_rel}/{rel}",),
+                        )
+                    if getattr(info, "st_nlink", 1) > 1:
+                        return LedgerInspection(
+                            "unsafe_reparse_or_unreadable",
+                            destination,
+                            norm_rel,
+                            f"Handoff contains hardlinked file (st_nlink={info.st_nlink}): {rel}",
+                            (f"{norm_rel}/{rel}",),
+                        )
+                    digest, size = _hash_regular_no_follow(child)
+                    actual_files[rel] = {"sha256": digest, "byte_size": size}
+        except LedgerSafetyError as exc:
+            return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc))
+        except OSError as exc:
+            return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, f"Cannot inspect handoff: {exc}")
+
+        extra_files = sorted(set(actual_files) - set(expected_artifacts))
+        missing_files = sorted(set(expected_artifacts) - set(actual_files))
+        modified_files = sorted(
+            rel for rel in (set(actual_files) & set(expected_artifacts))
+            if actual_files[rel] != expected_artifacts[rel]
+        )
+        offending.extend(f"{norm_rel}/{rel}" for rel in extra_files)
+        offending.extend(f"{norm_rel}/{rel}" for rel in missing_files)
+        offending.extend(f"{norm_rel}/{rel}" for rel in modified_files)
+        if offending:
+            parts_msg: list[str] = []
+            if extra_files:
+                parts_msg.append("extra: " + ", ".join(extra_files[:5]))
+            if missing_files:
+                parts_msg.append("missing: " + ", ".join(missing_files[:5]))
+            if modified_files:
+                parts_msg.append("modified: " + ", ".join(modified_files[:5]))
+            return LedgerInspection(
+                "modified_or_extra",
+                destination,
+                norm_rel,
+                "Handoff files differ from local ledger (" + "; ".join(parts_msg) + ").",
+                tuple(offending),
+                remaining_handoff_exists=True,
+                remaining_pointer_path=pointer_path if pointer_exists else None,
+                owned_artifacts=expected_artifacts,
+            )
+
+        if actual_dirs != expected_dirs:
+            extra_dirs = sorted(actual_dirs - expected_dirs)
+            missing_dirs = sorted(expected_dirs - actual_dirs)
+            dir_offending = tuple(f"{norm_rel}/{d}" for d in extra_dirs + missing_dirs)
+            return LedgerInspection(
+                "modified_or_extra",
+                destination,
+                norm_rel,
+                f"Handoff directories differ from local ledger (extra={extra_dirs[:5]}, missing={missing_dirs[:5]}).",
+                dir_offending,
+                remaining_handoff_exists=True,
+                remaining_pointer_path=pointer_path if pointer_exists else None,
+                owned_artifacts=expected_artifacts,
+            )
+
+    # Validate root pointer if recorded in ledger.
+    if pointer_rec is not None:
+        ptr_rel = pointer_rec["rel_path"]
+        assert pointer_path is not None
+        if not pointer_exists:
+            if not pending_clean:
+                return LedgerInspection(
+                    "modified_or_extra",
+                    destination,
+                    norm_rel,
+                    f"Root pointer '{ptr_rel}' recorded in ledger is missing.",
+                    (ptr_rel,),
+                    remaining_handoff_exists=handoff_exists,
+                    remaining_pointer_path=None,
+                    owned_artifacts=expected_artifacts,
+                )
+        else:
+            try:
+                _assert_no_reparse_points(pointer_path, require_exists=True)
+                p_info = os.lstat(pointer_path)
+                if _is_reparse(pointer_path, p_info) or not stat.S_ISREG(p_info.st_mode):
+                    return LedgerInspection(
+                        "unsafe_reparse_or_unreadable",
+                        destination,
+                        norm_rel,
+                        f"Root pointer '{ptr_rel}' is a symlink, reparse point, or non-regular file.",
+                        (ptr_rel,),
+                    )
+                if getattr(p_info, "st_nlink", 1) > 1:
+                    return LedgerInspection(
+                        "unsafe_reparse_or_unreadable",
+                        destination,
+                        norm_rel,
+                        f"Root pointer '{ptr_rel}' is hardlinked (st_nlink={p_info.st_nlink}).",
+                        (ptr_rel,),
+                    )
+                p_hash, p_size = _hash_regular_no_follow(pointer_path)
+                if p_hash != pointer_rec["sha256"] or p_size != pointer_rec["byte_size"]:
+                    return LedgerInspection(
+                        "modified_or_extra",
+                        destination,
+                        norm_rel,
+                        f"Root pointer '{ptr_rel}' was modified after generation.",
+                        (ptr_rel,),
+                        remaining_handoff_exists=handoff_exists,
+                        remaining_pointer_path=pointer_path,
+                        owned_artifacts=expected_artifacts,
+                    )
+            except LedgerSafetyError as exc:
+                return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc), (ptr_rel,))
+            except OSError as exc:
+                return LedgerInspection("unsafe_reparse_or_unreadable", destination, norm_rel, str(exc), (ptr_rel,))
+
+    return LedgerInspection(
+        "owned_clean",
+        destination,
+        norm_rel,
+        "",
+        (),
+        remaining_handoff_exists=handoff_exists,
+        remaining_pointer_path=pointer_path if pointer_exists else None,
+        owned_artifacts=expected_artifacts,
+    )
+
+
+__all__ = [
+    "LedgerError",
+    "LedgerInspection",
+    "LedgerLockError",
+    "LedgerSafetyError",
+    "MAX_LEDGER_BYTES",
+    "SCHEMA_VERSION",
+    "backup_filename_for",
+    "canonical_repo_key",
+    "delete_doc_backup",
+    "delete_ledger_entry",
+    "find_ledger_for_handoff_path",
+    "find_reusable_sibling_entry",
+    "inspect_handoff_against_ledger",
+    "ledger_file_path",
+    "ledger_lock",
+    "list_entries_for_repo",
+    "list_owned_paths_for_repo",
+    "load_ledger_entry",
+    "normalize_handoff_rel",
+    "resolve_backup_dir",
+    "resolve_ledger_dir",
+    "save_ledger_entry",
+    "validate_ledger_entry",
+    "validate_safe_relpath",
+    "write_doc_backup",
+]

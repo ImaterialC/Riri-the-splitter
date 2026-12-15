@@ -1,0 +1,440 @@
+def _check_path_for_swap(root: Path, destination: Path, handoff_rel: str) -> None:
+    _assert_no_reparse_points(root, require_exists=True)
+    _assert_no_reparse_points(destination.parent)
+    resolved = resolve_handoff_root(root, handoff_rel)
+    if resolved != destination:
+        raise PublishSafetyError("handoff_root changed while preparing publication.")
+    collision = find_case_insensitive_collision(root, handoff_rel)
+    if collision is not None and collision != destination:
+        raise PublishSafetyError(f"Case-insensitive destination collision: {collision}")
+
+
+def publish_handoff(
+    scope: Any,
+    run_id: str,
+    build_stage: Callable[[Path, str], Any],
+    *,
+    source_snapshots: Sequence[HashSnapshot | StatSnapshot] = (),
+    lock_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+) -> PublishResult:
+    """Build, validate, and atomically promote an owned stage under one lock.
+
+    The callback receives (stage_dir, run_id) and must write the owned files and
+    handoff-manifest.json. write_handoff_manifest() is provided for this purpose.
+    """
+    _validate_run_id(run_id)
+    if not callable(build_stage):
+        raise TypeError("build_stage must be callable.")
+    root, destination, handoff_rel = _root_and_destination(scope)
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        root_info = os.lstat(root)
+        if _is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
+            raise PublishSafetyError("repository_root changed or became unsafe.")
+        orphan_state = _inspect_orphans_unlocked(scope, root, destination)
+        if orphan_state.status == "orphans_pending_recovery":
+            raise OrphansPendingRecovery()
+        if orphan_state.status == "modified_or_extra":
+            raise PublishSafetyError("The live handoff has modifications requiring review.", 3)
+        if orphan_state.status != "clean":
+            raise PublishSafetyError(
+                orphan_state.message or f"The existing handoff is not safely owned: {orphan_state.status}",
+                2,
+            )
+        initial = inspect_handoff_destination(_make_scope(root, destination, scope))
+        if initial.status == "modified_or_extra":
+            raise PublishSafetyError("The existing handoff has modified or extra files; explicit review is required.", 3)
+        if initial.status not in {"absent", "owned_clean"}:
+            raise PublishSafetyError(f"The existing handoff is not safely owned: {initial.status} ({initial.message})")
+
+        stage_dir = root / f"{_STAGE_PREFIX}{run_id}"
+        prev_dir = root / f"{_PREV_PREFIX}{run_id}"
+        if os.path.lexists(stage_dir) or os.path.lexists(prev_dir):
+            raise PublishSafetyError("Run-specific stage or previous-generation path already exists.")
+        created_parents: list[Path] = []
+        stage_created = False
+        preserve_stage = False
+        try:
+            os.mkdir(stage_dir)
+            stage_created = True
+            _write_new_file(stage_dir / HANDOFF_MARKER_FILENAME, _provisional_marker(run_id))
+            build_stage(stage_dir, run_id)
+            if not os.path.lexists(stage_dir / HANDOFF_MANIFEST_FILENAME):
+                raise PublishSafetyError("build_stage did not write handoff-manifest.json.")
+            _finalize_stage(stage_dir, run_id)
+
+            _revalidate_snapshots(tuple(source_snapshots))
+            _check_path_for_swap(root, destination, handoff_rel)
+            _assert_no_reparse_points(stage_dir, require_exists=True)
+            stage_info = os.lstat(stage_dir)
+            if _is_reparse(stage_dir, stage_info) or not stat.S_ISDIR(stage_info.st_mode):
+                raise PublishSafetyError("Staging directory changed into an unsafe object.")
+            parent = destination.parent
+            if os.path.lexists(parent):
+                _assert_no_reparse_points(parent, require_exists=True)
+                parent_info = os.lstat(parent)
+                if _is_reparse(parent, parent_info) or not stat.S_ISDIR(parent_info.st_mode):
+                    raise PublishSafetyError("Handoff parent is not a safe directory.")
+            else:
+                parent_rel = Path(handoff_rel).parent.as_posix()
+                created_parents = _ensure_nested_parents(root, "" if parent_rel == "." else parent_rel)
+                parent_info = os.lstat(parent)
+            if stage_info.st_dev != parent_info.st_dev:
+                raise PublishSafetyError("Staging directory and handoff parent are not on the same volume.")
+            if os.path.lexists(prev_dir):
+                raise PublishSafetyError("Previous-generation path already exists.")
+
+            # Step 7a: rename existing handoff to its direct-child backup.
+            if os.path.lexists(destination):
+                _assert_no_reparse_points(destination, require_exists=True)
+                current_info = os.lstat(destination)
+                if _is_reparse(destination, current_info) or not stat.S_ISDIR(current_info.st_mode):
+                    raise PublishSafetyError("handoff_root became a reparse point or non-directory.")
+                try:
+                    _retry_operation(lambda: os.rename(destination, prev_dir))
+                except OSError as exc:
+                    _remove_owned_tree(stage_dir, verify_clean=True)
+                    stage_created = False
+                    _unwind_created_parents(created_parents)
+                    raise PublishSwapError(f"Could not move the previous handoff aside: {exc}", rolled_back=True, stage_dir=stage_dir) from exc
+
+            # Step 7b: explicitly assert absence; POSIX rename may replace an empty dir.
+            if os.path.lexists(destination):
+                preserve_stage = os.path.lexists(prev_dir)
+                raise PublishSwapError(
+                    "Destination appeared before stage promotion; refusing to overwrite it.",
+                    rolled_back=not preserve_stage,
+                    prev_dir=prev_dir if preserve_stage else None,
+                    stage_dir=stage_dir,
+                )
+            try:
+                _retry_operation(lambda: os.rename(stage_dir, destination))
+                stage_created = False
+            except (OSError, PublishSafetyError) as exc:
+                if os.path.lexists(prev_dir):
+                    try:
+                        if os.path.lexists(destination):
+                            raise OSError(errno.EEXIST, "destination appeared before rollback")
+                        _retry_operation(lambda: os.rename(prev_dir, destination))
+                        _remove_owned_tree(stage_dir, verify_clean=True)
+                        stage_created = False
+                        _unwind_created_parents(created_parents)
+                    except (OSError, PublishSafetyError) as rollback_exc:
+                        preserve_stage = True
+                        raise PublishSwapError(
+                            f"Stage promotion failed ({exc}); rollback also failed ({rollback_exc}).",
+                            rolled_back=False,
+                            prev_dir=prev_dir if os.path.lexists(prev_dir) else None,
+                            stage_dir=stage_dir,
+                        ) from rollback_exc
+                    if isinstance(exc, PublishSafetyError):
+                        raise
+                    raise PublishSwapError(
+                        f"Stage promotion failed; previous handoff was restored: {exc}",
+                        rolled_back=True,
+                        stage_dir=stage_dir,
+                    ) from exc
+                if isinstance(exc, PublishSafetyError):
+                    raise
+                _remove_owned_tree(stage_dir, verify_clean=True)
+                stage_created = False
+                _unwind_created_parents(created_parents)
+                raise PublishSwapError(
+                    f"Stage promotion failed with no previous handoff to restore: {exc}",
+                    rolled_back=True,
+                    stage_dir=stage_dir,
+                ) from exc
+
+            warnings: list[str] = []
+            leftover: Optional[Path] = None
+            if os.path.lexists(prev_dir):
+                previous = _inspect_folder(prev_dir)
+                if previous.status != "owned_clean":
+                    warnings.append("Previous handoff changed during build; backup preserved")
+                    leftover = prev_dir
+                else:
+                    try:
+                        _remove_owned_tree(prev_dir, verify_clean=True)
+                    except PublishError:
+                        warnings.append("Previous handoff could not be safely deleted; backup preserved")
+                        leftover = prev_dir
+            return PublishResult(destination, run_id, tuple(warnings), leftover, 0)
+        except BaseException:
+            if stage_created and not preserve_stage and os.path.lexists(stage_dir):
+                try:
+                    stage_state = _inspect_folder(stage_dir, allow_provisional_stage=True)
+                    if stage_state.status in {"owned_partial_stage", "owned_clean"}:
+                        _remove_owned_tree(stage_dir, verify_clean=(stage_state.status == "owned_clean"))
+                except (OSError, PublishError):
+                    pass
+            if not preserve_stage:
+                _unwind_created_parents(created_parents)
+            raise
+
+
+def _check_v2_dir_collision(root: Path, rel: str) -> bool:
+    """Return True if rel (or a Windows case-variant) exists on disk."""
+    if find_case_insensitive_collision(root, rel) is not None:
+        return True
+    target = root.joinpath(*rel.split("/"))
+    return os.path.lexists(target)
+
+
+def _check_v2_pointer_collision(root: Path, rel: str) -> bool:
+    if find_case_insensitive_collision(root, rel) is not None:
+        return True
+    return os.path.lexists(root / rel)
+
+
+def _is_v2_full_integrity_dir(path: Path) -> tuple[bool, Optional[HandoffInspection]]:
+    """Return (is_v2_full_integrity, inspection) if path carries a v2.0 marker+manifest."""
+    if not os.path.isdir(path) or _is_reparse(path):
+        return False, None
+    marker_path = path / HANDOFF_MARKER_FILENAME
+    manifest_path = path / HANDOFF_MANIFEST_FILENAME
+    if not (os.path.lexists(marker_path) and os.path.lexists(manifest_path)):
+        return False, None
+    try:
+        raw = _read_raw_bounded(manifest_path, MAX_HANDOFF_MANIFEST_BYTES)
+        manifest = _json_object(raw, "Handoff manifest")
+    except (OSError, PublishError):
+        return False, None
+    if manifest.get("schema_version") == 2 and manifest.get("layout_version") in {2, 3, 4}:
+        return True, _inspect_folder(path)
+    return False, None
+
+
+@dataclass(frozen=True)
+class ResolvedV2Target:
+    requested_handoff_rel: str
+    allocated_handoff_rel: str
+    allocated_pointer_rel: Optional[str]
+    existing_entry: Optional[dict[str, Any]]
+    needs_dir_alloc: bool
+    needs_ptr_alloc: bool
+
+
+def resolve_v2_target(
+    repository_root: Path,
+    requested_handoff_rel: str,
+    *,
+    emit_root_pointer: bool = True,
+    on_collision: str = "fail",
+    full_integrity: bool = False,
+    ledger_dir: Optional[Path] = None,
+) -> ResolvedV2Target:
+    """Resolve destination handoff and pointer paths with collision safety & ledger reuse."""
+    try:
+        root, norm_req, req_path = validate_handoff_parent_and_syntax(repository_root, requested_handoff_rel)
+    except Exception as exc:
+        raise PublishSafetyError(f"Repository Mode rejected unsafe scope: {exc}", 2) from exc
+
+    if on_collision not in {"fail", "sibling"}:
+        raise PublishSafetyError(f"Unsupported --on-collision policy: {on_collision!r}", 2)
+
+    existing = repo_ledger.load_ledger_entry(root, norm_req, ledger_dir=ledger_dir)
+    if existing is not None:
+        if existing.get("pending_publish") is not None:
+            raise OrphansPendingRecovery("Interrupted v2 handoff publication requires recovery (--recover-orphans).")
+        inspection = repo_ledger.inspect_handoff_against_ledger(root, norm_req, existing, include_pointer=True)
+        if inspection.status == "modified_or_extra":
+            raise PublishSafetyError(inspection.message or "Existing handoff has modified or extra files.", 3)
+        if inspection.status not in {"owned_clean", "absent"}:
+            raise PublishSafetyError(inspection.message or "Existing handoff is not safely owned.", 2)
+        ptr_rel: Optional[str] = None
+        needs_ptr_alloc = False
+        if emit_root_pointer:
+            prev_ptr_rec = existing.get("root_pointer")
+            prev_ptr_rel = prev_ptr_rec.get("rel_path") if isinstance(prev_ptr_rec, Mapping) else None
+            is_v2_1_ptr = isinstance(prev_ptr_rel, str) and (
+                prev_ptr_rel == ROOT_POINTER_FILENAME
+                or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", prev_ptr_rel) is not None
+            )
+            if is_v2_1_ptr:
+                ptr_rel = prev_ptr_rel
+            else:
+                if _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                    if on_collision == "fail":
+                        raise PublishCollisionError(
+                            f"Collision detected at '{ROOT_POINTER_FILENAME}'. Remove it, pass --no-root-pointer, or use --on-collision=sibling.",
+                            colliding_paths=(ROOT_POINTER_FILENAME,),
+                            handoff_rel=norm_req,
+                        )
+                    ptr_rel = _pick_free_pointer_slot(root)
+                    needs_ptr_alloc = True
+                else:
+                    ptr_rel = ROOT_POINTER_FILENAME
+        return ResolvedV2Target(norm_req, norm_req, ptr_rel, existing, False, needs_ptr_alloc)
+
+    if on_collision == "sibling":
+        reusable = repo_ledger.find_reusable_sibling_entry(root, norm_req, ledger_dir=ledger_dir)
+        if reusable is not None:
+            if reusable.get("pending_publish") is not None:
+                raise OrphansPendingRecovery("Interrupted v2 handoff publication requires recovery (--recover-orphans).")
+            reused_rel = reusable["handoff_rel"]
+            inspection = repo_ledger.inspect_handoff_against_ledger(root, reused_rel, reusable, include_pointer=True)
+            if inspection.status == "modified_or_extra":
+                raise PublishSafetyError(inspection.message or "Existing sibling handoff has modified or extra files.", 3)
+            if inspection.status not in {"owned_clean", "absent"}:
+                raise PublishSafetyError(inspection.message or "Existing sibling handoff is not safely owned.", 2)
+            ptr_rel = None
+            needs_ptr_alloc = False
+            if emit_root_pointer:
+                prev_ptr_rec = reusable.get("root_pointer")
+                prev_ptr_rel = prev_ptr_rec.get("rel_path") if isinstance(prev_ptr_rec, Mapping) else None
+                is_v2_1_ptr = isinstance(prev_ptr_rel, str) and (
+                    prev_ptr_rel == ROOT_POINTER_FILENAME
+                    or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", prev_ptr_rel) is not None
+                )
+                if is_v2_1_ptr:
+                    ptr_rel = prev_ptr_rel
+                elif _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                    ptr_rel = _pick_free_pointer_slot(root)
+                    needs_ptr_alloc = True
+                else:
+                    ptr_rel = ROOT_POINTER_FILENAME
+            return ResolvedV2Target(norm_req, reused_rel, ptr_rel, reusable, False, needs_ptr_alloc)
+
+    # Check if Full Integrity handoff (or corrupt Full Integrity marker) exists on disk without local ledger.
+    if full_integrity and find_case_insensitive_collision(root, norm_req) is None and os.path.lexists(req_path):
+        has_fi_files = (
+            os.path.isdir(req_path)
+            and not _is_reparse(req_path)
+            and (
+                os.path.lexists(req_path / HANDOFF_MARKER_FILENAME)
+                or os.path.lexists(req_path / HANDOFF_MANIFEST_FILENAME)
+            )
+        )
+        if has_fi_files:
+            fi_insp = _inspect_folder(req_path)
+            if fi_insp.status == "modified_or_extra":
+                raise PublishSafetyError(fi_insp.message or "Existing handoff has modified or extra files.", 3)
+            if fi_insp.status in {"unowned_or_corrupt", "unsafe_reparse_or_unreadable"}:
+                raise PublishSafetyError(fi_insp.message or "Existing Full Integrity handoff is corrupt or unowned.", 2)
+            if fi_insp.status == "owned_clean":
+                ptr_rel = None
+                needs_ptr_alloc = False
+                if emit_root_pointer:
+                    if _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME):
+                        if on_collision == "fail":
+                            raise PublishCollisionError(
+                                f"Collision detected at '{ROOT_POINTER_FILENAME}'. Remove it, pass --no-root-pointer, or use --on-collision=sibling.",
+                                colliding_paths=(ROOT_POINTER_FILENAME,),
+                                handoff_rel=norm_req,
+                            )
+                        ptr_rel = _pick_free_pointer_slot(root)
+                        needs_ptr_alloc = True
+                    else:
+                        ptr_rel = ROOT_POINTER_FILENAME
+                return ResolvedV2Target(norm_req, norm_req, ptr_rel, None, False, needs_ptr_alloc)
+
+    dir_collides = _check_v2_dir_collision(root, norm_req)
+    ptr_collides = emit_root_pointer and _check_v2_pointer_collision(root, ROOT_POINTER_FILENAME)
+    if dir_collides or ptr_collides:
+        colliding: list[str] = []
+        if dir_collides:
+            case_hit = find_case_insensitive_collision(root, norm_req)
+            colliding.append(case_hit.relative_to(root).as_posix() if case_hit is not None else norm_req)
+        if ptr_collides:
+            case_hit = find_case_insensitive_collision(root, ROOT_POINTER_FILENAME)
+            colliding.append(case_hit.name if case_hit is not None else ROOT_POINTER_FILENAME)
+        if on_collision == "fail":
+            joined = ", ".join(f"'{p}'" for p in colliding)
+            raise PublishCollisionError(
+                f"Collision with existing unowned path(s) {joined}. "
+                "Use --repo-handoff-dir to pick a different folder, remove the conflicting file(s) manually, "
+                "or pass --on-collision=sibling.",
+                colliding_paths=tuple(colliding),
+                handoff_rel=norm_req,
+            )
+        alloc_rel = _pick_free_handoff_slot(root, norm_req) if dir_collides else norm_req
+        alloc_ptr: Optional[str] = None
+        if emit_root_pointer:
+            alloc_ptr = _pick_free_pointer_slot(root) if ptr_collides else ROOT_POINTER_FILENAME
+        return ResolvedV2Target(norm_req, alloc_rel, alloc_ptr, None, dir_collides, bool(emit_root_pointer and ptr_collides))
+
+    return ResolvedV2Target(
+        norm_req,
+        norm_req,
+        ROOT_POINTER_FILENAME if emit_root_pointer else None,
+        None,
+        False,
+        False,
+    )
+
+
+def _pick_free_handoff_slot(root: Path, base_rel: str) -> str:
+    for slot in range(2, 10):
+        candidate = f"{base_rel}-{slot}"
+        if not _check_v2_dir_collision(root, candidate):
+            return candidate
+    raise PublishSafetyError(
+        f"All sibling handoff slots '{base_rel}-2'..'9' are occupied; remove unused directories or choose --repo-handoff-dir.",
+        3,
+    )
+
+
+def _pick_free_pointer_slot(root: Path) -> str:
+    for slot in range(2, 10):
+        candidate = f"AI_CODE_SLICES_{slot}.md"
+        if not _check_v2_pointer_collision(root, candidate):
+            return candidate
+    raise PublishSafetyError(
+        "All sibling pointer slots 'AI_CODE_SLICES_2.md'..'9.md' are occupied; remove unused files or pass --no-root-pointer.",
+        3,
+    )
+
+
+def _atomic_reserve_sibling_dir(root: Path, base_rel: str, initial_rel: str) -> tuple[str, Path]:
+    """Reserve a free sibling handoff directory atomically via os.mkdir(exist_ok=False)."""
+    candidates = [initial_rel] + [
+        f"{base_rel}-{slot}" for slot in range(2, 10) if f"{base_rel}-{slot}" != initial_rel
+    ]
+    for rel in candidates:
+        if find_case_insensitive_collision(root, rel) is not None:
+            continue
+        target = root.joinpath(*rel.split("/"))
+        parent_rel = Path(rel).parent.as_posix()
+        if parent_rel not in {"", "."}:
+            _ensure_nested_parents(root, parent_rel)
+        try:
+            os.mkdir(target)
+            return rel, target
+        except FileExistsError:
+            continue
+    raise PublishSafetyError(
+        f"All sibling handoff slots '{base_rel}-2'..'9' are occupied.",
+        3,
+    )
+
+
+def _atomic_reserve_sibling_pointer(root: Path, initial_rel: str) -> tuple[str, Path]:
+    """Reserve a free sibling root pointer atomically via os.open(O_CREAT|O_EXCL)."""
+    candidates = [initial_rel] + [
+        f"AI_CODE_SLICES_{slot}.md" for slot in range(2, 10) if f"AI_CODE_SLICES_{slot}.md" != initial_rel
+    ]
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for rel in candidates:
+        if find_case_insensitive_collision(root, rel) is not None:
+            continue
+        target = root / rel
+        try:
+            fd = os.open(os.fspath(target), flags, 0o600)
+            os.close(fd)
+            return rel, target
+        except FileExistsError:
+            continue
+    raise PublishSafetyError(
+        "All sibling root pointer slots 'AI_CODE_SLICES_2.md'..'9.md' are occupied.",
+        3,
+    )
+
+
+def _remove_unverified_stage_tree(path: Path) -> None:
+    """Safely remove a Riri-created stage/prev directory (AI-Only or Full Integrity)."""
+    if not os.path.lexists(path):
+        return
+    _assert_no_reparse_points(path, require_exists=True)
+    _remove_owned_tree(path, verify_clean=False)
+
+

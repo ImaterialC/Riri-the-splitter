@@ -1,0 +1,496 @@
+from __future__ import annotations
+
+import codecs
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.parse
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from riri_splitter import engine, repo_handoff, repo_ledger, repo_publish, repo_scope
+
+
+class RepositoryHandoffTestSupport(unittest.TestCase):
+    @staticmethod
+    def _git_env() -> dict[str, str]:
+        # The host runner may inject partial GIT_CONFIG_* variables for its
+        # own authentication. Keep them out of temporary test repositories.
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.upper().startswith("GIT_")
+        }
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    @staticmethod
+    def _run(*args: object) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = engine.main([str(arg) for arg in args])
+        return code, output.getvalue()
+
+    @staticmethod
+    def _make_repo(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".git").mkdir()
+        return root
+
+    @staticmethod
+    def _commit_git_files(root: Path, paths: tuple[str, ...]) -> str:
+        git_env = RepositoryHandoffTestSupport._git_env()
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+        )
+        for key, value in (
+            ("user.name", "Riri Gate 5 Tests"),
+            ("user.email", "riri-gate5-tests@example.invalid"),
+        ):
+            subprocess.run(
+                ["git", "config", key, value],
+                cwd=root,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=git_env,
+            )
+        subprocess.run(
+            ["git", "add", "--", *paths],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+        )
+        subprocess.run(
+            ["git", "commit", "-qm", "Gate 5 tracked fixture"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+        )
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=git_env,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    def _generate(
+        self,
+        root: Path,
+        *,
+        extra_args: tuple[str, ...] = (),
+        full_integrity: bool = True,
+    ) -> tuple[int, str, Path]:
+        args = ["split", root, "--repo-mode", "--include-untracked"]
+        if full_integrity:
+            args.append("--full-integrity")
+        code, output = self._run(*args, *extra_args)
+        return code, output, root / "ai-code-slices"
+
+    @staticmethod
+    def _load_manifest(handoff: Path) -> dict:
+        return json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+
+
+class RepositoryHandoffHashTests(RepositoryHandoffTestSupport):
+    def test_repo_index_uses_lf_sha_fallback_and_marks_single_symbol_over_budget(self) -> None:
+        lf_sha = "a" * 64
+        raw_sha = "b" * 64
+        manifest = {
+            "source_relative_path": "src/large.py",
+            "source_bytes": 200,
+            "source_lines": 10,
+            "parser": "python_ast",
+            "parse_status": "ok",
+            "source_sha256": raw_sha,
+            "source_sha256_lf": lf_sha,
+            "lf_hash_applicable": True,
+            "git_head_short": "1234567",
+            "config": {"max_bytes": 100, "max_tokens": 40},
+            "symbols": [{
+                "name": "large_function", "qualified_name": "large_function", "kind": "function",
+                "start_line": 1, "end_line": 10, "is_nested": False,
+            }],
+            "parts": [{
+                "number": 1, "filename": "P01.py", "start_line": 1, "end_line": 10,
+                "raw_bytes": 200, "est_tokens": 50, "enclosing_scope": "module",
+            }],
+        }
+        index = engine.render_v2_2_source_index(manifest)
+        self.assertIn(f"sha256-lf:{lf_sha[:12]}", index.splitlines()[0])
+        self.assertIn("(over budget: single symbol)", index)
+
+        manifest["lf_hash_applicable"] = False
+        fallback = engine.render_v2_2_source_index(manifest)
+        self.assertIn(f"sha256-lf:{raw_sha[:12]}", fallback.splitlines()[0])
+
+    def test_dual_hash_normalizes_only_crlf_across_fd_chunk_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "boundary.bin"
+            payload = b"A" * 65535 + b"\r\nB\rC\nD\r\nE\r"
+            path.write_bytes(payload)
+            raw, lf, size, applicable = repo_handoff.hash_source_dual(path)
+            expected_lf = b"A" * 65535 + b"\nB\rC\nD\nE\r"
+            self.assertEqual(size, len(payload))
+            self.assertTrue(applicable)
+            self.assertEqual(raw, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(lf, hashlib.sha256(expected_lf).hexdigest())
+            self.assertEqual(raw, repo_publish.hash_source_raw(path)[0])
+
+    def test_dual_hash_preserves_unsafe_path_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "source.py"
+            path.write_text("value = 1\\n", encoding="utf-8")
+            with mock.patch.object(
+                repo_publish,
+                "_assert_no_reparse_points",
+                side_effect=repo_publish.PublishSafetyError("simulated reparse path"),
+            ):
+                with self.assertRaises(repo_publish.PublishSafetyError):
+                    repo_handoff.hash_source_dual(path)
+
+    def test_utf16_and_utf32_are_not_lf_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cases = (
+                ("utf16le.txt", b"\xff\xfe" + "A\r\nB".encode("utf-16-le"), "auto"),
+                ("utf16be.txt", b"\xfe\xff" + "A\r\nB".encode("utf-16-be"), "auto"),
+                ("utf32le.txt", b"\xff\xfe\x00\x00" + "A\r\nB".encode("utf-32-le"), "auto"),
+                ("utf32be.txt", b"\x00\x00\xfe\xff" + "A\r\nB".encode("utf-32-be"), "auto"),
+                ("explicit16.txt", "A\r\nB".encode("utf-16-le"), "utf-16-le"),
+                ("explicit32.txt", "A\r\nB".encode("utf-32-be"), "utf-32-be"),
+            )
+            for name, payload, encoding in cases:
+                with self.subTest(name=name):
+                    path = base / name
+                    path.write_bytes(payload)
+                    raw, lf, size, applicable = repo_handoff.hash_source_dual(path, encoding=encoding)
+                    self.assertEqual(raw, hashlib.sha256(payload).hexdigest())
+                    self.assertEqual(lf, raw)
+                    self.assertEqual(size, len(payload))
+                    self.assertFalse(applicable)
+                    self.assertEqual(raw, repo_publish.hash_source_raw(path)[0])
+
+    def test_git_head_detached_loose_packed_worktree_and_unavailable_without_subprocess(self) -> None:
+        detached_sha = "a" * 40
+        branch_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+
+            detached = self._make_repo(base / "detached")
+            (detached / ".git" / "HEAD").write_text(detached_sha + "\n", encoding="ascii")
+            detached_scope = SimpleNamespace(repository_root=detached, is_git_repo=True)
+
+            loose = self._make_repo(base / "loose")
+            (loose / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+            loose_ref = loose / ".git" / "refs" / "heads"
+            loose_ref.mkdir(parents=True)
+            (loose_ref / "main").write_text(branch_sha + "\n", encoding="ascii")
+            loose_scope = SimpleNamespace(repository_root=loose, is_git_repo=True)
+
+            packed = self._make_repo(base / "packed")
+            (packed / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+            (packed / ".git" / "packed-refs").write_text(
+                "# pack-refs with: peeled fully-peeled\n" + branch_sha + " refs/heads/main\n",
+                encoding="ascii",
+            )
+            packed_scope = SimpleNamespace(repository_root=packed, is_git_repo=True)
+
+            common = base / "common"
+            common_git = common / ".git"
+            worktree_git = common_git / "worktrees" / "wt"
+            (worktree_git).mkdir(parents=True)
+            (worktree_git / "commondir").write_text("../..\n", encoding="ascii")
+            (worktree_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+            common_ref = common_git / "refs" / "heads"
+            common_ref.mkdir(parents=True)
+            (common_ref / "main").write_text(branch_sha + "\n", encoding="ascii")
+            worktree = base / "worktree"
+            worktree.mkdir()
+            (worktree / ".git").write_text("gitdir: " + str(worktree_git) + "\n", encoding="utf-8")
+            worktree_scope = SimpleNamespace(repository_root=worktree, is_git_repo=True)
+
+            missing = self._make_repo(base / "missing")
+            missing_scope = SimpleNamespace(repository_root=missing, is_git_repo=True)
+            manual_scope = SimpleNamespace(repository_root=base, is_git_repo=False)
+
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("Git subprocess must not run")):
+                self.assertEqual(repo_handoff._read_git_head(detached_scope), (detached_sha, "detached", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(loose_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(packed_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(worktree_scope), (branch_sha, "refs/heads/main", "resolved"))
+                self.assertEqual(repo_handoff._read_git_head(missing_scope), (None, None, "unavailable"))
+                self.assertEqual(repo_handoff._read_git_head(manual_scope), (None, None, "unavailable"))
+
+
+class RepositoryHandoffEnvelopeTests(RepositoryHandoffTestSupport):
+    def test_real_cli_creates_flat_native_compact_packs_and_join_reconstructs(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git executable is unavailable.")
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            root = self._make_repo(parent / "repo")
+            (root / "src").mkdir()
+            small_bytes = b"value = 1\n"
+            large_bytes = "".join(
+                f"def function_{index:03d}():\n"
+                f"    value = {index}\n"
+                "    return value\n\n"
+                for index in range(120)
+            ).encode("utf-8")
+            (root / "src" / "small.py").write_bytes(small_bytes)
+            (root / "src" / "large.py").write_bytes(large_bytes)
+            expected_head = self._commit_git_files(
+                root, ("src/small.py", "src/large.py")
+            )
+            untracked_bytes = b"uncommitted = True\n"
+            (root / "src" / "untracked.py").write_bytes(untracked_bytes)
+
+            split_args = (
+                "--threshold-lines", "2",
+                "--threshold-bytes", "64",
+                "--max-lines", "12",
+                "--max-bytes", "65536",
+                "--max-tokens", "10000",
+            )
+            code, output = self._run("split", root, "--repo-mode", "--full-integrity", *split_args)
+            handoff = root / "ai-code-slices"
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            self.assertEqual(manifest["mode"], "repository_handoff")
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["layout_version"], 4)
+            self.assertEqual(manifest["git_head_sha"], expected_head)
+            self.assertEqual(manifest["git_head_short"], expected_head[:7])
+            self.assertEqual(manifest["git_head_status"], "resolved")
+            self.assertEqual(manifest["ignore_evaluation_mode"], "git_cli")
+            self.assertTrue(manifest["inventory_complete"])
+            records = {item["canonical_path"]: item for item in manifest["files"]}
+            small = records["src/small.py"]
+            large = records["src/large.py"]
+            self.assertNotIn("src/untracked.py", records)
+            exclusions = json.loads((handoff / "exclusions.json").read_text(encoding="utf-8"))
+            exclusion_reasons = {
+                item.get("path"): item["reason"]
+                for item in exclusions["exclusions"]
+                if item.get("path")
+            }
+            self.assertEqual(exclusion_reasons["src/untracked.py"], "untracked_not_opted_in")
+            self.assertFalse(small["split"])
+            self.assertEqual(small["tracking_status"], "tracked")
+            self.assertIsNotNone(small["source_sha256_raw"])
+            self.assertTrue(large["split"])
+            self.assertEqual(large["tracking_status"], "tracked")
+            self.assertEqual(
+                large["source_sha256_raw"],
+                repo_publish.hash_source_raw(root / "src" / "large.py")[0],
+            )
+            self.assertEqual(large["folder_id"], 1)
+            self.assertEqual(large["pack_rel_path"], "src__large")
+            self.assertEqual(large["index_rel_path"], "src__large/index.md")
+            self.assertEqual(len(large["parts"]), large["part_count"])
+            self.assertGreater(large["part_count"], 1)
+
+            self.assertFalse((handoff / "packs").exists())
+            pack_dirs = sorted(item for item in handoff.iterdir() if item.is_dir())
+            self.assertEqual([item.name for item in pack_dirs], ["src__large"])
+            pack_dir = pack_dirs[0]
+            pack_manifest = engine.load_part_manifest(pack_dir)
+            self.assertEqual(pack_manifest["index_format"], 3)
+            self.assertEqual(pack_manifest["layout_version"], 4)
+            self.assertFalse(pack_manifest["extended_output"])
+            self.assertEqual(pack_manifest["source_sha256"], large["source_sha256_raw"])
+            self.assertEqual(pack_manifest["source_relative_path"], "src/large.py")
+            self.assertTrue((pack_dir / "index.md").is_file())
+            self.assertFalse((pack_dir / "s.md").exists())
+            self.assertFalse((pack_dir / "i.md").exists())
+            self.assertTrue((pack_dir / "1_MANIFEST.json").is_file())
+            self.assertFalse((pack_dir / ".ai-code-splitter-root.json").exists())
+            self.assertFalse((handoff / ".ai-code-splitter-root.json").exists())
+            self.assertFalse(any(handoff.glob("0_INDEX_*.md")))
+            for part in large["parts"]:
+                self.assertGreaterEqual(part["start_byte"], 0)
+                self.assertGreater(part["end_byte"], part["start_byte"])
+                self.assertGreaterEqual(part["start_line"], 1)
+                self.assertGreaterEqual(part["end_line"], part["start_line"])
+                self.assertEqual(part["rel_path"], f"{large['pack_rel_path']}/{part['filename']}")
+            ranges = [(part["start_byte"], part["end_byte"]) for part in large["parts"]]
+            self.assertEqual(ranges[0][0], 0)
+            self.assertEqual(ranges[-1][1], len(large_bytes))
+            for left, right in zip(ranges, ranges[1:]):
+                self.assertEqual(left[1], right[0])
+
+            code, verify_output = self._run("verify", handoff)
+            self.assertEqual(code, 0, verify_output)
+
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            hrefs = re.findall(r"\[index\.md\]\(([^)]+)\)", map_text)
+            self.assertEqual(len(hrefs), 1)
+            for href in hrefs:
+                with self.subTest(href=href):
+                    self.assertNotIn("&#95;", href)
+                    resolved = (handoff / urllib.parse.unquote(href)).resolve()
+                    resolved.relative_to(handoff.resolve())
+                    self.assertTrue(resolved.is_file(), href)
+
+            output_path = parent / "joined-large.py"
+            code, join_output = self._run("join", pack_dir, "--output", output_path)
+            self.assertEqual(code, 0, join_output)
+            self.assertEqual(output_path.read_bytes(), large_bytes)
+
+            for artifact in sorted(path for path in handoff.rglob("*") if path.is_file()):
+                content = artifact.read_bytes()
+                self.assertNotIn(str(root).encode("utf-8"), content, artifact.relative_to(handoff))
+                temp_parent = str(root.parent).encode("utf-8")
+                self.assertNotIn(temp_parent, content, artifact.relative_to(handoff))
+                username = os.environ.get("USERNAME") or os.environ.get("USER") or os.environ.get("LOGNAME")
+                if username and len(username) >= 3:
+                    self.assertNotIn(username.encode("utf-8"), content, artifact.relative_to(handoff))
+                hostname = socket.gethostname()
+                if hostname and len(hostname) >= 3:
+                    self.assertNotIn(hostname.encode("utf-8"), content, artifact.relative_to(handoff))
+                self.assertNotRegex(content.decode("latin-1"), r"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
+                self.assertNotRegex(content.decode("latin-1"), r"(?<!\S)(?:\\\\|//)[^\\/\s]+[\\/]")
+
+            root_entries = [item.name for item in root.iterdir()]
+            self.assertFalse(any(name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for name in root_entries))
+            self.assertFalse(any(".riri-staging" in path.parts for path in handoff.rglob("*")))
+            self.assertNotIn(".riri-handoff-locks", root_entries)
+
+            code, clean_output = self._run("clean", handoff, "--yes")
+            self.assertEqual(code, 0, clean_output)
+            code, include_output = self._run(
+                "split", root, "--repo-mode", "--full-integrity", "--include-untracked", *split_args,
+            )
+            self.assertEqual(code, 0, include_output)
+            included_manifest = self._load_manifest(handoff)
+            included_records = {
+                item["canonical_path"]: item
+                for item in included_manifest["files"]
+            }
+            self.assertEqual(
+                included_records["src/untracked.py"]["tracking_status"],
+                "untracked",
+            )
+
+    def test_host_identity_scrubbing_preserves_prose_and_only_redacts_path_segments(self) -> None:
+        with mock.patch.dict(os.environ, {"USER": "in", "USERNAME": "in"}, clear=False):
+            self.assertEqual(
+                repo_handoff._scrub_host_text("src/main.py user guide developer login"),
+                "src/main.py user guide developer login",
+            )
+            scrubbed = repo_handoff._scrub_host_text("Cannot open /home/in/private/file.txt")
+            self.assertIn("<local-path>", scrubbed)
+            self.assertNotIn("/home/in/", scrubbed)
+
+    def test_threshold_fit_file_maps_and_only_over_budget_file_is_packed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            mapped_source = root / "within-budget.py"
+            mapped_source.write_text(
+                "".join(f"value_{index:04d} = {index}\n" for index in range(350)),
+                encoding="utf-8",
+            )
+            split_source = root / "over-budget.py"
+            split_source.write_text(
+                "".join(
+                    f"def function_{index:04d}():\n    return {index}\n"
+                    for index in range(450)
+                ),
+                encoding="utf-8",
+            )
+
+            code, output, handoff = self._generate(
+                root,
+                extra_args=(
+                    "--threshold-lines", "300",
+                    "--threshold-bytes", str(1024 * 1024),
+                    "--max-lines", "600",
+                    "--max-bytes", str(64 * 1024),
+                    "--max-tokens", "9000",
+                ),
+            )
+
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            records = {
+                item["canonical_path"]: item
+                for item in manifest["files"]
+            }
+            self.assertFalse(records["within-budget.py"]["split"])
+            self.assertTrue(records["over-budget.py"]["split"])
+            self.assertTrue((handoff / records["over-budget.py"]["pack_rel_path"]).is_dir())
+            self.assertEqual(
+                len([item for item in handoff.iterdir() if item.is_dir()]),
+                1,
+            )
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+
+    def test_kept_native_split_result_downgrades_to_mapped_and_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "large.py"
+            source.write_text(
+                "".join(
+                    f"def function_{index:04d}():\n    return {index}\n"
+                    for index in range(80)
+                ),
+                encoding="utf-8",
+            )
+
+            def keep_with_empty_pack_dir(*args, **kwargs):
+                part_dir = Path(kwargs["part_dir_override"])
+                part_dir.mkdir()
+                return {
+                    "status": "kept",
+                    "reason": "Fits configured part budgets; source remains whole.",
+                }
+
+            with mock.patch.object(engine, "split_one", side_effect=keep_with_empty_pack_dir):
+                code, output, handoff = self._generate(
+                    root,
+                    extra_args=(
+                        "--threshold-lines", "2",
+                        "--threshold-bytes", "32",
+                        "--max-lines", "12",
+                    ),
+                )
+
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            record = next(
+                item for item in manifest["files"]
+                if item["canonical_path"] == "large.py"
+            )
+            self.assertFalse(record["split"])
+            self.assertIsNotNone(record["source_sha256_raw"])
+            self.assertIsNotNone(record["source_sha256_lf"])
+            self.assertTrue(record["lf_hash_applicable"])
+            self.assertFalse(any(item.is_dir() for item in handoff.iterdir()))
+
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+

@@ -1,0 +1,446 @@
+class CapabilityReducerAndLifecycleTests(unittest.TestCase):
+    def test_capability_reducer_ownership_and_blocker_axes(self) -> None:
+        root = Path("/tmp/repo")
+        # Absent -> Install
+        absent = ci.Repository(root, "owner/repo", "main", (), ci.Caller("absent", None))
+        c_absent = compute_ci_capabilities(absent)
+        self.assertEqual(c_absent["primary_action"], "install")
+        self.assertTrue(c_absent["primary_enabled"])
+        self.assertFalse(c_absent["uninstall_enabled"])
+
+        # Legacy -> Migrate
+        legacy = ci.Repository(root, "owner/repo", "main", (), ci.Caller("legacy_riri_standalone", b""))
+        c_legacy = compute_ci_capabilities(legacy)
+        self.assertEqual(c_legacy["primary_action"], "migrate")
+        self.assertTrue(c_legacy["primary_enabled"])
+
+        # Active -> Update disabled when synced, Pause enabled
+        active_caller = ci.Caller("riri_canonical_active", b"", settings=ci.CISettings(), branch="main", pin=ci.DEFAULT_WORKFLOW_PIN_SHA)
+        active = ci.Repository(root, "owner/repo", "main", (), active_caller)
+        c_active = compute_ci_capabilities(active, unsaved_edits=False)
+        self.assertEqual(c_active["primary_action"], "update")
+        self.assertFalse(c_active["primary_enabled"])
+        self.assertTrue(c_active["secondary_trigger_enabled"])
+        self.assertEqual(c_active["secondary_trigger_label"], "Pause Auto-Sync")
+        self.assertTrue(c_active["uninstall_enabled"])
+
+        # Paused -> Update-while-paused enabled on edits, Resume enabled when synced
+        paused_caller = ci.Caller("riri_canonical_paused", b"", settings=ci.CISettings(), branch="main", pin=ci.DEFAULT_WORKFLOW_PIN_SHA)
+        paused = ci.Repository(root, "owner/repo", "main", (), paused_caller)
+        c_paused_edit = compute_ci_capabilities(paused, unsaved_edits=True)
+        self.assertEqual(c_paused_edit["primary_label"], "Update Workflow (.yml)")
+        self.assertTrue(c_paused_edit["primary_enabled"])
+        self.assertEqual(c_paused_edit["secondary_trigger_label"], "Resume Auto-Sync")
+        self.assertFalse(c_paused_edit["secondary_trigger_enabled"])
+        c_paused_synced = compute_ci_capabilities(paused, unsaved_edits=False)
+        self.assertTrue(c_paused_synced["secondary_trigger_enabled"])
+
+        # Custom/unowned -> all writes disabled
+        custom = ci.Repository(root, "owner/repo", "main", (), ci.Caller("custom_unowned", b"", reason="extra job"))
+        c_custom = compute_ci_capabilities(custom)
+        self.assertFalse(c_custom["primary_enabled"])
+        self.assertFalse(c_custom["secondary_trigger_enabled"])
+        self.assertFalse(c_custom["uninstall_enabled"])
+
+        # Duplicate publisher -> all writes & uninstall disabled
+        dups = replace(active, duplicates=("other.yml",))
+        c_dups = compute_ci_capabilities(dups, unsaved_edits=True)
+        self.assertFalse(c_dups["primary_enabled"])
+        self.assertFalse(c_dups["uninstall_enabled"])
+
+        # Non-GitHub origin -> writes disabled, CLI copy enabled
+        non_gh = replace(absent, slug="")
+        c_nongh = compute_ci_capabilities(non_gh)
+        self.assertFalse(c_nongh["primary_enabled"])
+        self.assertTrue(c_nongh["can_copy_cli"])
+
+        # Blocking ai-code-slices -> install disabled, clean legacy enabled
+        with_slices = replace(absent, legacy=(("ai-code-slices", "untracked"),))
+        c_slices = compute_ci_capabilities(with_slices)
+        self.assertFalse(c_slices["primary_enabled"])
+        self.assertTrue(c_slices["clean_legacy_enabled"])
+
+        # Unacknowledged secret warnings -> blocks write until acked; stale obligation also blocks.
+        c_sec_unacked = compute_ci_capabilities(absent, secret_warning_count=2, secret_acked=False)
+        self.assertFalse(c_sec_unacked["primary_enabled"])
+        c_sec_acked = compute_ci_capabilities(absent, secret_warning_count=2, secret_acked=True)
+        self.assertTrue(c_sec_acked["primary_enabled"])
+        c_sec_stale = compute_ci_capabilities(absent, secret_warning_count=0, secret_acked=False, stale_previously_warned=True)
+        self.assertFalse(c_sec_stale["primary_enabled"])
+
+        # Uninstall mirror gating pure reducer covers all permutations headlessly.
+        self.assertEqual(UninstallPlanSheet.classify_mirror_state(None)["remove_state"], "disabled")
+        self.assertEqual(UninstallPlanSheet.classify_mirror_state(("ai-slices",))["remove_state"], "disabled")
+        self.assertEqual(UninstallPlanSheet.classify_mirror_state(("pr4-ai-slices",))["remove_state"], "disabled")
+        self.assertEqual(UninstallPlanSheet.classify_mirror_state(())["remove_state"], "normal")
+        self.assertEqual(UninstallPlanSheet.classify_mirror_state((), refreshing=True)["remove_state"], "disabled")
+
+    def test_stale_ci_generation_and_incomplete_preview_handling(self) -> None:
+        root = Path("/tmp/repo")
+        repo_old = ci.Repository(root, "owner/old", "main", (), ci.Caller("absent", None))
+        dash = SimpleNamespace(
+            _closing=False,
+            _ci_generation=5,
+            _ci_repo=None,
+            _ci_recent_repos=(),
+            messages=queue.Queue(),
+            history=SimpleNamespace(read_new=lambda limit=500: []),
+            log_drawer=None,
+            _history_error_reported=False,
+            _hydrate_ci_from_repo=mock.Mock(),
+            status=_FakeVar(""),
+        )
+        # Stale generation 4 must be ignored.
+        dash.messages.put(("ci_inspect_done", (4, repo_old, ("/tmp/repo",))))
+        RiriDashboard._drain_pending_messages(dash)
+        self.assertIsNone(dash._ci_repo)
+        dash._hydrate_ci_from_repo.assert_not_called()
+
+        # Incomplete CI preview marks preview incomplete and does not bind ack.
+        dash2 = SimpleNamespace(
+            _ci_repo=ci.Repository(root, "owner/repo", "main", (), ci.Caller("absent", None)),
+            _ci_generation=2,
+            _ci_settings_from_ui=lambda: ci.CISettings(),
+            _ci_settings_key=RiriDashboard._ci_settings_key,
+            _ci_preview_binding=("stale",),
+            ci_preview_metrics={k: _FakeVar("") for k in ("selected", "split", "parts", "tokens")},
+            ci_preview_box=SimpleNamespace(configure=mock.Mock(), grid=mock.Mock()),
+            ci_preview_note=_FakeVar(""),
+            ci_notice=SimpleNamespace(set=mock.Mock()),
+            ci_secret_frame=SimpleNamespace(grid=mock.Mock(), grid_remove=mock.Mock()),
+            ci_secret_label=SimpleNamespace(configure=mock.Mock()),
+            ci_secret_ack=_FakeVar(True),
+            _ci_secret_warnings=[],
+            _ci_secret_ack_binding=("stale",),
+            status=_FakeVar(""),
+            _refresh_ci_capabilities=mock.Mock(),
+            _invalidate_ci_preview_and_secret_ack=lambda: None,
+        )
+        key = RiriDashboard._ci_settings_key(ci.CISettings())
+        with mock.patch.object(riri_gui.threading, "Thread"):
+            RiriDashboard._show_ci_preview(
+                dash2,
+                {"selected_file_count": 2, "split_file_count": 1, "projected_parts": 3, "inventory_complete": False, "truncation_reasons": ["max_depth"]},
+                key,
+            )
+        self.assertIsNone(dash2._ci_preview_binding)
+        self.assertEqual(dash2.ci_preview_metrics["tokens"].get(), "Unavailable")
+        dash2.ci_notice.set.assert_called_once()
+
+
+class RealTkPersistenceAndLayoutTests(unittest.TestCase):
+    def _launch_with_temp_appdata(self) -> tuple[tempfile.TemporaryDirectory[str], tk.Tk, RiriDashboard, Path]:
+        root = _try_tk_root(self)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        appdata = Path(td.name)
+        patcher = mock.patch.object(riri_profiles, "config_path", return_value=appdata / "RiriSplitter" / "profiles.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        dashboard = RiriDashboard(root, startup_message="Riri greets Quria...")
+        self.addCleanup(dashboard._destroy_window)
+        _pump_dashboard_startup(root, dashboard)
+        return td, root, dashboard, appdata / "RiriSplitter" / "profiles.json"
+
+    def test_ci_only_session_performs_zero_profile_writes_and_preserves_missing_or_existing(self) -> None:
+        # Case 1: Missing profiles.json remains missing (and no .lock) after CI-only session
+        # across install, update, pause, resume, uninstall, refresh, and cancel lifecycles.
+        _td1, root1, dash1, store1 = self._launch_with_temp_appdata()
+        self.assertFalse(store1.exists())
+        dash1._switch_workspace("ci")
+        with tempfile.TemporaryDirectory() as repo_td:
+            repo_root = Path(repo_td).resolve(strict=True)
+            for action_name, ownership, paused in (
+                ("install", "absent", False),
+                ("update", "riri_canonical_active", False),
+                ("pause", "riri_canonical_active", False),
+                ("resume", "riri_canonical_paused", True),
+            ):
+                raw_wf = None if ownership == "absent" else ci.render_workflow(
+                    ci.Caller("absent", None), "install", "main",
+                )
+                if paused and raw_wf is not None:
+                    raw_wf = ci.render_workflow(ci.parse_workflow(raw_wf), "pause", "main")
+                caller = ci.parse_workflow(raw_wf)
+                repo_obj = ci.Repository(repo_root, "owner/repo", "main", (), caller)
+                dash1._ci_generation += 1
+                dash1._ci_repo = repo_obj
+                dash1._hydrate_ci_from_repo(repo_obj)
+                plan = ci.WorkflowPlan(
+                    root=repo_root,
+                    action=action_name,
+                    workflow=ci.Change(repo_root / ci.WORKFLOW_PATH, raw_wf, raw_wf or b"name: x\n"),
+                    slug="owner/repo",
+                    sync="clean",
+                )
+                with mock.patch.object(ci, "apply_plan"), \
+                        mock.patch.object(ci, "inspect_repository", return_value=repo_obj):
+                    dash1._apply_reviewed_ci_plan(dash1._ci_generation, plan)
+                    for _ in range(30):
+                        root1.update()
+                        dash1._drain_pending_messages()
+                        if not dash1._ci_mutation_active and not dash1.busy:
+                            break
+            # Exercise cancel and uninstall sheet cancel in CI workspace.
+            dash1._cancel_active_operation()
+            fake_sheet = SimpleNamespace(_closed=False)
+            with mock.patch.object(riri_gui, "UninstallPlanSheet", return_value=fake_sheet), \
+                    mock.patch.object(root1, "wait_window"):
+                dash1._ci_uninstall()
+            dash1.ci_doc_banner.set("off")
+            dash1.ci_max_bytes.set("50000")
+            dash1._on_close()
+        self.assertFalse(store1.exists())
+        self.assertFalse(store1.with_suffix(".json.lock").exists())
+
+        # Case 2: Existing profiles.json is byte-identical with unchanged st_mtime_ns.
+        root2 = _try_tk_root(self)
+        td2 = tempfile.TemporaryDirectory()
+        self.addCleanup(td2.cleanup)
+        store2 = Path(td2.name) / "RiriSplitter" / "profiles.json"
+        store2.parent.mkdir(parents=True)
+        raw_payload = {
+            "store_version": 1,
+            "active_profile": 0,
+            "profiles": [
+                {
+                    "name": "LegacyRepo",
+                    "source": "D:/work/repo",
+                    "max_lines": 600,
+                    "repo_mode": True,
+                    "repo_use_root": True,
+                    "repo_handoff_dir": "  riri-ai-handoff  ",
+                    "repo_unknown_nested": {"a": [1, 2]},
+                },
+            ],
+        }
+        raw_bytes = (json.dumps(raw_payload, indent=2) + "\n").encode("utf-8")
+        store2.write_bytes(raw_bytes)
+        mtime_before = store2.stat().st_mtime_ns
+        with mock.patch.object(riri_profiles, "config_path", return_value=store2):
+            dash2 = RiriDashboard(root2)
+            self.addCleanup(dash2._destroy_window)
+            _pump_dashboard_startup(root2, dash2)
+            # Legacy repo_mode: true triggers one-time non-modal notice without modal.
+            self.assertIn("legacy Repository Mode", dash2.local_notice._text.get())
+            dash2._switch_workspace("ci")
+            dash2.ci_doc_banner.set("readme")
+            dash2._on_close()
+        self.assertEqual(store2.read_bytes(), raw_bytes)
+        self.assertEqual(store2.stat().st_mtime_ns, mtime_before)
+        self.assertFalse(store2.with_suffix(".json.lock").exists())
+
+    def test_local_save_reset_switch_close_preserve_raw_legacy_repo_and_dirty_policy(self) -> None:
+        root = _try_tk_root(self)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        store_path = Path(td.name) / "RiriSplitter" / "profiles.json"
+        store_path.parent.mkdir(parents=True)
+        slot0 = {
+            "name": "Work",
+            "max_lines": 600,
+            "repo_mode": "legacy-str",
+            "repo_handoff_dir": "  ai-audit  ",
+            "repo_custom": {"nested": True},
+        }
+        store_path.write_text(json.dumps({"store_version": 1, "active_profile": 0, "profiles": [slot0]}), encoding="utf-8")
+        with mock.patch.object(riri_profiles, "config_path", return_value=store_path):
+            dash = RiriDashboard(root)
+            self.addCleanup(dash._destroy_window)
+            _pump_dashboard_startup(root, dash)
+            self.assertFalse(dash.local_profile_dirty)
+
+            # Edit Local Split -> Reset to Defaults -> switch away: must discard reset and keep original 600.
+            dash.max_lines.set("888")
+            self.assertTrue(dash.local_profile_dirty)
+            dash._apply_default_preset()
+            self.assertTrue(dash.default_preset_active)
+            self.assertFalse(dash.local_profile_dirty)
+            dash._switch_profile(1)
+            self.assertEqual(dash.profiles[0]["max_lines"], 600)
+
+            # Switch back -> Reset to Defaults -> explicit Save: saves defaults AND keeps raw legacy repo_*.
+            dash._switch_profile(0)
+            dash._apply_default_preset()
+            dash.max_lines.set("777")
+            dash._save_profile()
+            self.assertFalse(dash.default_preset_active)
+            self.assertFalse(dash.local_profile_dirty)
+            saved = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["profiles"][0]["max_lines"], 777)
+            self.assertEqual(saved["profiles"][0]["repo_mode"], "legacy-str")
+            self.assertEqual(saved["profiles"][0]["repo_handoff_dir"], "  ai-audit  ")
+            self.assertEqual(saved["profiles"][0]["repo_custom"], {"nested": True})
+            self.assertFalse(any(k.startswith("ci_") for k in saved["profiles"][0]))
+
+            # Failed save must NOT clear local_profile_dirty.
+            dash.max_lines.set("999")
+            self.assertTrue(dash.local_profile_dirty)
+            with mock.patch.object(riri_gui, "save_store", side_effect=OSError("disk full")):
+                dash._save_profile()
+            self.assertTrue(dash.local_profile_dirty)
+
+            # Reset to Defaults -> close without Save: must NOT overwrite 777 on disk.
+            dash._apply_default_preset()
+            dash._on_close()
+            after_close = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_close["profiles"][0]["max_lines"], 777)
+
+    def test_real_tk_layout_sanity_and_log_drawer_and_no_routine_modals(self) -> None:
+        _td, root, dash, _store = self._launch_with_temp_appdata()
+        # Local Split height sanity at default & minsize
+        min_w, min_h = root.minsize()
+        self.assertLessEqual(root.winfo_reqheight(), min_h)
+        self.assertIsNot(dash.local_actions_bar, dash.ci_actions_bar)
+
+        # LogDrawer starts collapsed, tracks unread count, clears on open.
+        self.assertFalse(dash.log_drawer._expanded)
+        dash.log_drawer.append_records([("10:00:00", "INFO", "first"), ("10:00:01", "INFO", "second")])
+        self.assertGreaterEqual(dash.log_drawer._unread, 2)
+        self.assertIn("unread", dash.log_drawer._toggle_var.get())
+        dash.log_drawer.set_expanded(True)
+        self.assertEqual(dash.log_drawer._unread, 0)
+        self.assertEqual(dash.log_drawer._toggle_var.get(), "Hide Log")
+
+        # Switch to GitHub CI Mirror and expand Slice Budgets -> reqheight <= minsize.
+        dash._switch_workspace("ci")
+        dash._toggle_ci_budgets()
+        root.geometry(f"{min_w}x{root.minsize()[1]}")
+        root.update_idletasks()
+        dash.ci_util_bar.relayout()
+        dash.ci_actions_bar.relayout()
+        root.update()
+        self.assertLessEqual(root.winfo_reqheight(), root.minsize()[1])
+        for bar in (dash.ci_util_bar, dash.ci_actions_bar):
+            bar_w = max(bar.winfo_width(), min_w)
+            for child in bar._items:
+                self.assertLessEqual(child.winfo_x() + child.winfo_width(), bar_w)
+
+        # Routine validation error uses InlineNotice, NOT messagebox.
+        with mock.patch.object(riri_gui, "messagebox") as dialogs:
+            dash._switch_workspace("local")
+            dash.source.set("")
+            dash._estimate()
+            dash._split()
+        dialogs.showerror.assert_not_called()
+        dialogs.showwarning.assert_not_called()
+        self.assertTrue(dash.local_notice._text.get())
+        dash._on_close()
+
+    def test_ci_yaml_exact_bytes_comma_rules_and_secret_invalidation_in_gui(self) -> None:
+        _td, root, dash, _store = self._launch_with_temp_appdata()
+        dash._switch_workspace("ci")
+        raw = (
+            ci.render_workflow(ci.Caller("absent", None), "install", "main", ci.CISettings(max_bytes=50000))
+            .replace(b'ignore_patterns: |-\n        docs\n        backups', b'ignore_patterns: "docs,tests"')
+            .replace(ci.DEFAULT_WORKFLOW_PIN_SHA.encode(), b"b" * 40)
+            .replace(b"# v4.0.74", b"# v4.0.99")
+        )
+        caller = ci.parse_workflow(raw)
+        repo = ci.Repository(Path(tempfile.gettempdir()), "owner/repo", "main", (), caller)
+        dash._ci_repo = repo
+        dash._hydrate_ci_from_repo(repo)
+        self.assertEqual(dash.ci_max_bytes.get(), "50000")
+        self.assertEqual(dash.ci_sync_badge.get(), "Synced with .yml")
+        # Loaded legacy comma pattern survives unrelated budget edit.
+        dash.ci_max_lines.set("700")
+        parsed = dash._ci_settings_from_ui()
+        self.assertEqual(parsed.ignore_patterns, ("docs,tests",))
+        self.assertEqual(parsed.max_bytes, 50000)
+        # New comma edit is rejected per contract.
+        dash.ci_ignore_widget.delete("1.0", "end")
+        dash.ci_ignore_widget.insert("1.0", "a,b")
+        with self.assertRaises(ci.WorkflowError):
+            dash._ci_settings_from_ui()
+
+        # Secret acknowledgement invalidates when config changes.
+        dash.ci_ignore_widget.delete("1.0", "end")
+        dash.ci_ignore_widget.insert("1.0", "docs\nbackups")
+        dash._ci_preview_binding = (1, str(repo.root), dash._ci_settings_key(ci.CISettings()))
+        dash._ci_secret_warnings = [{"canonical_path": ".env.sample", "line": 1, "pattern_name": "key"}]
+        dash.ci_secret_ack.set(True)
+        dash._ci_secret_ack_toggled()
+        self.assertTrue(dash._is_ci_secret_acked())
+        dash.ci_doc_banner.set("off")
+        self.assertFalse(dash.ci_secret_ack.get())
+        self.assertFalse(dash._is_ci_secret_acked())
+        dash._on_close()
+
+
+class DestructiveSafetyGuiTests(unittest.TestCase):
+    def test_plan_sheet_decline_performs_zero_writes_and_stale_refuses(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root_dir = Path(folder).resolve(strict=True)
+            repo = ci.Repository(root_dir, "owner/repo", "main", (), ci.Caller("absent", None))
+            with mock.patch.object(ci, "_legacy", return_value=()), \
+                    mock.patch.object(ci, "_ignore_checks", return_value=()):
+                plan = ci.plan_workflow(repo, "install")
+            dash = SimpleNamespace(
+                _closing=False,
+                _ci_generation=3,
+                root=SimpleNamespace(wait_window=lambda _w: None),
+                status=_FakeVar(""),
+                ci_notice=SimpleNamespace(set=mock.Mock()),
+                _apply_reviewed_ci_plan=mock.Mock(),
+            )
+            fake_sheet = SimpleNamespace(approved=False, plan=plan)
+            with mock.patch.object(riri_gui, "PlanSheet", return_value=fake_sheet):
+                RiriDashboard._present_plan_sheet(dash, 3, plan, repo)
+            dash._apply_reviewed_ci_plan.assert_not_called()
+            self.assertFalse((root_dir / ci.WORKFLOW_PATH).exists())
+
+            # Approved sheet with stale generation refuses apply.
+            fake_sheet.approved = True
+            with mock.patch.object(riri_gui, "PlanSheet", return_value=fake_sheet):
+                dash._ci_generation = 4
+                RiriDashboard._present_plan_sheet(dash, 3, plan, repo)
+            dash._apply_reviewed_ci_plan.assert_not_called()
+
+    def test_legacy_clean_always_enforces_recycle_bin_and_tracked_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo_root = Path(folder)
+            repo = ci.Repository(
+                repo_root, "owner/repo", "main", (), ci.Caller("absent", None),
+                legacy=(("ai-code-slices", "tracked"),),
+            )
+            dash = SimpleNamespace(
+                busy=False,
+                _closing=False,
+                _ci_mutation_active=False,
+                _ci_repo=repo,
+                _ci_generation=9,
+                root=SimpleNamespace(wait_window=lambda _w: None),
+                ci_repo_path=_FakeVar(str(repo_root)),
+                clean_to_recycle_bin=_FakeVar(False),  # Local Split permanent must NOT leak to CI legacy clean!
+                pending_clean=None,
+                ci_notice=SimpleNamespace(set=mock.Mock()),
+                _log=mock.Mock(),
+                _run_engine=mock.Mock(),
+            )
+            RiriDashboard._ci_clean_legacy(dash)
+            args = dash._run_engine.call_args.args[0]
+            self.assertIn("--recycle-bin", args)
+            self.assertNotIn("--permanent-delete", args)
+            self.assertIn("--recycle-bin", dash.pending_clean["clean_args"])
+            self.assertTrue(dash.pending_clean["tracked_warning"])
+
+            # Confirmation dialog includes tracked Git warning and exact targets.
+            plan = {
+                "schema_version": 1,
+                "mode": "repository_handoff",
+                "status": "ready",
+                "delete_mode": "recycle_bin",
+                "target_root": str(repo_root / "ai-code-slices"),
+                "will_remove_subfolder": True,
+                "targets": ["ai-code-slices/"],
+                "preserved": [],
+                "message": "Ready.",
+            }
+            dash.status = _FakeVar("")
+            dash._log = mock.Mock()
+            fake_clean_sheet = SimpleNamespace(approved=False)
+            with mock.patch.object(riri_gui, "CleanPlanSheet", return_value=fake_clean_sheet) as sheet_cls:
+                RiriDashboard._show_clean_preview(dash, "ci_legacy_clean_preview", 0, plan)
+            sheet_cls.assert_called_once()
+            self.assertTrue(sheet_cls.call_args.kwargs["tracked_warning"])
+

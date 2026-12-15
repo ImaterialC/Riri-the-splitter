@@ -1,0 +1,467 @@
+def _repo_mode_preflight(args: argparse.Namespace) -> Optional[int]:
+    """Run the read-only inventory preflight and, unless dry-run, publish Gate 5."""
+    repo_mode = getattr(args, "repo_mode", False) is True
+    repo_only_flags = (
+        ("--repo-handoff-dir", getattr(args, "repo_handoff_dir", None) is not None),
+        ("--include-untracked", getattr(args, "include_untracked", False) is True),
+        ("--no-gitignore", getattr(args, "no_gitignore", False) is True),
+        ("--no-pack-manifest", getattr(args, "no_pack_manifest", False) is True),
+        ("--full-integrity", getattr(args, "full_integrity", False) is True),
+        ("--no-root-pointer", getattr(args, "no_root_pointer", False) is True),
+        ("--map-hashes", getattr(args, "map_hashes", False) is True),
+        ("--on-collision", getattr(args, "on_collision", None) is not None),
+        ("--use-repo-root", getattr(args, "use_repo_root", False) is True),
+        ("--manual-repo-root", getattr(args, "manual_repo_root", False) is True),
+        ("--confirm-broad-run", getattr(args, "confirm_broad_run", False) is True),
+        ("--recover-orphans", getattr(args, "recover_orphans", False) is True),
+        ("--inject-doc-banner", getattr(args, "inject_doc_banner", None) is not None),
+        ("--yes", getattr(args, "yes", False) is True),
+    )
+
+    if not repo_mode:
+        supplied = [name for name, enabled in repo_only_flags if enabled]
+        if supplied:
+            _emit(
+                "Repository-only option(s) require --repo-mode: " + ", ".join(supplied),
+                "ERROR",
+            )
+            return 2
+        return None
+
+    if (
+        getattr(args, "no_gitignore", False) is True
+        and getattr(args, "include_untracked", False) is not True
+    ):
+        _emit(
+            "--no-gitignore requires --include-untracked; files excluded by .gitignore "
+            "are untracked in Git and require explicit --include-untracked opt-in.",
+            "ERROR",
+        )
+        return 2
+
+    incompatible = (
+        ("--create-gitignore", getattr(args, "create_gitignore", False)),
+        ("--output", getattr(args, "output", None) is not None),
+        ("--force", getattr(args, "force", False)),
+        ("--purge-existing", getattr(args, "purge_existing", False)),
+        ("--confirm-existing", getattr(args, "confirm_existing", False)),
+        ("--check-integrity", getattr(args, "check_integrity", False)),
+    )
+    rejected = [name for name, enabled in incompatible if enabled]
+    if rejected:
+        _emit(
+            "--repo-mode cannot be combined with: " + ", ".join(rejected) + ".",
+            "ERROR",
+        )
+        return 2
+
+    try:
+        target = Path(args.target).expanduser()
+    except (TypeError, ValueError, OSError) as exc:
+        _emit(f"Invalid Repository Mode target: {exc}", "ERROR")
+        return 2
+
+    handoff_rel = (
+        getattr(args, "repo_handoff_dir", None)
+        if getattr(args, "repo_handoff_dir", None) is not None
+        else DEFAULT_HANDOFF_REL
+    )
+    full_integrity = getattr(args, "full_integrity", False) is True
+    emit_root_pointer = not (getattr(args, "no_root_pointer", False) is True)
+    map_hashes = getattr(args, "map_hashes", False) is True
+    on_collision = getattr(args, "on_collision", None) or "fail"
+    dry_run = getattr(args, "dry_run", False) is True
+    from . import repo_doc_banner
+    doc_banner_mode = repo_doc_banner.normalize_doc_banner_mode(getattr(args, "inject_doc_banner", None))
+    resolved_target: Optional[repo_publish.ResolvedV2Target] = None
+
+    detection = detect_repository_root(target)
+    status = getattr(detection, "status", "invalid_path")
+
+    if status == "invalid_path" and target.is_file():
+        _emit("Repository Mode requires an existing directory target; single-file targets are not supported.", "ERROR")
+        return 2
+
+    try:
+        if status == "detected":
+            repo_root = detection.repository_root
+            if repo_root is None:
+                _emit("Repository Mode could not resolve repository root.", "ERROR")
+                return 2
+            scan_scope = repo_root if getattr(args, "use_repo_root", False) else detection.scan_scope
+            is_git_repo = True
+            notice = ""
+        elif status == "not_found":
+            if not getattr(args, "manual_repo_root", False):
+                _emit(
+                    "No validated Git repository root was found. Use --manual-repo-root to explicitly select a non-Git project.",
+                    "ERROR",
+                )
+                return 2
+            repo_root = target.expanduser().resolve(strict=True)
+            scan_scope = repo_root
+            is_git_repo = False
+            notice = MANUAL_NON_GIT_NOTICE
+        else:
+            diagnostic = getattr(detection, "diagnostic", "") or "Repository scope detection failed."
+            _emit(f"Repository Mode rejected scope ({status}): {diagnostic}", "ERROR")
+            return 2
+
+        if dry_run:
+            scope = detection.to_scope(handoff_rel) if is_git_repo else manual_repository_scope(target, handoff_rel=handoff_rel)
+            if is_git_repo and getattr(args, "use_repo_root", False):
+                scope = promote_scan_scope_to_repository_root(scope)
+        else:
+            if getattr(args, "recover_orphans", False):
+                v2_recovered = repo_publish.reclaim_v2_orphans(repo_root)
+                if v2_recovered.status == "recovered":
+                    _emit(f"Orphan recovery: {v2_recovered.status}: {v2_recovered.message}", "REPO")
+            else:
+                v2_orphan_state = repo_publish.inspect_v2_orphans_for_repo(repo_root)
+                if v2_orphan_state.status == "orphans_pending_recovery":
+                    _emit(
+                        "Interrupted handoff stage/backup directories require explicit recovery; "
+                        "re-run with --recover-orphans.",
+                        "ERROR",
+                    )
+                    _emit_repo_decision(
+                        "orphans_pending_recovery", "--recover-orphans",
+                        orphan_count=len(v2_orphan_state.entries),
+                        handoff_rel=handoff_rel,
+                    )
+                    return 3
+
+            resolved_target = repo_publish.resolve_v2_target(
+                repo_root,
+                handoff_rel,
+                emit_root_pointer=emit_root_pointer,
+                on_collision=on_collision,
+                full_integrity=full_integrity,
+            )
+            args._requested_handoff_rel = resolved_target.requested_handoff_rel
+            args._allocated_pointer_rel = resolved_target.allocated_pointer_rel
+            allocated_rel = resolved_target.allocated_handoff_rel
+            scope = (
+                detection.to_scope(allocated_rel)
+                if is_git_repo
+                else manual_repository_scope(target, handoff_rel=allocated_rel)
+            )
+            if is_git_repo and getattr(args, "use_repo_root", False):
+                scope = promote_scan_scope_to_repository_root(scope)
+    except repo_publish.PublishCollisionError as exc:
+        _emit(str(exc), "ERROR")
+        _emit_repo_decision(
+            "collision_detected",
+            "--on-collision=sibling",
+            colliding_paths=list(exc.colliding_paths),
+            handoff_rel=exc.handoff_rel,
+        )
+        return 3
+    except repo_publish.OrphansPendingRecovery as exc:
+        _emit(str(exc), "ERROR")
+        _emit_repo_decision(
+            "orphans_pending_recovery",
+            "--recover-orphans",
+            orphan_count=0,
+            handoff_rel=handoff_rel,
+        )
+        return 3
+    except repo_publish.PublishError as exc:
+        _emit(str(exc), "ERROR")
+        if exc.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=handoff_rel, operation="split",
+            )
+        return exc.exit_code
+    except ScopePathError as exc:
+        _emit(f"Repository Mode rejected unsafe scope: {exc}", "ERROR")
+        return 2
+
+    args.create_gitignore = False
+    effective_handoff_rel = (
+        allocated_rel if not dry_run else scope.handoff_root.relative_to(scope.repository_root).as_posix()
+    )
+    if doc_banner_mode != "off":
+        try:
+            repo_doc_banner.validate_banner_handoff_rel(effective_handoff_rel)
+        except repo_doc_banner.DocBannerError as exc:
+            _emit(str(exc), "ERROR")
+            return exc.exit_code
+    managed_doc_paths: set[str] = set(repo_doc_banner.target_filenames_for_mode(doc_banner_mode))
+    existing_for_managed = (
+        resolved_target.existing_entry
+        if resolved_target is not None
+        else repo_ledger.load_ledger_entry(scope.repository_root, effective_handoff_rel)
+    )
+    if isinstance(existing_for_managed, Mapping) and isinstance(existing_for_managed.get("doc_injections"), Mapping):
+        managed_doc_paths.update(
+            k for k in existing_for_managed["doc_injections"] if k in {"README.md", "AGENTS.md"}
+        )
+    args._managed_doc_banner_paths = sorted(managed_doc_paths)
+    try:
+        plan = repo_inventory.build_repository_plan(
+            scope,
+            args,
+            engine_module=sys.modules[__name__],
+        )
+    except repo_inventory.RepositoryInventoryError as exc:
+        _emit(str(exc), "ERROR")
+        return exc.exit_code
+
+    _emit(f"repository_root={scope.repository_root}", "REPO")
+    _emit(f"scan_scope={scope.scan_scope}", "REPO")
+    _emit(f"handoff_root={scope.handoff_root}", "REPO")
+    _emit(f"is_git_repo={str(scope.is_git_repo).lower()}", "REPO")
+    _emit(f"include_untracked={str(getattr(args, 'include_untracked', False) is True).lower()}", "REPO")
+    _emit("create_gitignore=False", "REPO")
+    _emit(f"ignore_evaluation_mode={plan['ignore_evaluation_mode']}", "REPO")
+    _emit(f"inventory_complete={str(plan['inventory_complete']).lower()}", "REPO")
+    _emit(f"requires_untracked_opt_in={str(plan['requires_untracked_opt_in']).lower()}", "REPO")
+    _emit(f"truncation_reasons={','.join(plan['truncation_reasons']) or 'none'}", "REPO")
+    if plan["requires_untracked_opt_in"]:
+        _emit(
+            "Git tracking state is unavailable; candidates are tracked_unknown. "
+            "Generation requires explicit --include-untracked acknowledgement.",
+            "WARN",
+        )
+    _emit(
+        f"requires_confirmation={str(plan['requires_confirmation']).lower()} "
+        f"reasons={','.join(plan['confirmation_reasons'])}",
+        "REPO",
+    )
+    _emit(
+        f"selected_files={plan['selected_file_count']} split_files={plan['split_file_count']} "
+        f"projected_parts={plan['projected_parts']} projected_output_bytes={plan['projected_output_bytes']}",
+        "REPO",
+    )
+    if scope.notice == MANUAL_NON_GIT_NOTICE:
+        _emit(MANUAL_NON_GIT_NOTICE, "REPO")
+    for warning in plan["secret_warnings"]:
+        _emit(
+            f"Secret-pattern warning: {warning['canonical_path']}:{warning['line']} {warning['pattern_name']}",
+            "REPO WARN",
+        )
+
+    if dry_run:
+        _emit(
+            "RepositoryPlan: " + json.dumps(plan, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+            "REPO",
+        )
+        _emit("Repository Mode inventory preflight complete; no files were written.", "RESULT")
+        return 0
+
+    if plan["requires_untracked_opt_in"] and not getattr(args, "include_untracked", False):
+        _emit(
+            "Generation refused: Git tracking status and global excludes are unknown. "
+            "Review the selected inputs and pass --include-untracked to acknowledge this fallback.",
+            "ERROR",
+        )
+        _emit_repo_decision(
+            "requires_untracked_opt_in", "--include-untracked",
+            ignore_evaluation_mode=plan["ignore_evaluation_mode"],
+        )
+        return 3
+    if plan["requires_confirmation"] and not getattr(args, "confirm_broad_run", False):
+        _emit(
+            "Generation requires explicit confirmation for: "
+            + ", ".join(plan["confirmation_reasons"])
+            + ". Re-run with --confirm-broad-run after reviewing the scope.",
+            "ERROR",
+        )
+        _emit_repo_decision(
+            "requires_confirmation", "--confirm-broad-run",
+            confirmation_reasons=list(plan["confirmation_reasons"]),
+            selected_file_count=plan["selected_file_count"],
+            split_file_count=plan["split_file_count"],
+            projected_parts=plan["projected_parts"],
+            projected_output_bytes=plan["projected_output_bytes"],
+        )
+        return 3
+
+    # S1: Single-engine doc-banner preflight & always-confirm gate AFTER all other preflight gates.
+    existing_doc_entry = resolved_target.existing_entry if resolved_target is not None else None
+    try:
+        doc_plans, doc_skipped_warnings, _missing_baks = repo_publish._prepare_doc_mutations(
+            Path(scope.repository_root),
+            effective_handoff_rel,
+            doc_banner_mode,
+            existing_doc_entry,
+        )
+    except repo_publish.PublishError as exc:
+        _emit(str(exc), "ERROR")
+        if exc.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=effective_handoff_rel, operation="split",
+            )
+        return exc.exit_code
+    for skip_msg in doc_skipped_warnings:
+        _emit(f"Doc banner: {skip_msg}", "REPO")
+    inject_paths = [p.rel_path for p in doc_plans if p.action == "inject"]
+    strip_paths = [p.rel_path for p in doc_plans if p.action == "strip"]
+    if (inject_paths or strip_paths) and not (getattr(args, "yes", False) is True):
+        readme_publish_warning = "README.md" in inject_paths
+        is_tty = bool(
+            getattr(sys.stdin, "isatty", lambda: False)()
+            and getattr(sys.stdout, "isatty", lambda: False)()
+        )
+        if not is_tty:
+            _emit(
+                "Doc banner modification requires explicit confirmation (--yes) for: "
+                + ", ".join(inject_paths + strip_paths),
+                "ERROR",
+            )
+            _emit_repo_decision(
+                "requires_doc_banner_confirmation",
+                "--yes",
+                handoff_rel=effective_handoff_rel,
+                inject_paths=inject_paths,
+                strip_paths=strip_paths,
+                skipped_paths=list(doc_skipped_warnings),
+                readme_publish_warning=readme_publish_warning,
+            )
+            return 3
+        print("[CONFIRM] Repository Mode doc banner mutation preview:")
+        if inject_paths:
+            print("  Inject/update banner in: " + ", ".join(inject_paths))
+        if strip_paths:
+            print("  Strip banner in-place from: " + ", ".join(strip_paths))
+        if doc_skipped_warnings:
+            print("  Skipped: " + "; ".join(doc_skipped_warnings))
+        if readme_publish_warning:
+            print(
+                "  [WARN] README.md is often displayed on GitHub, PyPI, or npm. "
+                "Confirm you want to add an AI navigation banner to README.md."
+            )
+        answer = input("Proceed with modifying these repository document(s)? [y/N]: ").strip().lower()
+        if answer not in {"y", "yes"}:
+            _emit("Doc banner modification cancelled by user; no files were modified.", "CANCEL")
+            return 0
+
+    try:
+        from . import repo_handoff
+
+        orphan_state = repo_publish.inspect_orphaned_handoff_dirs(scope)
+        if orphan_state.status == "orphans_pending_recovery":
+            if not getattr(args, "recover_orphans", False):
+                _emit(
+                    "Interrupted handoff stage/backup directories require explicit recovery; "
+                    "re-run with --recover-orphans.",
+                    "ERROR",
+                )
+                _emit_repo_decision(
+                    "orphans_pending_recovery", "--recover-orphans",
+                    orphan_count=(
+                        len(orphan_entries)
+                        if (orphan_entries := getattr(orphan_state, "entries", None)) is not None
+                        else int(getattr(orphan_state, "orphan_count", 0) or 0)
+                    ),
+                    handoff_rel=str(plan["handoff_rel"]),
+                )
+                return 3
+            recovered = repo_publish.reclaim_orphaned_handoff_dirs(scope)
+            _emit(f"Orphan recovery: {recovered.status}: {recovered.message}", "REPO")
+        elif orphan_state.status == "modified_or_extra":
+            _emit("Existing handoff has modified or extra files; review it before replacing.", "ERROR")
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=str(plan["handoff_rel"]), operation="split",
+            )
+            return 3
+        elif orphan_state.status != "clean":
+            _emit(
+                f"Repository handoff is not safe to publish: {orphan_state.status}: {orphan_state.message}",
+                "ERROR",
+            )
+            return 2
+        result = repo_handoff.generate_repository_handoff(
+            scope,
+            plan,
+            args,
+            engine_module=sys.modules[__name__],
+        )
+        if result.exit_code == 3:
+            _emit_repo_decision(
+                "modified_or_extra", None,
+                handoff_rel=str(plan["handoff_rel"]), operation="split",
+            )
+            return 3
+        actual_rel = str(plan["handoff_rel"])
+        pointer_rel: Optional[str] = None
+        ledger_path_str: Optional[str] = None
+        found_ledger = repo_ledger.find_ledger_for_handoff_path(result.handoff_root)
+        if found_ledger is not None:
+            ledger_repo_root, actual_rel, ledger_entry = found_ledger
+            if isinstance(ledger_entry.get("root_pointer"), dict):
+                pointer_rel = ledger_entry["root_pointer"].get("rel_path")
+            ledger_path_str = str(repo_ledger.ledger_file_path(ledger_repo_root, actual_rel))
+        pack_manifests_included = bool(full_integrity and not (getattr(args, "no_pack_manifest", False) is True))
+        if result.exit_code == 0:
+            _emit(
+                "RepoHandoffPublished: " + json.dumps(
+                    {
+                        "full_integrity": full_integrity,
+                        "handoff_rel": actual_rel,
+                        "handoff_root": str(result.handoff_root),
+                        "injected_docs": list(getattr(result, "injected_docs", ()) or ()),
+                        "layout_version": 4,
+                        "ledger_path": ledger_path_str,
+                        "map_hashes": map_hashes,
+                        "pack_manifests_included": pack_manifests_included,
+                        "pointer_rel": pointer_rel,
+                        "schema_version": 2,
+                        "stripped_docs": list(getattr(result, "stripped_docs", ()) or ()),
+                    },
+                    ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                ),
+                "REPO",
+            )
+        _emit(f"Repository handoff published: {result.handoff_root}", "RESULT")
+        if result.exit_code == 0:
+            for snippet_line in _format_repo_cli_snippets(
+                result.handoff_root,
+                actual_rel,
+                full_integrity=full_integrity,
+                pack_manifests_included=pack_manifests_included,
+                pointer_rel=pointer_rel,
+            ):
+                _emit(snippet_line, "REPO")
+        for warning in result.warnings:
+            _emit(warning, "WARN")
+        if result.leftover_prev_dir is not None:
+            _emit(
+                f"Previous handoff backup was preserved for manual review: {result.leftover_prev_dir}",
+                "WARN",
+            )
+        return result.exit_code
+    except repo_publish.PublishCollisionError as exc:
+        _emit(str(exc), "ERROR")
+        _emit_repo_decision(
+            "collision_detected",
+            "--on-collision=sibling",
+            colliding_paths=list(exc.colliding_paths),
+            handoff_rel=exc.handoff_rel or str(plan["handoff_rel"]),
+        )
+        return 3
+    except repo_publish.SourceDriftError as exc:
+        _emit(f"Repository handoff aborted because a source changed: {exc}", "ERROR")
+        return 1
+    except repo_publish.PublishError as exc:
+        _emit(str(exc), "ERROR")
+        if exc.exit_code == 3:
+            if isinstance(exc, repo_publish.OrphansPendingRecovery):
+                _emit_repo_decision(
+                    "orphans_pending_recovery", "--recover-orphans",
+                    orphan_count=0, handoff_rel=str(plan["handoff_rel"]),
+                )
+            else:
+                _emit_repo_decision(
+                    "modified_or_extra", None,
+                    handoff_rel=str(plan["handoff_rel"]), operation="split",
+                )
+        return exc.exit_code
+    except Exception as exc:
+        _emit(f"Repository handoff failed safely: {type(exc).__name__}: {exc}", "ERROR")
+        return 2
+

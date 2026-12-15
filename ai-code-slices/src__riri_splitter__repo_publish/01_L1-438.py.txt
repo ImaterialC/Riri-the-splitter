@@ -1,0 +1,438 @@
+"""Fail-closed, same-volume publication and crash recovery for Repository Mode.
+
+A marker binds the exact manifest bytes; the manifest binds every owned
+artifact. The publication lock is deliberately outside the repository.
+
+Residual limits: coordinated local edits to both marker and manifest cannot be
+detected without an external anchor (for example, Git history); Windows
+Alternate Data Streams are not enumerated by ordinary directory walks; and an
+external process whose current working directory is inside handoff_root may
+keep that directory busy (including WinError 32) beyond the bounded retries.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+
+from . import repo_doc_banner, repo_ledger
+from .repo_inventory import HANDOFF_MANIFEST_FILENAME, HANDOFF_MARKER_FILENAME
+from .repo_scope import (
+    ROOT_POINTER_FILENAME,
+    find_case_insensitive_collision,
+    is_verified_macos_root_symlink,
+    resolve_handoff_root,
+    validate_handoff_parent_and_syntax,
+)
+
+MAX_HANDOFF_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_MARKER_BYTES = 64 * 1024
+FILE_CHUNK_BYTES = 64 * 1024
+RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$")
+_STAGE_PREFIX = ".riri-handoff-stage-"
+_PREV_PREFIX = ".riri-handoff-prev-"
+_MARKER_FIELDS = {"manifest_bytes", "manifest_sha256", "output_kind", "run_id", "schema_version", "tool_id"}
+_PROVISIONAL_MARKER_FIELDS = {"output_kind", "run_id", "schema_version", "stage_in_progress", "tool_id"}
+_TRANSIENT_WINERRORS = {5, 32}
+_TRANSIENT_ERRNOS = {errno.EACCES, errno.EBUSY}
+_DELETE_TRANSIENT_WINERRORS = {5, 32, 145}
+_DELETE_TRANSIENT_ERRNOS = {errno.EACCES, errno.EBUSY, errno.ENOTEMPTY}
+_MAX_RETRIES = 5
+_RETRY_TOTAL_SECONDS = 0.8
+
+_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: dict[str, threading.Lock] = {}
+
+
+class PublishError(RuntimeError):
+    """Base publication error carrying the Gate 5 exit-code mapping."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+
+
+class PublishLockError(PublishError):
+    def __init__(self, message: str = "Could not acquire the repository publication lock.") -> None:
+        super().__init__(message, 2)
+
+
+class PublishSafetyError(PublishError):
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message, exit_code)
+
+
+class SourceDriftError(PublishError):
+    def __init__(self, message: str = "A selected source changed during publication.") -> None:
+        super().__init__(message, 1)
+
+
+class PublishSwapError(PublishError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        rolled_back: bool,
+        prev_dir: Optional[Path] = None,
+        stage_dir: Optional[Path] = None,
+    ) -> None:
+        super().__init__(message, 2)
+        self.rolled_back = bool(rolled_back)
+        self.prev_dir = prev_dir
+        self.stage_dir = stage_dir
+
+
+class AmbiguousOrphansError(PublishSafetyError):
+    def __init__(self, message: str = "Multiple previous handoff directories make recovery ambiguous.") -> None:
+        super().__init__(message, 2)
+        self.status = "ambiguous_orphans"
+
+
+class OrphansPendingRecovery(PublishError):
+    def __init__(self, message: str = "Interrupted publication directories require recovery.") -> None:
+        super().__init__(message, 3)
+        self.status = "orphans_pending_recovery"
+
+
+class PublishCollisionError(PublishError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        colliding_paths: tuple[str, ...] = (),
+        handoff_rel: str = "",
+    ) -> None:
+        super().__init__(message, 3)
+        self.status = "collision_detected"
+        self.colliding_paths = tuple(colliding_paths)
+        self.handoff_rel = handoff_rel
+
+
+@dataclass(frozen=True)
+class HashSnapshot:
+    canonical_path: Path | str
+    sha256: str
+    byte_size: int
+
+
+@dataclass(frozen=True)
+class StatSnapshot:
+    canonical_path: Path | str
+    byte_size: int
+    mtime_ns: int
+    ctime_ns: int
+    st_ino: int
+
+
+@dataclass(frozen=True)
+class HandoffInspection:
+    status: str
+    path: Path
+    run_id: Optional[str] = None
+    message: str = ""
+    owned_artifacts: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    @property
+    def exit_code(self) -> int:
+        if self.status in {"absent", "owned_clean", "clean"}:
+            return 0
+        return 3 if self.status == "modified_or_extra" else 2
+
+
+@dataclass(frozen=True)
+class OrphanEntry:
+    path: Path
+    kind: str
+    folder_run_id: str
+    content_run_id: Optional[str]
+    status: str
+    message: str = ""
+
+    @property
+    def run_id(self) -> str:
+        """Compatibility alias for the transaction encoded in the folder name."""
+        return self.folder_run_id
+
+
+@dataclass(frozen=True)
+class OrphanInspection:
+    status: str
+    entries: tuple[OrphanEntry, ...] = ()
+    live_status: str = "absent"
+    message: str = ""
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.status == "clean" else (3 if self.status in {"orphans_pending_recovery", "modified_or_extra"} else 2)
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    handoff_root: Path
+    run_id: str
+    warnings: tuple[str, ...] = ()
+    leftover_prev_dir: Optional[Path] = None
+    exit_code: int = 0
+    injected_docs: tuple[str, ...] = ()
+    stripped_docs: tuple[str, ...] = ()
+
+
+def make_run_id(now: Optional[datetime] = None) -> str:
+    """Create a UTC timestamp and 48-bit random suffix in the locked format."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(6)
+
+
+def _canonical_json(value: Any, *, newline: bool = False) -> bytes:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return (text + ("\n" if newline else "")).encode("utf-8")
+
+
+def _validate_run_id(run_id: str) -> None:
+    if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+        raise PublishSafetyError("run_id must match YYYYMMDDTHHMMSSZ- followed by 12 lowercase hex digits.")
+
+
+def marker_identity_sha256(run_id: str) -> str:
+    _validate_run_id(run_id)
+    identity = {
+        "output_kind": "repository_handoff",
+        "run_id": run_id,
+        "schema_version": 1,
+        "tool_id": "riri_splitter",
+    }
+    return hashlib.sha256(_canonical_json(identity)).hexdigest()
+
+
+def _is_reparse(path: Path, info: Optional[os.stat_result] = None) -> bool:
+    try:
+        current = info if info is not None else os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(current.st_mode):
+        return True
+    if os.name == "nt":
+        flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if getattr(current, "st_file_attributes", 0) & flag:
+            return True
+    checker = getattr(os.path, "isjunction", None)
+    if checker is not None:
+        try:
+            if checker(path):
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> None:
+    """Check the original absolute spelling one component at a time."""
+    try:
+        candidate = Path(os.path.abspath(os.fspath(path)))
+    except (TypeError, ValueError, OSError) as exc:
+        raise PublishSafetyError("Invalid filesystem path.") from exc
+    current = Path(candidate.anchor)
+    parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            if require_exists:
+                raise PublishSafetyError(f"Required path does not exist: {current}")
+            break
+        except OSError as exc:
+            raise PublishSafetyError(f"Cannot inspect path component: {current}") from exc
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
+            raise PublishSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
+            raise PublishSafetyError(f"Path component is not a directory: {current}")
+
+
+def _root_and_destination(scope: Any) -> tuple[Path, Path, str]:
+    try:
+        root_input = Path(scope.repository_root)
+        dest_input = Path(scope.handoff_root)
+        _assert_no_reparse_points(root_input, require_exists=True)
+        root = root_input.resolve(strict=True)
+        root_info = os.lstat(root)
+        if _is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
+            raise PublishSafetyError("repository_root must be a non-reparse directory.")
+        _assert_no_reparse_points(dest_input)
+        destination = dest_input.resolve(strict=False)
+        relative = destination.relative_to(root)
+        if not relative.parts or destination == root:
+            raise PublishSafetyError("handoff_root must be a strict descendant of repository_root.")
+        if any(part in {"", ".", ".."} for part in relative.parts):
+            raise PublishSafetyError("handoff_root contains an unsafe relative component.")
+        return root, destination, relative.as_posix()
+    except PublishError:
+        raise
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise PublishSafetyError("The supplied repository scope is invalid or escaped its root.") from exc
+
+
+def _canonical_root_key(root: Path) -> str:
+    value = os.path.normpath(os.path.abspath(os.fspath(root)))
+    return value.casefold() if os.name == "nt" else value
+
+
+def _lock_path(root: Path, lock_dir: Optional[Path]) -> Path:
+    key = _canonical_root_key(root)
+    digest = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    directory_input = (
+        Path(lock_dir)
+        if lock_dir is not None
+        else Path(os.path.realpath(tempfile.gettempdir())) / "riri-handoff-locks"
+    )
+    _assert_no_reparse_points(directory_input)
+    directory = directory_input.resolve(strict=False)
+    try:
+        directory.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise PublishLockError("The publish lock directory must be outside repository_root.")
+    directory.mkdir(parents=True, exist_ok=True)
+    _assert_no_reparse_points(directory, require_exists=True)
+    directory = directory.resolve(strict=False)
+    info = os.lstat(directory)
+    if _is_reparse(directory, info) or not stat.S_ISDIR(info.st_mode):
+        raise PublishLockError("The publish lock directory is not a safe directory.")
+    return directory / f"{digest}.lock"
+
+
+
+@contextmanager
+def _publish_lock(root: Path, *, lock_dir: Optional[Path] = None, timeout: float = 5.0) -> Iterator[None]:
+    if timeout < 0:
+        raise PublishLockError("Lock timeout must be non-negative.")
+    key = _canonical_root_key(root)
+    with _LOCKS_GUARD:
+        local_lock = _ROOT_LOCKS.setdefault(key, threading.Lock())
+    deadline = time.monotonic() + timeout
+    if not local_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise PublishLockError("Timed out waiting for the in-process publication lock.")
+    descriptor: Optional[int] = None
+    locked = False
+    try:
+        lock_path = _lock_path(root, lock_dir)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(os.fspath(lock_path), flags, 0o600)
+            fd_info = os.fstat(descriptor)
+            path_info = os.lstat(lock_path)
+            if (
+                not stat.S_ISREG(fd_info.st_mode)
+                or _is_reparse(lock_path, path_info)
+                or (fd_info.st_ino and path_info.st_ino and fd_info.st_ino != path_info.st_ino)
+            ):
+                raise PublishLockError("The publish lockfile is not a stable regular file.")
+            if os.name == "nt":
+                import msvcrt
+                if fd_info.st_size == 0:
+                    os.write(descriptor, b"\0")
+                while True:
+                    try:
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if time.monotonic() >= deadline:
+                            raise PublishLockError("Timed out waiting for the cross-process Windows lock.") from exc
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            else:
+                import fcntl
+                while True:
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                            raise PublishLockError("Could not acquire the cross-process POSIX lock.") from exc
+                        if time.monotonic() >= deadline:
+                            raise PublishLockError("Timed out waiting for the cross-process POSIX lock.") from exc
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            yield
+        except PublishError:
+            raise
+        except OSError as exc:
+            raise PublishLockError(f"Could not open or lock the publish lockfile: {exc}") from exc
+    finally:
+        if descriptor is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(descriptor)
+        local_lock.release()
+
+
+def _read_raw_bounded(path: Path, limit: int) -> bytes:
+    _assert_no_reparse_points(path, require_exists=True)
+    try:
+        before = os.lstat(path)
+        if _is_reparse(path, before) or not stat.S_ISREG(before.st_mode):
+            raise PublishSafetyError(f"Expected a regular non-reparse file: {path}")
+        if getattr(before, "st_nlink", 1) > 1:
+            raise PublishSafetyError(f"Refusing hardlinked file in owned tree: {path}")
+        if before.st_size > limit:
+            raise PublishSafetyError(f"File exceeds the {limit}-byte safety limit: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(os.fspath(path), flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or _is_reparse(path, opened)
+                or getattr(opened, "st_nlink", 1) > 1
+                or opened.st_size != before.st_size
+                or (before.st_ino != 0 and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))
+            ):
+                raise PublishSafetyError(f"File changed or became hardlinked while it was being opened: {path}")
+            chunks: list[bytes] = []
+            remaining = limit + 1
+            while remaining:
+                chunk = os.read(descriptor, min(FILE_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            payload = b"".join(chunks)
+            if len(payload) > limit or len(payload) != opened.st_size:
+                raise PublishSafetyError(f"File changed or exceeded its bound while reading: {path}")
+            return payload
+        finally:
+            os.close(descriptor)
+    except PublishError:
+        raise
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not safely read {path}: {exc}") from exc
+
+

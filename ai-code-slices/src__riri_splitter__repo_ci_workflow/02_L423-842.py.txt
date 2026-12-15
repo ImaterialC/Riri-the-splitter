@@ -1,0 +1,420 @@
+def _install(branch: str, settings: CISettings) -> list[str]:
+    pr = settings.pr_mirrors_enabled
+    lines = [
+        "name: Publish AI Code Slices Mirror", "", "on:",
+        *_triggers(branch, pr, False),
+        "  workflow_dispatch:", "    inputs:", "      mode:",
+        "        description: Publish or remove an owned Riri mirror branch",
+        "        type: choice", "        options: [publish, teardown]", "        default: publish",
+        *(_PR_INPUT if pr else []),
+        "", "permissions: {}", "", "jobs:", "  publish:", "    permissions:",
+        "      contents: write", _PIN_LINE, "    with:", "      mode: " + _MODE,
+        *([_PR_WITH] if pr else []),
+    ]
+    for key in WORKFLOW_INPUTS[2:]:
+        lines.extend(_setting_lines(key, settings))
+    return lines
+
+
+def _edit(caller: Caller, action: str, settings: CISettings, update_pin: bool) -> list[str]:
+    old = caller.settings
+    lines = _decode(caller.raw).removesuffix("\n").split("\n")
+    spans = _scan(lines)
+    edits = []
+
+    def change(path: str, content: list[str], *, after: bool = False) -> None:
+        span = spans[path]
+        edits.append((span.end if after else span.start, span.end, content))
+
+    pr = settings.pr_mirrors_enabled
+    pin = DEFAULT_WORKFLOW_PIN_SHA if update_pin else caller.pin
+    if update_pin:
+        change("jobs.publish.uses", [_PIN_LINE])
+    if pr and not old.pr_mirrors_enabled:
+        _require(pin == DEFAULT_WORKFLOW_PIN_SHA or
+                 (caller.manual_pr and pin not in _PRE_BUDGET and pin != _V11),
+                 "Explicitly switch to v4.0.74 to enable PR mirrors")
+        if not caller.manual_pr:
+            change("on.workflow_dispatch.inputs", _PR_INPUT, after=True)
+            change(_WITH + "mode", [_PR_WITH], after=True)
+
+    if action == "pause":
+        change("on.push", _triggers(caller.branch, pr, True))
+        change("on.push.branches", [])
+        if pr:
+            change("on.pull_request", [])
+            change("on.pull_request.types", [])
+    elif action == "resume":
+        change("#push-branch", _triggers(caller.branch, pr, False))
+        if pr:
+            change("#pr-mirrors", [])
+    elif pr != old.pr_mirrors_enabled:
+        if caller.paused:
+            if pr:
+                change("#push-branch", ["  # riri-paused-pr-mirrors: true"], after=True)
+            else:
+                change("#pr-mirrors", [])
+        elif pr:
+            change("on.push.branches", _pr_trigger(True), after=True)
+        else:
+            change("on.pull_request", [])
+            change("on.pull_request.types", [])
+
+    additions = []
+    for key in WORKFLOW_INPUTS[2:]:
+        if getattr(settings, key) == getattr(old, key):
+            continue
+        content = _setting_lines(key, settings)
+        if key in _BUDGETS and content:
+            _require(pin not in _PRE_BUDGET, "Explicitly switch to v4.0.74 to add budgets")
+        path = _WITH + key
+        if path in spans:
+            if content:
+                content[0] += spans[path].comment
+            change(path, content)
+        else:
+            additions.extend(content)
+    if additions:
+        change("jobs.publish.with", additions, after=True)
+    for start, end, content in sorted(edits, reverse=True):
+        lines[start:end] = content
+    return lines
+
+
+def _encode(text: str, original: bytes) -> bytes:
+    bom = codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b""
+    if b"\r\n" in original:
+        text = text.replace("\n", "\r\n")
+    return bom + text.encode("utf-8")
+
+
+def render_workflow(caller: Caller, action: str, default_branch: str,
+                    settings: CISettings | None = None, *, update_pin: bool = False) -> bytes:
+    """Pure preview. Supply a verified (or explicitly entered) remote branch."""
+    branch = _branch(default_branch)
+    _require(caller == parse_workflow(caller.raw), "Invalid workflow snapshot")
+    _require(caller.ownership != "custom_unowned", caller.reason)
+    desired = settings or caller.settings or _DEFAULTS
+    if caller.settings is None:
+        expected = "install" if caller.raw is None else "migrate"
+        _require(action == expected, f"Expected {expected}")
+        lines = _install(branch, desired)
+    else:
+        _require(caller.branch == branch, "Workflow branch differs from the remote default")
+        _require(action in ("update", "resume" if caller.paused else "pause"), "Invalid trigger transition")
+        _require(action == "update" or (desired == caller.settings and not update_pin),
+                 "Pause and resume only change triggers")
+        lines = _edit(caller, action, desired, update_pin)
+    final = "\n" if caller.raw is None or caller.raw.endswith(b"\n") else ""
+    result = _encode("\n".join(lines) + final, caller.raw or b"")
+    checked = parse_workflow(result)
+    _require(checked.settings == desired and checked.branch == branch
+             and checked.paused == (action == "pause" or (caller.paused and action == "update")),
+             checked.reason or "Workflow failed round-trip validation")
+    return result
+
+
+# All file paths below stay lexical until each component has been inspected.
+_WRITE_LOCK = threading.RLock()
+
+
+def _linked(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _directories(directory: Path, *, create: bool = False) -> None:
+    _require(directory.is_absolute() and ".." not in directory.parts, "Expected an absolute, lexical path")
+    for path in (*reversed(directory.parents), directory):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not create:
+                return
+            path.mkdir(mode=0o700)
+            info = path.lstat()
+        if is_verified_macos_root_symlink(path, info):
+            continue
+        _require(not _linked(info) and stat.S_ISDIR(info.st_mode), f"Unsafe directory: {path}")
+
+
+def _regular(path: Path, info: os.stat_result) -> None:
+    _require(stat.S_ISREG(info.st_mode) and not _linked(info) and info.st_nlink == 1,
+             f"Unsafe file or link: {path}")
+    _require(info.st_size <= _MAX_SIZE, f"File exceeds 2 MiB: {path}")
+
+
+def _read(path: Path) -> bytes | None:
+    _directories(path.parent)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    _regular(path, info)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(fd)
+        _regular(path, opened)
+        _require(os.path.samestat(info, opened), f"File changed while opening: {path}")
+        data = stream.read(_MAX_SIZE + 1)
+        _require(len(data) <= _MAX_SIZE, f"File exceeds 2 MiB: {path}")
+        return data
+
+
+def _verify(path: Path, expected: bytes | None) -> None:
+    current = _read(path)
+    if current is None or expected is None:
+        same = current is expected
+    else:
+        same = hashlib.sha256(current).digest() == hashlib.sha256(expected).digest()
+    _require(same, f"{path.name} changed since preview. Refresh before retrying.")
+
+
+def _atomic(path: Path, before: bytes | None, data: bytes) -> None:
+    """Serialize local workers and recheck the preview after flushing the temp file."""
+    _require(len(data) <= _MAX_SIZE, "Replacement exceeds 2 MiB")
+    _directories(path.parent, create=True)
+    _verify(path, before)
+    if data == before:
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".riri-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if before is not None and os.name == "posix":
+                os.fchmod(fd, stat.S_IMODE(path.lstat().st_mode))
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        _verify(path, before)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _recent_repos(raw: bytes | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+
+    def unique(pairs):
+        _require(len(pairs) == len(dict(pairs)), "Duplicate key in ci_state.json")
+        return dict(pairs)
+
+    state = json.loads(_decode(raw), object_pairs_hook=unique)
+    _require(isinstance(state, dict) and set(state) == {"recent_ci_repos"}, "Invalid ci_state.json")
+    repos = state["recent_ci_repos"]
+    _require(isinstance(repos, list) and all(isinstance(p, str) and p and not _control(p) for p in repos),
+             "Invalid recent_ci_repos")
+    return tuple(repos[:10])
+
+
+def load_recent_repos(config_dir: Path) -> tuple[str, ...]:
+    return _recent_repos(_read(config_dir.absolute() / "ci_state.json"))
+
+
+def remember_repo(config_dir: Path, repo: Path) -> tuple[str, ...]:
+    path = config_dir.absolute() / "ci_state.json"
+    item = str(repo.absolute())
+    _require(not _control(item), "Invalid repository path")
+    with _WRITE_LOCK:
+        before = _read(path)
+        recent = _recent_repos(before)
+        updated = (item, *(p for p in recent if os.path.normcase(p) != os.path.normcase(item)))[:10]
+        _atomic(path, before, (json.dumps({"recent_ci_repos": updated}) + "\n").encode())
+        return updated
+
+
+# Never include remote URLs, captured stderr or subprocess exceptions in notices.
+def _slug(value: str) -> str:
+    _require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value))
+             and all(s not in (".", "..") for s in value.split("/")), "Invalid GitHub repository")
+    return value
+
+
+def github_slug(url: str) -> str:
+    """Return just owner/repo, including for credential-bearing HTTPS origins."""
+    _require(not _control(url) and not any(c.isspace() for c in url), "Invalid origin")
+    scp = re.fullmatch(r"(?:git@)?github\.com:(.+)", url, re.I)
+    if scp:
+        path = scp[1]
+    else:
+        try:
+            parts = urlsplit(url)
+            valid = (parts.scheme in ("https", "ssh") and parts.hostname == "github.com"
+                     and not parts.query and not parts.fragment and parts.port in (None, 443 if parts.scheme == "https" else 22))
+        except ValueError:
+            valid = False
+        _require(valid, "Install requires a github.com origin. Use the standalone or CLI fallback.")
+        path = parts.path.removeprefix("/")
+    return _slug(path.removesuffix("/").removesuffix(".git"))
+
+
+@dataclass(frozen=True)
+class _Git:
+    root: Path
+    cancel: threading.Event | None = None
+
+    def run(self, *args: str, allow: tuple[int, ...] = (0,)) -> tuple[int, str]:
+        command = args[2] if args[0] == "-c" else args[0]
+        _require(command in ("rev-parse", "ls-remote", "status", "ls-files", "check-ignore")
+                 or args == ("symbolic-ref", "refs/remotes/origin/HEAD"), "Read-only Git probes only")
+        if self.cancel and self.cancel.is_set():
+            raise InterruptedError("Cancelled")
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+            env.pop(key, None)
+        cmd = ["git", "-c", "core.quotepath=false", *args]
+        try:
+            with subprocess.Popen(cmd, cwd=self.root, shell=False, env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as child:
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        out, _ = child.communicate(timeout=0.2 if self.cancel else 8)
+                        break
+                    except subprocess.TimeoutExpired:
+                        cancelled = self.cancel and self.cancel.is_set()
+                        if not cancelled and time.monotonic() < deadline:
+                            continue
+                        child.kill()
+                        child.wait()
+                        if cancelled:
+                            raise InterruptedError("Cancelled")
+                        raise WorkflowError(f"Git {command} timed out") from None
+        except InterruptedError:
+            raise
+        except OSError:
+            raise WorkflowError("Cannot run Git in the selected folder") from None
+        _require(child.returncode in allow, f"Git {command} failed ({child.returncode})")
+        try:
+            return child.returncode, out.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError:
+            raise WorkflowError("Invalid UTF-8 in Git response") from None
+
+    def default_branch(self) -> str | None:
+        try:
+            _, ref = self.run("symbolic-ref", "refs/remotes/origin/HEAD")
+            if ref.startswith("refs/remotes/origin/"):
+                return _branch(ref.removeprefix("refs/remotes/origin/"))
+        except WorkflowError:
+            pass
+        try:
+            _, output = self.run("ls-remote", "--symref", "origin", "HEAD")
+            match = re.search(r"^ref: refs/heads/(\S+)\tHEAD\r?$", output, re.M)
+            return _branch(match[1]) if match else None
+        except WorkflowError:
+            return None
+
+    def mirrors(self) -> tuple[str, ...]:
+        _, output = self.run("ls-remote", "origin", "refs/heads/ai-slices", "refs/heads/pr*-ai-slices")
+        found = []
+        for line in output.splitlines():
+            match = re.fullmatch(r"[a-f0-9]{40}\trefs/heads/((?:pr[1-9][0-9]{0,8}-)?ai-slices)", line)
+            _require(bool(match), "Unexpected remote mirror reference")
+            found.append(match[1])
+        return tuple(found)
+
+
+_IGNORE_TARGETS = ("ai-code-slices", "ai-code-slices/00_MAP.md",
+                   "ai-code-slices/_probe/index.md", "ai-code-slices/_probe/01_L1-1.py.txt")
+_POINTER = "AI_CODE_SLICES.md"
+_BEGIN = "# BEGIN RIRI AI SLICES IGNORE EXCEPTIONS"
+_END = "# END RIRI AI SLICES IGNORE EXCEPTIONS"
+
+
+@dataclass(frozen=True)
+class IgnoreCheck:
+    target: str
+    source: str = ""
+    local_only: bool = False
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.source) and not self.local_only
+
+
+def _ignore_checks(git: _Git, banner: str) -> tuple[IgnoreCheck, ...]:
+    docs = {"readme": ("README.md",), "agents": ("AGENTS.md",),
+            "both": ("README.md", "AGENTS.md"), "off": ()}[banner]
+    with os.scandir(git.root) as entries:
+        has_doc = any(entry.name in docs and entry.is_file(follow_symlinks=False)
+                      and not _linked(entry.stat(follow_symlinks=False)) for entry in entries)
+    targets = _IGNORE_TARGETS if has_doc else (*_IGNORE_TARGETS, _POINTER)
+    prefix = ("-c", "core.excludesFile=" + ("NUL" if os.name == "nt" else "/dev/null"), "check-ignore")
+    results = []
+    for target in targets:
+        status, _ = git.run(*prefix, "-q", "--no-index", "--", target, allow=(0, 1))
+        if status == 1:
+            results.append(IgnoreCheck(target))
+            continue
+        _, detail = git.run(*prefix, "-v", "--no-index", "--", target)
+        match = re.fullmatch(r"(.+?):[0-9]+:([^\t]+)\t" + re.escape(target), detail)
+        _require(bool(match) and not match[2].startswith("!"), f"Uncertain ignore source for {target}")
+        source = match[1].replace("\\", "/")
+        local = source.endswith("/info/exclude")
+        _require(local or source.split("/")[-1] == ".gitignore", f"Unknown ignore source for {target}")
+        results.append(IgnoreCheck(target, source, local))
+    return tuple(results)
+
+
+def _exceptions(before: bytes | None, checks: tuple[IgnoreCheck, ...]) -> bytes:
+    original = before or b""
+    text = _decode(original)
+    _require(_BEGIN not in text and _END not in text, "Review existing Riri ignore exceptions manually")
+    blocked = {item.target for item in checks if item.blocked}
+    _require(bool(blocked), "No repository ignore blocker")
+    lines = [_BEGIN]
+    if blocked.intersection(_IGNORE_TARGETS):
+        lines += ["!ai-code-slices", "!ai-code-slices/**"]
+    if _POINTER in blocked:
+        lines.append("!" + _POINTER)
+    lines.append(_END)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return _encode(text + "\n".join(lines) + "\n", original)
+
+
+def _duplicates(root: Path) -> tuple[str, ...]:
+    directory = (root / WORKFLOW_PATH).parent
+    _directories(directory)
+    if not directory.exists():
+        return ()
+    result = []
+    for path in directory.iterdir():
+        if path.suffix.lower() not in (".yml", ".yaml"):
+            continue
+        if path.name == "riri-ai-slices.yml":
+            continue
+        _require(path.name.casefold() != "riri-ai-slices.yml", "Workflow filename case collision")
+        text = _decode(_read(path) or b"")
+        # A workflow_call definition has no automatic publisher trigger.
+        if (re.search(r"^  workflow_call:", text, re.M)
+                and not re.search(r"^  (?:push|workflow_dispatch|pull_request\w*|schedule):", text, re.M)):
+            continue
+        if (re.search(r"(?m)^ *uses: *['\"]?[^#\n]*publish-ai-slices\.ya?ml(?:@|['\"]? *$)", text)
+                or ("ai-slices" in text and ("riri_splitter.cli" in text or
+                    re.search(r"(?m)^ *[^#\n]*?(?:\bgit +.*push|publish_ai_slices\.py)", text)))):
+            result.append(path.name)
+    return tuple(sorted(result))
+
+
+@dataclass(frozen=True)
+class Repository:
+    root: Path | None
+    slug: str = ""
+    default_branch: str | None = None
+    mirrors: tuple[str, ...] | None = None
+    caller: Caller | None = None
+    sync: str = "unknown"
+    legacy: tuple[tuple[str, str], ...] = ()
+    ignores: tuple[IgnoreCheck, ...] = ()
+    duplicates: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def legacy_state(self) -> str:
+        states = {state for _, state in self.legacy}
+        return next((s for s in ("tracked", "unknown", "untracked") if s in states), "none")
+
+

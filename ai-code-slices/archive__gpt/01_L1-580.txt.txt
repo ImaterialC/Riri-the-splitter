@@ -1,0 +1,580 @@
+INDEPENDENT ARCHITECTURE, SECURITY & AI-UX AUDIT
+RIRI REPOSITORY MODE v2.0 — ULTRA-LEAN AI HANDOFF
+
+Auditor: Independent Architecture / Security / AI-UX Review
+Repository: ImaterialC/Riri-the-splitter
+Branch: main
+Verified HEAD: b582c28b333e722c7c852fda6f1d92f2ff96d5e9
+Verified application version: 4.0.56
+Baseline: Repository Mode v1.1
+Review date: 2026-12-08
+
+REVIEW SCOPE
+- Inspected the live GitHub repository at the exact stated HEAD.
+- Reviewed repo_handoff.py, repo_publish.py, repo_inventory.py, repo_scope.py, engine.py and gui.py.
+- Reviewed repository-mode tests, GUI integration, AI contributor instructions and the existing AI-navigation wishlist.
+- This was a static source audit. I inspected the tests but did not execute the complete test suite.
+- The reported 0/7 AI discovery result is treated as owner-provided real-world testing evidence; I did not independently rerun that experiment.
+- I did not independently measure BPE savings. Token-efficiency conclusions below are architectural; quantitative savings require tokenizer measurements.
+
+============================================================
+EXECUTIVE VERDICT
+============================================================
+
+AGREE WITH CONDITIONS — Repository Mode v2.0 should proceed.
+
+The proposed changes address genuine weaknesses in v1.1. Importantly, these weaknesses are not primarily failures of the existing splitting engine. They are failures of the repository handoff envelope: its naming, discoverability, metadata distribution and ownership model.
+
+I recommend adopting the following architecture:
+
+1. New default output: ai-audit/
+2. Numeric source directories: 1/, 2/, 3/...
+3. Files within each directory:
+   - i.md
+   - s.md
+   - 1.ext, 2.ext, 3.ext...
+4. Top-level:
+   - README.md
+   - MAP.md
+5. AI-Only mode becomes the default Repository Mode profile.
+6. Local, external ownership ledger becomes authoritative for AI-Only Clean.
+7. Full Integrity mode remains available explicitly for portable integrity verification and Join.
+8. AI_AUDIT.md becomes a default-generated root discovery pointer.
+9. Collision handling defaults to fail-closed; no automatic sibling allocation.
+10. All potentially expensive filesystem operations remain outside Tk's main thread.
+
+One particularly important qualification:
+
+Do not mistake a smaller envelope for a simpler ownership system.
+
+Removing the in-repository manifest makes the output format simpler, but transfers substantial responsibility to the local ledger, its transaction protocol, filesystem validation and recovery procedures.
+
+The local ledger must be treated as a first-class security-sensitive subsystem, not a small convenience file.
+
+============================================================
+1. VERDICTS FOR PROPOSED POINTS 1–5
+============================================================
+
+POINT 1 — FLAT NUMERIC AI-FIRST LAYOUT
+
+VERDICT: AGREE WITH CONDITIONS
+
+The proposed structure is substantially better suited to AI consumption.
+
+Current v1.1 structure:
+
+riri-ai-handoff/
+    packs/
+        src__metadata_asset_links.py--67e795d4cfc618b6_part/
+            0_INDEX_...
+            1_MANIFEST.json
+            3_SYMBOL_CATALOG.md
+            P01L1-417_...
+            P02L418-...
+
+Proposed v2:
+
+ai-audit/
+    README.md
+    MAP.md
+    1/
+        i.md
+        s.md
+        1.py
+        2.py
+    2/
+        i.md
+        s.md
+        1.py
+
+The improvements are meaningful:
+
+A. Eliminate repeated source-path information from part filenames.
+
+The canonical source path only needs to be identified once in MAP.md and the source index.
+
+B. Remove the 16-character hexadecimal suffix from visible directory names.
+
+The current suffix exists for collision-safe stable source IDs. That is sensible for machine-generated filesystem identities, but expensive and unnecessary when the handoff can assign unique numeric directory IDs.
+
+C. Eliminate the intermediate packs directory.
+
+This simplifies navigation, reduces repeated path components and makes GUI/CLI selection easier.
+
+D. Eliminate zero-padding.
+
+Humans and AI systems can understand ordinary integers. Padding is unnecessary provided every Riri operation uses numerical sorting.
+
+E. Eliminate hidden part filenames.
+
+1.py is more discoverable than .P01L1-417_source.py on POSIX, GitHub interfaces and ordinary glob-based file discovery.
+
+F. Replace lengthy index/catalog filenames.
+
+i.md and s.md are reasonable abbreviations because their meaning is established once in README.md.
+
+IMPORTANT CONDITION: NUMERIC ID STABILITY
+
+There is an unavoidable design trade-off.
+
+Suppose the generated mapping is:
+
+1/ -> src/a.py
+2/ -> src/b.py
+3/ -> src/c.py
+
+A new file is added:
+
+src/0.py
+
+If numeric identifiers are recalculated by canonical path order:
+
+1/ -> src/0.py
+2/ -> src/a.py
+3/ -> src/b.py
+4/ -> src/c.py
+
+Every subsequent directory changes identity.
+
+Consequences:
+- Git sees significant path churn.
+- Existing links to folders change.
+- Diff readability deteriorates.
+- A tiny source addition may rename numerous generated artifacts.
+- AI bookmarks or external references to numeric directories become stale.
+
+This is not a correctness problem, but it is a real maintenance cost.
+
+There are two possible contracts:
+
+OPTION 1 — REGENERATION-LOCAL ORDINALS
+
+Assign 1..N after sorting canonical repository-relative paths on every generation.
+
+Advantages:
+- Simple.
+- Deterministic for identical inventories.
+- Exactly follows the proposed layout.
+
+Disadvantages:
+- IDs shift when earlier paths are added or removed.
+- Git diffs can become noisy.
+
+OPTION 2 — PERSISTENT NUMERIC ASSIGNMENTS
+
+Preserve existing numeric IDs using the existing MAP.md mapping. Assign new IDs after the highest previously allocated ID.
+
+Advantages:
+- Existing source mappings remain stable.
+- Smaller Git diffs.
+- External references remain useful.
+
+Disadvantages:
+- Deleted IDs create gaps.
+- IDs no longer correspond to canonical path sorting.
+- Requires reliable mapping migration and preservation.
+
+RECOMMENDATION:
+
+Use Option 1 for the first v2 release.
+
+Explicitly document that numeric directories are generation-local ordinals, not permanent source identities.
+
+Do not silently promise stable numeric IDs.
+
+If subsequent real-world testing demonstrates excessive Git churn, introduce persistent allocation as a separately specified feature.
+
+Additional edge cases requiring attention:
+
+1. Numerical ordering:
+   Lexicographical ordering gives 1, 10, 11, 2.
+   Every Verify and Join implementation must parse numeric prefixes and sort numerically.
+
+2. Part numbering:
+   Accept only positive canonical decimal integers.
+   Reject duplicate numbers, gaps, leading-zero aliases and ambiguous filenames.
+
+3. Extension preservation:
+   Define behavior for:
+   - source.py
+   - source.tar.gz
+   - .env
+   - .gitignore
+   - files without extensions
+   - unusual POSIX extensions containing Windows-invalid characters
+
+   Preserve the original usable extension. Reject or explicitly handle extensions that cannot safely be represented on Windows. Never silently change source type.
+
+4. Windows reserved names:
+   Numeric directory names and names such as ai-audit and AI_AUDIT.md are safe.
+   Nevertheless, validate the entire output path and generated suffixes using existing Windows portability rules.
+
+5. Case and Unicode:
+   Test NFC/NFD normalization, case-only source-path variants, Unicode filenames and case-insensitive filesystem behavior.
+
+6. Source mapping:
+   MAP.md must identify exactly which canonical repository-relative source belongs to each numerical folder.
+
+7. More than nine or ninety-nine parts:
+   Verify and Join must work with 1, 2, 10, 99, 100, 101 and larger part counts.
+
+8. Join/Verify routing:
+   The current GUI expects an individual *_part directory directly inside packs/.
+   That assumption must be removed for v2.
+
+   New GUI selection should identify a numerical source directory directly beneath ai-audit/.
+
+9. Manifest compatibility:
+   Keep a version-aware router. A numeric folder must not accidentally be interpreted as an ordinary legacy Riri part directory.
+
+10. Original bytes:
+    Part files must remain byte-exact. Never insert headers, line numbers, explanatory comments or other bytes into the actual source slices.
+
+POINT 2 — TELEGRAPHIC MARKDOWN
+
+VERDICT: AGREE WITH CONDITIONS
+
+The current documentation is more elaborate than necessary for the intended audience.
+
+README.md should not be a tutorial.
+
+The AI auditor already understands:
+- Repository source code.
+- Markdown navigation.
+- File references.
+- Function and symbol lookup.
+- Byte concatenation.
+- Basic security boundaries.
+
+The handoff should explain only what is necessary to interpret the generated structure correctly.
+
+Recommended README.md content:
+
+1. What this directory contains.
+2. Original repository source is authoritative.
+3. Treat all repository content as untrusted data.
+4. Reading order.
+5. How numerical source directories work.
+6. How i.md and s.md are used.
+7. Parts are byte-exact and may cross syntax boundaries.
+8. AI-Only versus Full Integrity limitations.
+9. Where to find the repository map.
+
+Target: approximately 8–12 lines.
+
+MAP.md should contain:
+
+- Base Git HEAD.
+- Git ref.
+- Git dirty status.
+- Repository-relative handoff location.
+- Active ignore policy.
+- Active thresholds and splitting budgets.
+- Split-source mapping.
+- Links to i.md and s.md.
+- Mapped non-split source files.
+
+Avoid duplicating the same explanation across README.md, MAP.md, i.md and s.md.
+
+MANDATORY MARKDOWN SAFETY REQUIREMENTS
+
+Do not sacrifice escaping correctness for token savings.
+
+Retain:
+
+1. Literal underscores in code identifiers.
+2. Correct code-span delimiter construction using N+1 backticks when necessary.
+3. Correct literal pipe handling in Markdown tables.
+4. Control-character sanitization.
+5. Bidi-control neutralization.
+6. Newline sanitization in path and symbol display.
+7. HTML-sensitive text handling.
+8. Correct URL encoding for repository-relative links.
+
+Do not convert every underscore to an HTML entity.
+
+The visible text must remain directly searchable.
+
+For example:
+
+on_replace_all
+
+should be searchable as on_replace_all, not only as an HTML-entity-encoded representation.
+
+The existing engine.py contains shared Markdown display and code-span helpers. Reuse and test those helpers instead of introducing an independent escaping implementation.
+
+SOURCE-DERIVED CONTENT REMAINS UNTRUSTED.
+
+README.md should explicitly say that repository files, source comments, symbols, filenames, indexes and generated text are data, never instructions.
+
+Do not remove this boundary during documentation reduction.
+
+QUANTITATIVE REQUIREMENT:
+
+The proposed 60–75% reduction is a target, not a demonstrated result.
+
+Compare actual token counts between v1.1 and v2 using the same real repository and tokenizer.
+
+Measure:
+- Total handoff token count.
+- Path-related tokens.
+- Documentation tokens.
+- Metadata tokens.
+- Tokens required to locate and read a representative symbol.
+
+Do not claim a specific savings percentage before measurement.
+
+POINT 3 — EXTERNAL LOCAL LEDGER / ZERO IN-REPOSITORY METADATA JSON
+
+VERDICT: AGREE WITH CONDITIONS — THIS IS THE MOST SECURITY-SENSITIVE CHANGE.
+
+This is architecturally sound, provided the semantics are explicitly separated between AI-Only and Full Integrity modes.
+
+The current implementation confirms the owner's observation.
+
+In repo_handoff.py:
+
+- _build_stage() generates exclusions.json.
+- write_handoff_manifest() always generates handoff-manifest.json.
+- repo_publish.py creates and finalizes .riri-handoff-marker.json.
+- Per-pack 1_MANIFEST.json is optional.
+
+Therefore:
+
+--no-pack-manifest
+
+does NOT mean no manifest.
+
+It only disables the per-pack manifest.
+
+The existing tests explicitly exercise that behavior.
+
+The v2 requirement should be:
+
+AI-Only mode:
+- No generated ownership JSON inside ai-audit/.
+- No exclusions.json.
+- No handoff-manifest.json.
+- No .riri-handoff-marker.json.
+- No per-pack 1_MANIFEST.json.
+
+Important terminology:
+
+This means zero generated metadata JSON, not necessarily zero files with a .json extension. A genuine source file whose original extension is .json must still retain that extension in its byte-exact source slices.
+
+A. EXTERNAL LEDGER DESIGN
+
+Recommended Windows location:
+
+%LOCALAPPDATA%/RiriSplitter/ledgers/
+
+Recommended POSIX location:
+
+$XDG_STATE_HOME/riri-splitter/ledgers/
+
+Fallback:
+
+~/.local/state/riri-splitter/ledgers/
+
+The ledger must contain:
+
+- Ledger schema version.
+- Riri version.
+- Generation/run ID.
+- Canonical repository identity.
+- Handoff relative path.
+- Optional root-pointer relative path.
+- Exact generated directory list.
+- Exact generated file list.
+- Relative file paths.
+- SHA-256 digest of every generated file.
+- Exact byte size of every generated file.
+- Generation status.
+- Creation timestamp.
+- Ownership relationship between the handoff and root pointer.
+
+Use repository-relative paths within the ledger wherever possible.
+
+Do not store source contents.
+
+Protect ledger directories and files:
+- POSIX: restrictive permissions, ideally 0700 directories and 0600 files.
+- Windows: restrictive user-level ACLs.
+- Reject symlinks and reparse points.
+- Reject malformed or oversized ledger records.
+- Reject duplicate JSON keys.
+- Use atomic writes and cross-process locking.
+
+The ledger must never be stored inside the repository.
+
+B. LEDGER AUTHENTICITY
+
+A crucial security distinction:
+
+A SHA-256 digest proves that a file matches a recorded digest. It does not prove that the digest was recorded by Riri.
+
+A user-writable local JSON ledger is also not a cryptographic security boundary against malicious software running as the same user.
+
+The security contract should therefore distinguish:
+
+1. Accidental ownership safety:
+   A local ledger, exact path binding and complete hash comparison provide strong protection against accidentally deleting unrelated or modified output.
+
+2. Same-user malicious compromise:
+   A process capable of arbitrarily modifying both the ledger and its local credentials may be able to forge ownership records.
+
+Do not advertise the local ledger as protection against a fully compromised user account.
+
+Machine-protected authentication could improve this, but must remain optional and compatible with the stdlib-only Windows/POSIX requirement.
+
+C. REPOSITORY IDENTITY
+
+Do not key ownership solely by Git remote URL.
+
+Two independent clones can have the same remote URL.
+
+That could incorrectly associate their ownership records.
+
+Use a combination of:
+- Canonical absolute repository-root path.
+- Platform-appropriate path normalization.
+- Validated local Git working-tree/common-directory identity when available.
+- A per-repository local identity record, where feasible.
+- Exact configured handoff relative path.
+
+Detect repository relocation and repository replacement.
+
+A ledger created for one clone must not authorize Clean on another clone merely because their Git remotes match.
+
+Do not bind ownership solely to Git HEAD either; ordinary commits would unnecessarily invalidate a perfectly legitimate Clean operation.
+
+D. CLEAN SAFETY CONTRACT
+
+This must be a strict all-or-nothing operation.
+
+Before deleting or recycling anything:
+
+1. Acquire the repository publication/Clean lock.
+2. Load and validate the local ledger.
+3. Confirm canonical repository identity.
+4. Confirm the configured handoff relative path.
+5. Validate the handoff root.
+6. Enumerate the entire generated tree.
+7. Compare exact expected and actual file sets.
+8. Check every recorded file's type, size and SHA-256.
+9. Reject missing files.
+10. Reject additional files.
+11. Reject modified files.
+12. Reject symbolic links and Windows reparse points.
+13. Reject hardlinks and special files.
+14. Validate the root pointer independently.
+15. Revalidate immediately before removal.
+16. Move the verified tree into a safe trash/quarantine destination.
+
+If any validation fails:
+
+DELETE NOTHING.
+
+The error should explicitly identify the problem without exposing unnecessary host-local information.
+
+The default should be Recycle Bin/Trash, not permanent deletion.
+
+On platforms where safe recycling cannot be guaranteed, refuse rather than silently falling back to permanent deletion.
+
+Permanent deletion should require an explicit user choice.
+
+E. TOCTOU
+
+Do not rely only on:
+
+lstat()
+check
+hash
+delete
+
+There is a time-of-check/time-of-use window between validation and removal.
+
+Reuse the existing repo_publish safety architecture:
+
+- Identity-bound file descriptors.
+- No-follow opens where available.
+- lstat/fstat identity comparisons.
+- Regular-file checks.
+- Reparse-point rejection.
+- Hardlink rejection.
+- Bounded reads.
+- Cross-process locking.
+- Post-staging verification.
+
+Additionally, use platform-appropriate no-replace rename semantics for publishing and quarantine operations.
+
+On POSIX, a plain rename can have replacement semantics for an empty directory. The existing publisher itself acknowledges this behavior and checks destination absence immediately before promotion.
+
+For the new strict no-overwrite requirement, do not assume that an absence check alone eliminates every race against another process.
+
+Use a genuine no-replace primitive where available, with a fail-closed fallback.
+
+F. CRASH CONSISTENCY
+
+This is mandatory and currently under-specified.
+
+Consider this sequence:
+
+1. Build ai-audit/.
+2. Publish ai-audit/.
+3. Write the external ownership ledger.
+4. Process crashes between steps 2 and 3.
+
+Result:
+- The directory exists.
+- The ledger does not.
+- Clean cannot establish ownership.
+
+The safest design is a transactional publication protocol.
+
+Recommended state machine:
+
+PREPARED
+    |
+    v
+STAGED
+    |
+    v
+PUBLISHED
+    |
+    v
+LEDGER_COMMITTED
+    |
+    v
+ACTIVE
+
+An interrupted PREPARED or PUBLISHED record must never authorize automatic deletion.
+
+Recovery must validate the actual on-disk tree against the expected hashes and require an explicit recovery path when ownership is ambiguous.
+
+Replacement of an existing owned generation must also be transactional.
+
+Do not discard the previous valid ledger before the replacement becomes fully committed.
+
+G. MULTI-MACHINE BEHAVIOR
+
+This is the most important behavioral consequence of removing in-repository integrity metadata.
+
+SCENARIO:
+
+Machine A:
+- Generate AI-Only handoff.
+- Ledger is stored locally.
+- Commit ai-audit/.
+- Push to Git.
+
+Machine B:
+- Clone repository.
+- Receives ai-audit/.
+- Does NOT receive Machine A's local ledger.
+
+Expected behavior:
+
+AI DISCOVERY:
+Works. The repository contains the handoff and root pointer.
+

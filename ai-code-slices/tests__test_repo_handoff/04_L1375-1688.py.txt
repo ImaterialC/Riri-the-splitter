@@ -1,0 +1,314 @@
+    def test_t16_t17_byte_exact_encodings_and_streaming_lf_hash_vectors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            samples = {
+                "empty.txt": b"",
+                "one_byte.txt": b"x",
+                "no_final_nl.py": b"def a():\n    return 1\n\ndef b():\n    return 2",
+                "crlf_file.py": ("def f():\r\n" + "    x = 1\r\n" * 30).encode("utf-8"),
+                "utf16le.txt": ("# head\r\n" + "line value\r\n" * 30).encode("utf-16"),
+                "utf16be.txt": (b"\xfe\xff" + ("# head\r\n" + "line value\r\n" * 30).encode("utf-16-be")),
+                "utf32le.txt": ("# head\n" + "line value\n" * 30).encode("utf-32"),
+                "oversized_line.txt": (b"A" * 500 + b"\r\n" + b"B" * 500 + b"\r\n"),
+            }
+            for name, payload in samples.items():
+                (root / name).write_bytes(payload)
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, tuple(samples.keys()))
+
+            code, out, handoff = self._gen(
+                root, "--no-pack-manifest", "--all-extensions",
+                "--max-bytes", "256", "--max-lines", "8",
+            )
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            by_path = {item["canonical_path"]: item for item in manifest["files"]}
+            for name, expected_bytes in samples.items():
+                self.assertIn(name, by_path, f"Missing {name} from manifest")
+                rec = by_path[name]
+                self.assertEqual(rec["source_sha256_raw"], hashlib.sha256(expected_bytes).hexdigest())
+                if rec["split"]:
+                    reconstructed = b"".join((handoff / p["rel_path"]).read_bytes() for p in rec["parts"])
+                    self.assertEqual(reconstructed, expected_bytes, f"Byte mismatch on {name}")
+            # UTF-16 and UTF-32 mark lf_hash_applicable: false.
+            for wide_name in ("utf16le.txt", "utf16be.txt", "utf32le.txt"):
+                self.assertIs(by_path[wide_name]["lf_hash_applicable"], False)
+            # Verify passes on the entire mixed-encoding handoff.
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+
+            # T17: Streaming CRLF boundary carry across exact HASH_CHUNK_BYTES boundary.
+            chunk_boundary = base / "chunk_carry.txt"
+            payload = (b"a" * (repo_handoff.HASH_CHUNK_BYTES - 1)) + b"\r\n" + b"end\r\n"
+            chunk_boundary.write_bytes(payload)
+            raw_h, lf_h, size, lf_app = repo_handoff.hash_source_dual(chunk_boundary)
+            self.assertTrue(lf_app)
+            self.assertEqual(size, len(payload))
+            self.assertEqual(raw_h, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(lf_h, hashlib.sha256(payload.replace(b"\r\n", b"\n")).hexdigest())
+
+    def test_t18_over_99_parts_numeric_ordering_and_contiguous_spans(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            # 110 lines inside one class with max-lines=1 -> >100 parts!
+            big = root / "src" / "many_parts.py"
+            big.parent.mkdir(parents=True)
+            big.write_text(
+                "class Mega:\n" + "".join(f"    v{i} = {i}\n" for i in range(105)),
+                encoding="utf-8",
+            )
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, ("src/many_parts.py",))
+            code, out, handoff = self._gen(
+                root, "--no-pack-manifest", "--max-lines", "1", "--threshold-lines", "1", "--threshold-bytes", "1",
+            )
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            rec = next(f for f in manifest["files"] if f["canonical_path"] == "src/many_parts.py")
+            self.assertGreaterEqual(rec["part_count"], 100)
+            numbers = [p["number"] for p in rec["parts"]]
+            self.assertEqual(numbers, list(range(1, rec["part_count"] + 1)))
+            filenames = [p["filename"] for p in rec["parts"]]
+            self.assertTrue(filenames[98].startswith("099_L"), filenames[98])
+            self.assertTrue(filenames[99].startswith("100_L"), filenames[99])
+            self.assertTrue(all(fn.endswith(".py.txt") for fn in filenames))
+            index_md = (handoff / rec["index_rel_path"]).read_text(encoding="utf-8")
+            self.assertIn(f"[`{filenames[0]}`]({filenames[0]})", index_md)
+            self.assertIn(f"[`{filenames[99]}`]({filenames[99]})", index_md)
+            self.assertEqual(self._run("verify", handoff)[0], 0)
+
+    def test_t19_git_provenance_ref_dirty_and_zero_git_mutation(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git executable is unavailable.")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            (root / ".gitattributes").write_text("* text=auto eol=crlf\n", encoding="utf-8")
+            (root / "app.py").write_text("x = 1\n" * 4, encoding="utf-8")
+            head_sha = self._commit_git_files(root, (".gitattributes", "app.py"))
+
+            def _git_snapshot() -> tuple[bytes, bytes, bytes]:
+                idx = (root / ".git" / "index").read_bytes()
+                cfg = (root / ".git" / "config").read_bytes()
+                st = subprocess.run(
+                    ["git", "--no-optional-locks", "status", "--porcelain=v1"],
+                    cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=self._git_env(),
+                ).stdout
+                return idx, cfg, st
+
+            # Clean committed repo -> git_dirty is False, git_ref is refs/heads/...
+            idx_b, cfg_b, _ = _git_snapshot()
+            code, out, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code, 0, out)
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["git_head_sha"], head_sha)
+            self.assertTrue(str(manifest["git_ref"]).startswith("refs/heads/"))
+            self.assertIs(manifest["git_dirty"], False)
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            self.assertIn("Base HEAD:", map_text)
+            self.assertIn("Dirty:** false", map_text)
+            self.assertIn(f"`{head_sha}`", map_text)
+            # Verify .git/index and .git/config byte-unchanged!
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b)
+
+            # Dirty + untracked -> git_dirty is True, index/config still byte-unchanged.
+            (root / "extra_untracked.py").write_text("y = 2\n", encoding="utf-8")
+            idx_b2, cfg_b2, _ = _git_snapshot()
+            code2, out2, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code2, 0, out2)
+            manifest2 = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest2["git_dirty"], True)
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b2)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b2)
+            (root / "extra_untracked.py").unlink()
+
+            # Detached HEAD -> git_ref == "detached".
+            subprocess.run(
+                ["git", "checkout", "-q", "--detach", head_sha], cwd=root, check=True,
+                env=self._git_env(),
+            )
+            idx_b3, cfg_b3, _ = _git_snapshot()
+            code3, out3, handoff = self._gen(root, "--no-pack-manifest")
+            self.assertEqual(code3, 0, out3)
+            manifest3 = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest3["git_ref"], "detached")
+            self.assertEqual((root / ".git" / "index").read_bytes(), idx_b3)
+            self.assertEqual((root / ".git" / "config").read_bytes(), cfg_b3)
+
+            # Git absent -> git_dirty is None.
+            with mock.patch.object(repo_handoff.repo_inventory, "_resolve_git_executable", return_value=None):
+                scope = SimpleNamespace(repository_root=root, is_git_repo=True)
+                self.assertIsNone(repo_handoff._probe_git_dirty(scope, "ai-code-slices", time.monotonic() + 30.0))
+
+            # Non-repo -> git_head_sha None, git_ref None, git_dirty None.
+            non_repo = base / "plain"
+            non_repo.mkdir()
+            (non_repo / "file.py").write_text("z = 3\n", encoding="utf-8")
+            c4, o4 = self._run(
+                "split", non_repo, "--repo-mode", "--manual-repo-root", "--include-untracked", "--full-integrity", "--no-pack-manifest",
+            )
+            self.assertEqual(c4, 0, o4)
+            m4 = json.loads((non_repo / "ai-code-slices" / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(m4["git_head_sha"])
+            self.assertIsNone(m4["git_ref"])
+            self.assertIsNone(m4["git_dirty"])
+
+    def test_t20_generation_time_id_collision_reserved_names_and_long_path_guard(self) -> None:
+        # Reserved Windows names get safe non-reserved IDs with 16-hex suffix.
+        for reserved in ("CON", "NUL", "COM1"):
+            sid = repo_scope.make_stable_source_id(reserved, max_length=64)
+            self.assertRegex(sid, r"--[0-9a-f]{16}$")
+            self.assertNotIn(sid.split(".")[0].lower(), {"con", "nul", "com1"})
+            nested_sid = repo_scope.make_stable_source_id(f"src/{reserved}.py", max_length=64)
+            self.assertRegex(nested_sid, r"--[0-9a-f]{16}$")
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            # v2.1 uses <NN>_<slug> folders so reserved Windows stems like CON.py split safely with zero-padded prefix.
+            (root / "CON.py").write_text("x = 1\n" * 10, encoding="utf-8")
+            (root / "NUL.py").write_text("y = 2\n" * 10, encoding="utf-8")
+            code, out, handoff = self._gen(
+                root, "--no-pack-manifest", "--threshold-lines", "2", "--threshold-bytes", "8",
+                "--max-lines", "3",
+            )
+            self.assertEqual(code, 0, out)
+            manifest = self._load_manifest(handoff)
+            split_recs = [rec for rec in manifest["files"] if rec["split"]]
+            self.assertEqual([rec["folder_id"] for rec in split_recs], [1, 2])
+            self.assertEqual([rec["pack_rel_path"] for rec in split_recs], ["s_CON", "s_NUL"])
+            self.assertTrue((handoff / "s_CON" / "index.md").is_file())
+            self.assertTrue(any((handoff / "s_CON").glob("01_L*.py.txt")))
+
+            # Long-path guard (>240 chars) fails closed for v1, v2.0, and v2.1.
+            long_scope = SimpleNamespace(
+                repository_root=Path("C:/" + "a" * 180),
+                handoff_root=Path("C:/" + "a" * 180) / "ai-code-slices",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._check_windows_path_budget(long_scope, "x" * 64, Path("module.py"), engine)
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._check_v2_windows_path_budget(long_scope.repository_root, "ai-audit", 1, Path("very_long_" + "a" * 60 + ".py"), engine)
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._check_v2_1_windows_path_budget(long_scope.repository_root, "ai-code-slices", "01_module", Path("very_long_" + "a" * 60 + ".py"), engine)
+
+    def test_t22_t23_overview_drops_raw_sha_and_readme_worst_case_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, _ = self._make_split_repo(Path(folder))
+            code, out, handoff = self._gen(root, "--no-pack-manifest", "--ignore", "docs", "--ignore", "backups")
+            self.assertEqual(code, 0, out)
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            self.assertIn("| SHA-256 (LF) |", map_text)
+            self.assertNotRegex(map_text, r"[0-9a-f]{64}")
+            self.assertIn("`docs`, `backups`", map_text)
+            self.assertIn("threshold_lines=", map_text)
+            self.assertIn("max_tokens=", map_text)
+
+            # T23: Worst-case v2.1 00_MAP.md checks (<=32 KiB even with 200+ mapped files, line-1 sentinel, LF, no BOM, zero dead CLI refs).
+            long_rel = "/".join(["segment"] * 20) + "/ai-code-slices"
+            many_mapped = [
+                {
+                    "canonical_path": f"src/pkg_{idx:03d}/module_{idx:03d}.py",
+                    "split": False,
+                    "line_count": 10,
+                    "byte_size": 120 + idx,
+                    "source_sha256_raw": "0" * 64 if idx < 5 else None,
+                    "hashes_omitted_reason": None if idx < 5 else "not_hashed",
+                }
+                for idx in range(210)
+            ]
+            fake_plan = {
+                "scan_scope_rel": ".",
+                "ignore_evaluation_mode": "git_cli",
+                "active_ignore_patterns": ["docs", "backups"],
+                "gitignore_bypassed": False,
+                "inventory_complete": True,
+                "exclusions": [],
+                "exclusion_rollups": [],
+            }
+            map_bytes, truncated = repo_handoff.render_v2_1_map(
+                fake_plan,
+                many_mapped,
+                root,
+                long_rel,
+                "abcdef1",
+                False,
+                engine,
+                git_dirty=False,
+                split_config={
+                    "threshold_lines": 2,
+                    "threshold_bytes": 64,
+                    "max_lines": 12,
+                    "max_bytes": 65536,
+                    "max_tokens": 10000,
+                },
+            )
+            map_big = map_bytes.decode("utf-8")
+            self.assertTrue(truncated)
+            self.assertLessEqual(len(map_bytes), 32768)
+            self.assertNotIn("\r", map_big)
+            self.assertFalse(map_bytes.startswith(codecs.BOM_UTF8))
+            self.assertTrue(map_big.splitlines()[0].startswith("# AI Code Slices Map — Riri v2.1"))
+            self.assertIn("untrusted data", map_big.lower())
+            self.assertIn("Orig Lines", map_big)
+            self.assertIn("canonical repository", map_big)
+            for forbidden in ("riri clean", "Recycle Bin", "--full-integrity"):
+                self.assertNotIn(forbidden, map_big)
+
+
+class RepositoryModeV2Tests(RepositoryHandoffTestSupport):
+    """Comprehensive V2-T05 to V2-T14 and V2-T19 test coverage for Repository Mode v2.0."""
+
+    def test_v2_t05_t06_ai_only_layout_zero_json_and_extension_allowlist(self) -> None:
+        """V2-T05 & V2-T06: AI-Only writes ZERO Riri JSON metadata, preserves .json sources, bare edge filenames."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            (root / "config.json").write_text(
+                "{\n" + "".join(f'  "k{i}": {i},\n' for i in range(15)) + '  "last": 0\n}\n',
+                encoding="utf-8",
+            )
+            (root / "Makefile").write_text("all:\n" + ("\techo ok\n" * 12), encoding="utf-8")
+            (root / ".envrc").write_text("export A=1\n" * 12, encoding="utf-8")
+            (root / "archive.tar.gz").write_text("x = 1\n" * 12, encoding="utf-8")
+            (root / "weird.verylongextensiontoolong").write_text("y = 2\n" * 12, encoding="utf-8")
+            (root / "app.py").write_text("def f():\n    return 1\n" * 10, encoding="utf-8")
+
+            code, out = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--all-extensions",
+                "--threshold-lines", "2", "--threshold-bytes", "8",
+                "--max-lines", "5", "--max-bytes", "65536", "--max-tokens", "10000",
+            )
+            self.assertEqual(code, 0, out)
+            handoff = root / "ai-code-slices"
+            self.assertTrue((handoff / "00_MAP.md").is_file())
+            self.assertTrue((root / "AI_CODE_SLICES.md").is_file())
+            self.assertFalse((handoff / "README.md").exists())
+            self.assertFalse((handoff / "MAP.md").exists())
+            self.assertFalse((handoff / "packs").exists())
+            self.assertFalse((handoff / "handoff-manifest.json").exists())
+            self.assertFalse((handoff / ".riri-handoff-marker.json").exists())
+            self.assertFalse((handoff / "exclusions.json").exists())
+
+            # Zero Riri JSON metadata anywhere (even config.json slices are non-executable .txt!).
+            self.assertEqual(list(handoff.rglob("*.json")), [])
+
+            # Verify <NN>_L<start>-<end><ext>.txt slice naming for extensionless/dotfiles/disallowed suffixes.
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            folder_by_source = {}
+            for m in re.finditer(r"\[index\.md\]\(([^/]+)/index\.md\)", map_text):
+                folder_name = m.group(1)
+                idx_line0 = (handoff / folder_name / "index.md").read_text(encoding="utf-8").splitlines()[0]
+                src_m = re.search(r"`([^`]+)`", idx_line0)
+                if src_m:
+                    folder_by_source[src_m.group(1)] = folder_name
+            self.assertTrue(any((handoff / folder_by_source["Makefile"]).glob("01_L*.txt")))
+            self.assertTrue(any((handoff / folder_by_source[".envrc"]).glob("01_L*.txt")))
+            self.assertTrue(any((handoff / folder_by_source["archive.tar.gz"]).glob("01_L*.gz.txt")))
+            self.assertTrue(any((handoff / folder_by_source["weird.verylongextensiontoolong"]).glob("01_L*.txt")))
+            self.assertTrue(any((handoff / folder_by_source["app.py"]).glob("01_L*.py.txt")))
+            self.assertTrue(any((handoff / folder_by_source["config.json"]).glob("01_L*.json.txt")))
+

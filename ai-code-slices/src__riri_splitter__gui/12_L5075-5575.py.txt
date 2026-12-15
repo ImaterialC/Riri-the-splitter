@@ -1,0 +1,501 @@
+    def _render_ci_status_card(self, repo: "Repository") -> None:
+        if repo.root is None:
+            self.ci_slug_var.set("Not a Git repository")
+            self.ci_branch_var.set("—")
+            self.ci_workflow_var.set("—")
+            self.ci_git_sync_var.set("—")
+            self.ci_pin_var.set("—")
+            self.ci_pr_status_var.set("—")
+            self.ci_mirrors_var.set("—")
+            self.ci_gitignore_var.set("—")
+            self.ci_legacy_var.set("—")
+            self.ci_sync_badge.set("No repository")
+            if repo.warnings:
+                self.ci_notice.set("warning", " ".join(repo.warnings))
+            return
+
+        if repo.root is not None:
+            self._ci_suppress_dirty = True
+            try:
+                self.ci_repo_path.set(str(repo.root))
+            finally:
+                self._ci_suppress_dirty = False
+        self.ci_slug_var.set(f"github.com/{repo.slug}" if repo.slug else "Not a GitHub.com origin (use CLI fallback)")
+        self.ci_branch_var.set(repo.default_branch or "Unknown (enter explicitly below)")
+
+        caller = repo.caller
+        if caller is None:
+            self.ci_workflow_var.set("Unknown")
+            self.ci_pin_var.set("—")
+            self.ci_pr_status_var.set("—")
+        elif caller.ownership == "absent":
+            self.ci_workflow_var.set("Absent (.github/workflows/riri-ai-slices.yml)")
+            self.ci_pin_var.set("Bundled v4.0.74 on install")
+            self.ci_pr_status_var.set("Available on install")
+        elif caller.ownership == "legacy_riri_standalone":
+            self.ci_workflow_var.set("Legacy v4.0.69 standalone (ready to migrate)")
+            self.ci_pin_var.set("Standalone (upgrade to v4.0.74)")
+            self.ci_pr_status_var.set("Available after migration")
+        elif caller.ownership == "riri_canonical_active":
+            self.ci_workflow_var.set(f"Canonical active (branch: {caller.branch})")
+            pin_short = caller.pin[:12]
+            note = caller.comment.strip() or "(no comment)"
+            warn = f" [{'; '.join(caller.warnings)}]" if caller.warnings else ""
+            self.ci_pin_var.set(f"{pin_short} {note}{warn}")
+            if caller.settings and caller.settings.pr_mirrors_enabled:
+                self.ci_pr_status_var.set("Enabled (pr<N>-ai-slices, auto-delete on close)")
+            else:
+                self.ci_pr_status_var.set("Disabled" + (" (manual teardown input retained)" if caller.manual_pr else ""))
+        elif caller.ownership == "riri_canonical_paused":
+            branch = caller.branch or repo.default_branch or "<default_branch>"
+            self.ci_workflow_var.set(
+                f"Paused locally — commit and push to {branch} to apply on GitHub"
+            )
+            pin_short = caller.pin[:12]
+            note = caller.comment.strip() or "(no comment)"
+            warn = f" [{'; '.join(caller.warnings)}]" if caller.warnings else ""
+            self.ci_pin_var.set(f"{pin_short} {note}{warn}")
+            if caller.settings and caller.settings.pr_mirrors_enabled:
+                self.ci_pr_status_var.set("Paused with workflow (will restore on Resume)")
+            else:
+                self.ci_pr_status_var.set("Disabled")
+        else:
+            self.ci_workflow_var.set(f"Custom / unowned (blocked: {caller.reason})")
+            self.ci_pin_var.set("—")
+            self.ci_pr_status_var.set("—")
+
+        self.ci_git_sync_var.set(repo.sync)
+        if repo.mirrors is None:
+            self.ci_mirrors_var.set("Unknown (offline or probe failed)")
+        elif repo.mirrors == ():
+            self.ci_mirrors_var.set("Absent (verified)")
+        else:
+            self.ci_mirrors_var.set(", ".join(repo.mirrors))
+
+        blocked_ignores = [c for c in repo.ignores if c.blocked]
+        local_excludes = [c for c in repo.ignores if c.local_only]
+        if blocked_ignores:
+            self.ci_gitignore_var.set(
+                f"Blocked by .gitignore ({len(blocked_ignores)} target(s); reviewed exception offered on write)"
+            )
+        elif local_excludes:
+            self.ci_gitignore_var.set("Local .git/info/exclude hit (not committed; .gitignore unchanged)")
+        elif repo.ignores:
+            self.ci_gitignore_var.set("Visible (all targets unignored)")
+        else:
+            self.ci_gitignore_var.set("Unknown")
+
+        if repo.legacy:
+            self.ci_legacy_var.set(", ".join(f"{n} ({st})" for n, st in repo.legacy))
+        else:
+            self.ci_legacy_var.set("None")
+
+        if repo.warnings:
+            self.ci_notice.set("warning", " | ".join(repo.warnings))
+
+    def _invalidate_ci_preview_and_secret_ack(self, *, preserve_warning: bool = True) -> None:
+        self._ci_preview_binding = None
+        self._ci_secret_ack_binding = None
+        self.ci_secret_ack.set(False)
+        if hasattr(self, "ci_preview_box"):
+            self.ci_preview_box.grid_remove()
+        for var in self.ci_preview_metrics.values():
+            var.set("—")
+        self.ci_preview_note.set("")
+        if preserve_warning and (self._ci_secret_warnings or self._ci_secret_stale_obligation):
+            self._ci_secret_stale_obligation = True
+            if hasattr(self, "ci_secret_label"):
+                self.ci_secret_label.configure(
+                    text=(
+                        "SECRET-PATTERN WARNING (stale): Settings changed or preview did not complete. "
+                        "Run a fresh complete Preview Slices before writing."
+                    )
+                )
+            if hasattr(self, "ci_secret_ack_check"):
+                self.ci_secret_ack_check.configure(state="disabled")
+            if hasattr(self, "ci_secret_frame"):
+                self.ci_secret_frame.grid()
+        else:
+            self._ci_secret_warnings = []
+            self._ci_secret_stale_obligation = False
+            if hasattr(self, "ci_secret_frame"):
+                self.ci_secret_frame.grid_remove()
+
+    def _on_ci_config_changed(self, *_args: Any) -> None:
+        if self._ci_suppress_dirty:
+            return
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+        self._refresh_ci_capabilities()
+
+    def _toggle_ci_budgets(self) -> None:
+        expanded = not self.ci_budgets_expanded.get()
+        self.ci_budgets_expanded.set(expanded)
+        if expanded:
+            self.ci_budgets_frame.grid()
+            self.ci_budgets_toggle_btn.configure(text="Hide Slice Budgets (Omitted when default)")
+        else:
+            self.ci_budgets_frame.grid_remove()
+            self.ci_budgets_toggle_btn.configure(text="Show Slice Budgets (Omitted when default)")
+        self._schedule_geometry_floor_update()
+
+    def _ci_secret_ack_toggled(self) -> None:
+        if self.ci_secret_ack.get() and self._ci_preview_binding is not None:
+            digest = hashlib.sha256(
+                json.dumps(self._ci_secret_warnings, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            self._ci_secret_ack_binding = (*self._ci_preview_binding, digest)
+        else:
+            self._ci_secret_ack_binding = None
+        self._refresh_ci_capabilities()
+
+    def _is_ci_secret_acked(self) -> bool:
+        if not self._ci_secret_warnings:
+            return False
+        if not self.ci_secret_ack.get() or self._ci_secret_ack_binding is None or self._ci_preview_binding is None:
+            return False
+        digest = hashlib.sha256(
+            json.dumps(self._ci_secret_warnings, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        return self._ci_secret_ack_binding == (*self._ci_preview_binding, digest)
+
+    def _refresh_ci_capabilities(self) -> None:
+        if not hasattr(self, "ci_primary_btn"):
+            return
+        action_bar = getattr(self, "ci_actions_bar", None)
+        previous_action_labels = (
+            tuple(str(widget.cget("text")) for widget in action_bar._items)
+            if action_bar is not None else ()
+        )
+        repo = self._ci_repo
+        unsaved = False
+        try:
+            settings = self._ci_settings_from_ui()
+            if repo and repo.caller and repo.caller.settings is not None:
+                unsaved = settings != repo.caller.settings
+                self.ci_sync_badge.set(
+                    "Unsaved edits" if (unsaved or self.ci_update_pin.get()) else "Synced with .yml"
+                )
+            elif repo and repo.caller:
+                self.ci_sync_badge.set(
+                    "Unsaved (not installed)" if repo.caller.ownership == "absent" else "Migration ready"
+                )
+        except Exception as exc:
+            self.ci_sync_badge.set(f"Invalid setting: {exc}")
+            unsaved = True
+
+        caps = compute_ci_capabilities(
+            repo,
+            explicit_branch=self.ci_explicit_branch.get(),
+            unsaved_edits=unsaved,
+            update_pin=bool(self.ci_update_pin.get()),
+            secret_warning_count=len(self._ci_secret_warnings),
+            secret_acked=self._is_ci_secret_acked(),
+            stale_previously_warned=bool(self._ci_secret_stale_obligation),
+            busy=bool(self.busy),
+            mutating=bool(self._ci_mutation_active),
+        )
+        self.ci_primary_btn.configure(
+            text=caps["primary_label"],
+            state="normal" if caps["primary_enabled"] else "disabled",
+        )
+        self.ci_secondary_trigger_btn.configure(
+            text=caps["secondary_trigger_label"],
+            state="normal" if caps["secondary_trigger_enabled"] else "disabled",
+        )
+        self.ci_uninstall_btn.configure(state="normal" if caps["uninstall_enabled"] else "disabled")
+        self.ci_preview_btn.configure(state="normal" if caps["preview_enabled"] else "disabled")
+        self.ci_clean_legacy_btn.configure(state="normal" if caps["clean_legacy_enabled"] else "disabled")
+        self.ci_preview_yaml_btn.configure(state="normal" if (repo and repo.root is not None) else "disabled")
+        self.ci_copy_cli_btn.configure(state="normal" if caps["can_copy_cli"] else "disabled")
+        self.ci_copy_prompt_btn.configure(state="normal" if caps["handoff_helpers_enabled"] else "disabled")
+        self.ci_copy_map_btn.configure(state="normal" if caps["handoff_helpers_enabled"] else "disabled")
+        if self.ci_cancel_button is not None:
+            self.ci_cancel_button.configure(state="normal" if caps["cancel_enabled"] else "disabled")
+        if caps["pin_upgrade_available"]:
+            self.ci_pin_upgrade_check.grid()
+        else:
+            self.ci_pin_upgrade_check.grid_remove()
+        if action_bar is not None:
+            current_action_labels = tuple(str(widget.cget("text")) for widget in action_bar._items)
+            if current_action_labels != previous_action_labels:
+                action_bar.relayout()
+
+    def _ci_copy_with_feedback(
+        self,
+        title: str,
+        text: str,
+        button: Optional[ttk.Button] = None,
+    ) -> bool:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self.status.set(f"Copied {title} to clipboard (zero repository files modified).")
+            self._log(f"[CI] Copied {title} to clipboard.")
+            if button is not None:
+                original = str(button.cget("text"))
+                if original != "Copied ✓":
+                    self.toast.flash_button(button, original)
+            return True
+        except tk.TclError:
+            self.status.set(f"Clipboard unavailable; opened selectable copy dialog for {title}.")
+            self._show_selectable_copy_dialog(title, text)
+            return False
+
+    def _show_selectable_copy_dialog(self, title: str, text: str) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Clipboard is unavailable. Select and copy the text below manually; no files were modified.",
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+        text_box = tk.Text(frame, width=78, height=14, wrap="word")
+        text_box.insert("1.0", text)
+        text_box.tag_add("sel", "1.0", "end-1c")
+        text_box.configure(state="disabled")
+        text_box.pack(fill="both", expand=True)
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(8, 0))
+
+        def _select_all() -> None:
+            text_box.configure(state="normal")
+            text_box.tag_add("sel", "1.0", "end-1c")
+            text_box.configure(state="disabled")
+            text_box.focus_set()
+
+        ttk.Button(buttons, text="Select All", command=_select_all).pack(side="left")
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+
+    def _ci_preview_yaml(self) -> None:
+        repo = self._ci_repo
+        if repo is None or repo.root is None or repo.caller is None:
+            self.ci_notice.set("warning", "Inspect a repository first.")
+            return
+        from .repo_ci_workflow import WorkflowError, render_workflow
+
+        try:
+            settings = self._ci_settings_from_ui()
+            action = (
+                "install" if repo.caller.ownership == "absent"
+                else ("migrate" if repo.caller.ownership == "legacy_riri_standalone" else "update")
+            )
+            branch = repo.default_branch or self.ci_explicit_branch.get().strip()
+            rendered = render_workflow(
+                repo.caller, action, branch, settings, update_pin=bool(self.ci_update_pin.get()),
+            ).decode("utf-8-sig")
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+        self._show_selectable_copy_dialog("YAML Preview (Read-Only)", rendered)
+
+    def _ci_copy_cli_command(self) -> None:
+        repo = self._ci_repo
+        if repo is None or repo.root is None:
+            self.ci_notice.set("warning", "Select a folder first.")
+            return
+        from .repo_ci_workflow import WorkflowError, build_cli_command
+
+        raw_profile = self._slot_raw_repo[self.active_profile] if 0 <= self.active_profile < len(self._slot_raw_repo) else {}
+        ci_enabled = bool(repo.caller and repo.caller.ownership in {"riri_canonical_active", "riri_canonical_paused"})
+        try:
+            guidance = build_cli_command(repo.root, raw_profile, ci_enabled=ci_enabled)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", f"Legacy profile value cannot be turned into a CLI option: {exc}")
+            return
+        if guidance.warning:
+            self.ci_notice.set("warning", guidance.warning)
+        self._ci_copy_with_feedback("CLI --repo-mode Command", guidance.command, self.ci_copy_cli_btn)
+
+    def _ci_copy_ai_prompt(self) -> None:
+        repo = self._ci_repo
+        if repo is None or not repo.slug:
+            self.ci_notice.set("warning", "A validated GitHub repository is required.")
+            return
+        from .repo_ci_workflow import WorkflowError, ai_prompt
+
+        pr_on = bool(
+            repo.caller and repo.caller.settings and repo.caller.settings.pr_mirrors_enabled
+        ) or bool(self.ci_pr_mirrors.get())
+        try:
+            text = ai_prompt(repo.slug, pr_mirrors_enabled=pr_on)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+        self._ci_copy_with_feedback("AI Prompt", text, self.ci_copy_prompt_btn)
+
+    def _ci_copy_map_url(self) -> None:
+        repo = self._ci_repo
+        if repo is None or not repo.slug:
+            self.ci_notice.set("warning", "A validated GitHub repository is required.")
+            return
+        from .repo_ci_workflow import WorkflowError, map_url
+
+        try:
+            url = map_url(repo.slug)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+        self._ci_copy_with_feedback("00_MAP.md URL", url, self.ci_copy_map_btn)
+
+    def _ci_copy_post_write_git(self) -> None:
+        text = self.ci_post_write_text.get()
+        if text:
+            self._ci_copy_with_feedback("Git commands", text, self.ci_copy_git_btn)
+
+    def _ci_open_actions_for_slug(self, slug: str) -> None:
+        from .repo_ci_workflow import WorkflowError, _slug
+
+        try:
+            clean_slug = _slug(slug)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+        import webbrowser
+
+        webbrowser.open(f"https://github.com/{clean_slug}/actions")
+
+    def _ci_open_actions_current(self) -> None:
+        if self._ci_repo and self._ci_repo.slug:
+            self._ci_open_actions_for_slug(self._ci_repo.slug)
+
+    def _ci_preview_slices(self) -> None:
+        if self._closing or self.busy or self._ci_mutation_active:
+            return
+        repo = self._ci_repo
+        if repo is None or repo.root is None:
+            self.ci_notice.set("warning", "Select and inspect a Git repository first.")
+            return
+        from .repo_ci_workflow import WorkflowError, build_ci_preview_argv
+
+        try:
+            settings = self._ci_settings_from_ui()
+            argv = build_ci_preview_argv(repo.root, settings)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+        self.ci_notice.clear()
+        settings_key = self._ci_settings_key(settings)
+        gen = self._ci_generation
+        root_str = str(repo.root)
+        self._run_engine(
+            argv,
+            "ci_preview",
+            workspace="ci",
+            ci_generation=gen,
+            ci_root=root_str,
+            ci_settings_key=settings_key,
+        )
+
+    def _show_ci_preview(self, plan: Mapping[str, Any], settings_key: str) -> None:
+        repo = self._ci_repo
+        if repo is None or repo.root is None:
+            return
+        try:
+            current_key = self._ci_settings_key(self._ci_settings_from_ui())
+        except Exception:
+            return
+        if current_key != settings_key:
+            self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+            return
+        view = plan_to_estimate_view(plan)
+        repo_canon = _canonical_path_str(repo.root)
+        self._ci_preview_binding = (self._ci_generation, str(repo.root), settings_key) if view["inventory_complete"] else None
+        self.ci_preview_metrics["selected"].set(
+            f"{view['selected_file_count']:,}" if "selected_file_count" in plan else "Unavailable"
+        )
+        self.ci_preview_metrics["split"].set(
+            f"{view['split_file_count']:,}" if "split_file_count" in plan else "Unavailable"
+        )
+        self.ci_preview_metrics["parts"].set(
+            f"~{view['projected_parts']:,}" if "projected_parts" in plan else "Unavailable"
+        )
+        self.ci_preview_metrics["tokens"].set(
+            f"~{view['estimated_tokens']:,}" if view["estimated_tokens"] is not None else "Unavailable"
+        )
+        if not view["inventory_complete"]:
+            self.ci_preview_box.configure(text="CI Slices Preview (Incomplete — Truncated)")
+            trunc = ", ".join(str(r) for r in view["truncation_reasons"]) or "inventory incomplete"
+            self.ci_notice.set("warning", f"CI Preview did not complete full inventory ({trunc}).")
+        else:
+            self.ci_preview_box.configure(text="CI Slices Preview (Read-Only Dry Run)")
+        notes = [
+            "Local working-tree preview — GitHub Actions runs on the pushed default branch (or PR head).",
+            f"Inventory: {'complete' if view['inventory_complete'] else 'incomplete'}.",
+        ]
+        if view["truncation_reasons"]:
+            notes.append("Truncation: " + ", ".join(str(r) for r in view["truncation_reasons"]) + ".")
+        if view["confirmation_reasons"]:
+            notes.append("Broad-run notes: " + ", ".join(str(r) for r in view["confirmation_reasons"]) + ".")
+        if view["requires_untracked_opt_in"]:
+            notes.append("Untracked/global ignore uncertainty detected.")
+        if repo.legacy_state != "none":
+            notes.append(f"Existing local handoff state: {repo.legacy_state}.")
+        self.ci_preview_note.set(" ".join(notes))
+        self.ci_preview_box.grid()
+
+        secrets = list(view.get("secret_warnings", []))
+        self._ci_secret_ack_binding = None
+        self.ci_secret_ack.set(False)
+        if secrets:
+            self._ci_secret_warnings = secrets
+            self._ci_secret_repo_root = repo_canon
+            self._ci_secret_stale_obligation = not view["inventory_complete"]
+            if view["inventory_complete"]:
+                self.ci_secret_label.configure(
+                    text=f"SECRET-PATTERN WARNING: {len(secrets)} match(es) detected in candidate files. Review paths before publishing."
+                )
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="normal")
+            else:
+                self.ci_secret_label.configure(
+                    text=(
+                        f"SECRET-PATTERN WARNING ({len(secrets)} match(es); incomplete inventory): "
+                        "Run a complete Preview Slices before publishing."
+                    )
+                )
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="disabled")
+            self.ci_secret_frame.grid()
+        elif view["inventory_complete"]:
+            self._ci_secret_warnings = []
+            self._ci_secret_stale_obligation = False
+            self._ci_secret_repo_root = repo_canon
+            if hasattr(self, "ci_secret_ack_check"):
+                self.ci_secret_ack_check.configure(state="normal")
+            self.ci_secret_frame.grid_remove()
+        else:
+            # Incomplete preview with 0 new matches must never clear a prior warning obligation.
+            if getattr(self, "_ci_secret_stale_obligation", False) or self._ci_secret_warnings:
+                self._ci_secret_stale_obligation = True
+                if hasattr(self, "ci_secret_ack_check"):
+                    self.ci_secret_ack_check.configure(state="disabled")
+                self.ci_secret_frame.grid()
+            else:
+                self.ci_secret_frame.grid_remove()
+
+        # Read-only off-thread doc-banner check with immutable dispatch snapshot
+        repo_root = repo.root
+        banner_gen = self._ci_generation
+        banner_root = repo_canon
+        banner_settings_key = settings_key
+
+        def banner_worker() -> None:
+            try:
+                res = check_repo_doc_banners(repo_root, "ai-code-slices")
+                self.messages.put(("ci_doc_banner_done", (banner_gen, banner_root, banner_settings_key, res)))
+            except Exception:
+                pass
+
+        threading.Thread(target=banner_worker, daemon=True).start()
+        self.status.set(
+            f"CI Preview complete: {view['selected_file_count']:,} selected · "
+            f"{view['split_file_count']:,} split · ~{view['projected_parts']:,} parts."
+        )
+        self._refresh_ci_capabilities()
+

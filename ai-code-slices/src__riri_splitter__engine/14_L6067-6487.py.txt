@@ -1,0 +1,421 @@
+def cmd_verify(args: argparse.Namespace) -> int:
+    requested_part_dir = Path(args.part_dir).expanduser().absolute()
+    try:
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
+        part_dir = requested_part_dir.resolve()
+        marker_path = part_dir / repo_inventory.HANDOFF_MARKER_FILENAME
+        try:
+            marker_info = os.lstat(marker_path)
+        except FileNotFoundError:
+            marker_info = None
+        if marker_info is not None:
+            if repo_publish._is_reparse(marker_path, marker_info) or not stat.S_ISREG(marker_info.st_mode):
+                print("[ERROR] Repository handoff marker is unsafe or not a regular file.")
+                return 2
+            from . import repo_handoff
+            return repo_handoff.verify_repository_handoff(
+                part_dir,
+                check_stale=bool(getattr(args, "check_stale", False)),
+                engine_module=sys.modules[__name__],
+            )
+        if (
+            repo_ledger.find_ledger_for_handoff_path(part_dir) is not None
+            or (part_dir.is_dir() and repo_inventory._is_v2_handoff_sentinel_dir(part_dir))
+        ):
+            from . import repo_handoff
+            return repo_handoff.verify_repository_handoff(
+                part_dir,
+                check_stale=bool(getattr(args, "check_stale", False)),
+                engine_module=sys.modules[__name__],
+            )
+        repo_pack_state = _detect_manifest_free_repo_pack(part_dir)
+        if repo_pack_state is not None:
+            parent_handoff, missing_mode = repo_pack_state
+            if missing_mode == "ai_only":
+                print(
+                    f"[ERROR] Pack '{part_dir.name}' was generated in AI-Only Repository Mode without a per-pack {SOURCE_MANIFEST}. "
+                    f"Verify the parent Repository Mode handoff root instead ({parent_handoff}), or regenerate with --full-integrity."
+                )
+            elif missing_mode == "omitted":
+                print(
+                    f"[ERROR] Pack '{part_dir.name}' was generated without a per-pack {SOURCE_MANIFEST} "
+                    f"(--no-pack-manifest). Verify the parent Repository Mode handoff root instead "
+                    f"({parent_handoff}), or regenerate the handoff with per-pack {SOURCE_MANIFEST} "
+                    f"enabled (default ON in Full Integrity)."
+                )
+            else:
+                print(
+                    f"[ERROR] Pack '{part_dir.name}' under Repository Mode handoff ({parent_handoff}) "
+                    f"is missing its required per-pack {SOURCE_MANIFEST}. Verify the parent handoff root "
+                    f"or regenerate the handoff."
+                )
+            return 2
+        manifest = load_part_manifest(part_dir)
+        artifacts = _expected_part_artifacts(part_dir, manifest)
+        extended = artifacts["extended_output"]
+        problems: list[str] = []
+        index_filename = artifacts["index_filename"]
+        expected_files = set(artifacts["expected_files"])
+        reconstruction_hash = hashlib.sha256()
+        total_verified_bytes = 0
+        for item in manifest["parts"]:
+            path = part_dir / _safe_manifest_filename(item.get("filename"))
+            expected_files.add(path.name)
+            if path.is_symlink() or _is_junction(path) or not path.is_file():
+                problems.append(f"Missing or unsafe part file: {path.name}")
+                continue
+            try:
+                actual_size = path.stat().st_size
+            except OSError as exc:
+                problems.append(f"Could not inspect part {path.name}: {exc}")
+                continue
+            total_verified_bytes += actual_size
+            if total_verified_bytes > MAX_RECONSTRUCTION_BYTES:
+                problems.append(
+                    f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+                )
+                break
+            if actual_size != item["raw_bytes"]:
+                problems.append(f"Byte-count mismatch: {path.name}")
+            part_hash = hashlib.sha256()
+            try:
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        part_hash.update(chunk)
+                        reconstruction_hash.update(chunk)
+            except OSError as exc:
+                problems.append(f"Could not read part {path.name}: {exc}")
+                continue
+            if part_hash.hexdigest() != item["sha256"]:
+                problems.append(f"Hash mismatch: {path.name}")
+            if extended:
+                context = part_dir / _safe_manifest_filename(item.get("context_filename"))
+                expected_files.add(context.name)
+                if context.is_symlink() or _is_junction(context) or not context.is_file():
+                    problems.append(f"Missing or unsafe context sidecar: {context.name}")
+                else:
+                    try:
+                        if sha256_file(context) != item.get("context_sha256"):
+                            problems.append(f"Context hash mismatch: {context.name}")
+                    except OSError as exc:
+                        problems.append(f"Could not read context sidecar {context.name}: {exc}")
+        try:
+            is_v2_2_pack = manifest.get("layout_version") == 4
+            is_v2_1_pack = manifest.get("layout_version") == 3
+            is_v2_pack = manifest.get("layout_version") == 2
+            index_path = part_dir / index_filename
+            expected_index_text = (
+                render_v2_2_source_index(manifest)
+                if is_v2_2_pack
+                else (
+                    render_v2_1_source_index(manifest)
+                    if is_v2_1_pack
+                    else (
+                        render_v2_source_index(manifest)
+                        if is_v2_pack
+                        else (render_source_index(manifest) if extended else render_compact_source_index(manifest))
+                    )
+                )
+            )
+            if index_path.is_symlink() or _is_junction(index_path):
+                problems.append(f"{index_filename} is a symbolic link or junction")
+            elif _read_text_limited(index_path) != expected_index_text:
+                problems.append(f"{index_filename} differs from generated content")
+            catalog_filename = artifacts["catalog_filename"]
+            if catalog_filename:
+                catalog_path = part_dir / catalog_filename
+                expected_catalog_text = (
+                    render_v2_symbol_catalog(manifest) if is_v2_pack else render_symbol_catalog(manifest)
+                )
+                if catalog_path.is_symlink() or _is_junction(catalog_path) or not catalog_path.is_file():
+                    problems.append(f"Missing or unsafe {catalog_filename}")
+                elif _read_text_limited(catalog_path) != expected_catalog_text:
+                    problems.append(f"{catalog_filename} differs from generated content")
+            manifest_filename = artifacts["manifest_filename"]
+            if manifest_filename:
+                manifest_path = part_dir / manifest_filename
+                if manifest_path.is_symlink() or _is_junction(manifest_path) or not manifest_path.is_file():
+                    problems.append(f"Missing or unsafe {manifest_filename}")
+            readme_filename = artifacts["readme_filename"]
+            if readme_filename:
+                readme_path = part_dir / readme_filename
+                if readme_path.is_symlink() or _is_junction(readme_path) or not readme_path.is_file():
+                    problems.append(f"Missing or unsafe {readme_filename}")
+                elif _read_text_limited(readme_path) != render_ai_readme(manifest):
+                    problems.append(f"{readme_filename} differs from generated content")
+            compact_filename = artifacts["compact_filename"]
+            if compact_filename:
+                compact_path = part_dir / compact_filename
+                if compact_path.is_symlink() or _is_junction(compact_path) or not compact_path.is_file():
+                    problems.append(f"Missing or unsafe {compact_filename}")
+                elif _read_text_limited(compact_path) != _serialize_compact_metadata(manifest):
+                    problems.append("Compact integrity metadata differs from the validated record")
+        except (OSError, UnicodeError, RuntimeError):
+            problems.append("Generated index or AI guide is missing/unreadable")
+        actual_files = {p.name for p in part_dir.iterdir()}
+        problems.extend(f"Unexpected file or directory in part directory: {name}" for name in sorted(actual_files - expected_files))
+        problems.extend(f"Missing generated file: {name}" for name in sorted(expected_files - actual_files))
+        digest = reconstruction_hash.hexdigest()
+        if digest != manifest["source_sha256"]:
+            problems.append("Reconstructed SHA-256 differs from original source SHA-256")
+        if digest != manifest["reconstruction_sha256"]:
+            problems.append("Reconstructed SHA-256 differs from the recorded reconstruction SHA-256")
+        if problems:
+            print("[FAIL] Verification failed:")
+            for problem in problems:
+                print(f" - {problem}")
+            return 1
+        print(f"[OK] {len(manifest['parts'])} parts verified; reconstructed SHA-256 {digest}")
+        print("[OK] Compact index mode." if not extended else "[OK] Extended AI context mode.")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}")
+        return 2
+
+def cmd_join(args: argparse.Namespace) -> int:
+    requested_part_dir = Path(args.part_dir).expanduser().absolute()
+    output = Path(args.output).expanduser().absolute()
+    temp_path: Path | None = None
+    try:
+        # Check the user-selected lexical paths before resolve() can hide links.
+        _assert_no_reparse_points_in_path(requested_part_dir, "part directory")
+        part_dir = requested_part_dir.resolve()
+        _assert_no_reparse_points_in_path(output, "Join output path")
+        resolved_output = output.resolve()
+        if resolved_output == part_dir or part_dir in resolved_output.parents:
+            raise RuntimeError("Join output must be outside the part directory to protect source parts and manifest.")
+        if output.exists() and not args.overwrite:
+            raise FileExistsError(f"Output already exists: {output}; use --overwrite.")
+        repo_pack_state = _detect_manifest_free_repo_pack(part_dir)
+        if repo_pack_state is not None:
+            parent_handoff, missing_mode = repo_pack_state
+            if missing_mode == "ai_only":
+                raise RuntimeError(
+                    f"Cannot join AI-Only Repository Mode pack '{part_dir.name}': per-pack {SOURCE_MANIFEST} "
+                    f"is not generated in AI-Only mode. Regenerate the handoff with --full-integrity to use Join."
+                )
+            if missing_mode == "omitted":
+                raise RuntimeError(
+                    f"Cannot join manifest-free Repository Mode pack '{part_dir.name}': per-pack {SOURCE_MANIFEST} "
+                    f"was omitted (--no-pack-manifest). Regenerate the handoff with --full-integrity "
+                    f"(without --no-pack-manifest) to use Join."
+                )
+            raise RuntimeError(
+                f"Cannot join Repository Mode pack '{part_dir.name}': required per-pack {SOURCE_MANIFEST} "
+                f"is missing. Verify the parent handoff root ({parent_handoff}) or regenerate the handoff."
+            )
+        manifest = load_part_manifest(part_dir)
+        artifacts = _expected_part_artifacts(part_dir, manifest)
+        is_v2_2_pack = manifest.get("layout_version") == 4
+        is_v2_1_pack = manifest.get("layout_version") == 3
+        is_v2_pack = manifest.get("layout_version") == 2
+        # Navigation artifacts are integrity-owned, not optional documentation.
+        # Validate them even when --allow-modified is used for source-part edits.
+        index_name = artifacts["index_filename"]
+        expected_index_text = (
+            render_v2_2_source_index(manifest)
+            if is_v2_2_pack
+            else (
+                render_v2_1_source_index(manifest)
+                if is_v2_1_pack
+                else (
+                    render_v2_source_index(manifest)
+                    if is_v2_pack
+                    else (render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest))
+                )
+            )
+        )
+        if _read_generated_text(part_dir, index_name, "source index") != expected_index_text:
+            raise RuntimeError(f"Join integrity check failed: {index_name} differs from the manifest.")
+        catalog_name = artifacts["catalog_filename"]
+        expected_catalog_text = (
+            render_v2_symbol_catalog(manifest) if is_v2_pack else render_symbol_catalog(manifest)
+        )
+        if catalog_name and _read_generated_text(part_dir, catalog_name, "symbol catalog") != expected_catalog_text:
+            raise RuntimeError(f"Join integrity check failed: {catalog_name} differs from the manifest.")
+        manifest_name = artifacts["manifest_filename"]
+        if manifest_name and not _safe_generated_file(part_dir / manifest_name):
+            raise RuntimeError(f"Join integrity check failed: missing or unsafe {manifest_name}.")
+        readme_name = artifacts["readme_filename"]
+        if readme_name and _read_generated_text(part_dir, readme_name, "AI guide") != render_ai_readme(manifest):
+            raise RuntimeError(f"Join integrity check failed: {readme_name} differs from the manifest.")
+        compact_name = artifacts["compact_filename"]
+        if compact_name and _read_generated_text(part_dir, compact_name, "compact integrity metadata") != _serialize_compact_metadata(manifest):
+            raise RuntimeError("Join integrity check failed: compact metadata differs from the validated record.")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # Recheck after creating missing parents and immediately before staging.
+        _assert_no_reparse_points_in_path(output, "Join output path")
+        fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
+        temp_path = Path(temp_name)
+        reconstruction_hash = hashlib.sha256()
+        changed_names: set[str] = set()
+        total_output_bytes = 0
+        try:
+            with os.fdopen(fd, "wb") as destination:
+                for item in manifest["parts"]:
+                    path = part_dir / _safe_manifest_filename(item.get("filename"))
+                    if path.is_symlink() or _is_junction(path) or not path.is_file():
+                        raise FileNotFoundError(f"Missing or unsafe part: {path.name}")
+                    actual_size = path.stat().st_size
+                    total_output_bytes += actual_size
+                    if total_output_bytes > MAX_RECONSTRUCTION_BYTES:
+                        raise RuntimeError(
+                            f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+                        )
+                    if actual_size != item["raw_bytes"]:
+                        changed_names.add(path.name)
+                    part_hash = hashlib.sha256()
+                    with path.open("rb") as source_handle:
+                        for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
+                            destination.write(chunk)
+                            part_hash.update(chunk)
+                            reconstruction_hash.update(chunk)
+                    if part_hash.hexdigest() != item["sha256"]:
+                        changed_names.add(path.name)
+                destination.flush()
+                os.fsync(destination.fileno())
+            changed = sorted(changed_names)
+            if changed and not args.allow_modified:
+                preview = ", ".join(changed[:10])
+                suffix = f" (+{len(changed) - 10} more)" if len(changed) > 10 else ""
+                raise RuntimeError(
+                    "Parts have been modified: " + preview + suffix +
+                    ". Use --allow-modified only if edits are intentional."
+                )
+            if not changed:
+                digest = reconstruction_hash.hexdigest()
+                if digest != manifest["source_sha256"]:
+                    raise RuntimeError("Join integrity check failed: source SHA mismatch.")
+                if digest != manifest["reconstruction_sha256"]:
+                    raise RuntimeError("Join integrity check failed: recorded reconstruction SHA mismatch.")
+                index_path = part_dir / _part_index_filename(part_dir, manifest)
+                if index_path.is_symlink() or _is_junction(index_path):
+                    raise RuntimeError(f"Join integrity check failed: {index_path.name} is a symbolic link or junction.")
+                index_renderer = (
+                    render_v2_2_source_index
+                    if is_v2_2_pack
+                    else (
+                        render_v2_1_source_index
+                        if is_v2_1_pack
+                        else (
+                            render_v2_source_index
+                            if is_v2_pack
+                            else (render_source_index if manifest.get("extended_output", True) else render_compact_source_index)
+                        )
+                    )
+                )
+                if _read_text_limited(index_path) != index_renderer(manifest):
+                    raise RuntimeError(f"Join integrity check failed: {index_path.name} differs from the manifest.")
+                if manifest.get("extended_output", True):
+                    readme_path = part_dir / _part_readme_filename(part_dir)
+                    if readme_path.is_symlink() or _is_junction(readme_path):
+                        raise RuntimeError(f"Join integrity check failed: {readme_path.name} is a symbolic link or junction.")
+                    if _read_text_limited(readme_path) != render_ai_readme(manifest):
+                        raise RuntimeError(f"Join integrity check failed: {readme_path.name} differs from the manifest.")
+                elif (part_dir / COMPACT_METADATA).is_file():
+                    metadata_path = part_dir / COMPACT_METADATA
+                    if metadata_path.is_symlink() or _is_junction(metadata_path):
+                        raise RuntimeError("Join integrity check failed: compact metadata is a symbolic link or junction.")
+                    if _read_text_limited(metadata_path) != _serialize_compact_metadata(manifest):
+                        raise RuntimeError("Join integrity check failed: compact metadata differs from the validated record.")
+            os.replace(temp_path, output)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        print(f"[OK] Joined {len(manifest['parts'])} parts to {output}")
+        if changed:
+            print(f"[WARN] {len(changed)} part(s) differed from original; output reflects edited part contents.")
+        else:
+            print(f"[OK] Byte-identical to source SHA-256 {manifest['source_sha256']}")
+        return 0
+    except Exception as exc:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(f"[ERROR] {exc}")
+        return 2
+
+def _clean_relative(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _clean_record(plan: dict[str, Any], root: Path, path: Path, reason: str) -> None:
+    plan["preserved"].append({
+        "path": _clean_relative(root, path),
+        "reason": reason,
+    })
+
+
+def _clean_candidate_name(name: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:_part|\.parts)(?:\.tmp-[A-Za-z0-9_-]{8,}|\.backup-\d{8}-\d{6}-[0-9a-f]{6})?$",
+            name,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _clean_owned_root_file(root: Path, name: str, record: Any) -> tuple[bool, str]:
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        return False, "Root ownership record contains an unsafe filename."
+    path = root / name
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False, "missing"
+    except OSError as exc:
+        return False, f"Could not inspect root artifact: {exc}"
+    if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        return False, "Root artifact is a reparse point or non-regular file."
+    if not isinstance(record, dict):
+        return False, "Root artifact has no valid recorded ownership hash."
+    digest, size = record.get("sha256"), record.get("byte_size")
+    if (
+        not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        or type(size) is not int
+        or size < 0
+    ):
+        return False, "Root artifact ownership record is malformed."
+    try:
+        actual_hash = sha256_file(path)
+    except OSError as exc:
+        return False, f"Could not hash root artifact: {exc}"
+    if actual_hash != digest or info.st_size != size:
+        return False, "Root artifact was modified after Riri generated it."
+    return True, ""
+
+
+def _clean_gitignore_matches(root: Path, record: Any) -> tuple[bool, str]:
+    path = root / ".gitignore"
+    try:
+        info = os.lstat(path)
+        if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+            return False, ".gitignore is a reparse point or non-regular file."
+        raw = path.read_bytes()
+    except OSError as exc:
+        return False, f"Could not read .gitignore: {exc}"
+    template = (
+        "# Generated by Riri Splitter. Optional Git ignore policy.\n"
+        "*_part/\n"
+        "# Legacy Riri output folders\n"
+        "*.parts/\n"
+    ).encode("utf-8")
+    if raw in {template, template.replace(b"\n", b"\r\n")}:
+        return True, ""
+    valid, reason = _clean_owned_root_file(root, ".gitignore", record)
+    if valid:
+        return True, ""
+    return False, reason if reason != "missing" else "Existing .gitignore is user-authored and is preserved."
+
+

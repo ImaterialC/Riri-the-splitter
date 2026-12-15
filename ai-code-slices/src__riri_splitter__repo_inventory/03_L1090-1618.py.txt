@@ -1,0 +1,529 @@
+def _directory_ownership_reason(directory: Path, engine_module: Any) -> Optional[str]:
+    if _valid_handoff_marker(directory) or _valid_handoff_manifest(directory) or _is_v2_handoff_sentinel_dir(directory):
+        return "prior_repository_handoff"
+
+    root_marker = directory / ".ai-code-splitter-root.json"
+    marker = _safe_json(root_marker)
+    root_owned = getattr(engine_module, "_is_root_owned", None)
+    if marker and callable(root_owned):
+        try:
+            if root_owned(directory):
+                return "legacy_riri_output_root"
+        except Exception:
+            pass
+
+    if directory.name.casefold().endswith("_part"):
+        manifests = (directory / "1_MANIFEST.json", directory / "manifest.json")
+        safe_manifest_exists = any(
+            path.is_file() and not _is_reparse(path)
+            for path in manifests
+        )
+        owned = getattr(engine_module, "_owned_part_dir", None)
+        if safe_manifest_exists and callable(owned):
+            try:
+                if owned(directory):
+                    return "legacy_riri_part_directory"
+            except Exception:
+                pass
+    return None
+
+
+def _load_info_exclude(git_dir: Optional[Path], deadline: _Deadline) -> list[IgnoreRule]:
+    if git_dir is None:
+        return []
+    try:
+        return _read_ignore_file(git_dir / "info" / "exclude", "", deadline)
+    except _IgnoreParseError as exc:
+        raise RepositoryInventoryError(
+            f"Root .git/info/exclude fail-closed: {exc}",
+            2,
+        ) from exc
+
+
+def _load_scope_ignore_rules(
+    scope: Any,
+    deadline: _Deadline,
+    git_dir: Optional[Path],
+    *,
+    end_directory: Optional[Path] = None,
+) -> tuple[list[IgnoreRule], Optional[bool]]:
+    root = Path(scope.repository_root)
+    target = Path(end_directory or scope.scan_scope)
+    try:
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise RepositoryInventoryError("Ignore-rule scope escaped repository_root.", 2) from exc
+
+    rules = _load_info_exclude(git_dir, deadline)
+    chain = [root]
+    current = root
+    for component in relative.parts:
+        current = current / component
+        chain.append(current)
+    for directory in chain:
+        deadline.check()
+        base_rel = "" if directory == root else directory.relative_to(root).as_posix()
+        path = directory / ".gitignore"
+        try:
+            rules.extend(_read_ignore_file(path, base_rel, deadline))
+        except _IgnoreParseError as exc:
+            raise RepositoryInventoryError(
+                f"Root/ancestor .gitignore fail-closed at {base_rel or '.'}: {exc}",
+                2,
+            ) from exc
+
+    case = _case_sensitive(root, git_dir, bool(rules))
+    if case is None:
+        raise RepositoryInventoryError(
+            "Cannot determine repository/filesystem case sensitivity for fail-closed ignore evaluation.",
+            2,
+        )
+    return rules, case
+
+
+def _check_fallback_handoff_visibility(
+    scope: Any,
+    deadline: _Deadline,
+    git_dir: Optional[Path],
+    *,
+    pointer_rel: Optional[str] = None,
+) -> None:
+    root = Path(scope.repository_root)
+    handoff = Path(scope.handoff_root)
+    rules, case = _load_scope_ignore_rules(
+        scope,
+        deadline,
+        git_dir,
+        end_directory=handoff.parent,
+    )
+    handoff_rel = _repo_rel(handoff, root)
+    ignored, provenance = _is_ignored(handoff_rel, True, rules, case)
+    if ignored:
+        raise RepositoryInventoryError(
+            f"The repository handoff path is ignored by fallback rule {provenance or '<unknown>'}.",
+            2,
+        )
+    if pointer_rel:
+        ptr_ignored, ptr_prov = _is_ignored(pointer_rel, False, rules, case)
+        if ptr_ignored:
+            raise RepositoryInventoryError(
+                f"The repository root pointer '{pointer_rel}' is ignored by fallback rule {ptr_prov or '<unknown>'}.",
+                2,
+            )
+
+    nested_ignore = handoff / ".gitignore"
+    try:
+        nested_rules = _read_ignore_file(nested_ignore, handoff_rel, deadline)
+    except _IgnoreParseError as exc:
+        raise RepositoryInventoryError(f"Handoff .gitignore fail-closed: {exc}", 2) from exc
+    child_rules = rules + nested_rules
+    for child_name in (HANDOFF_MANIFEST_FILENAME, "00_MAP.md", UNSPLIT_SYMBOLS_FILENAME):
+        child_rel = handoff_rel.rstrip("/") + "/" + child_name
+        child_ignored, child_provenance = _is_ignored(child_rel, False, child_rules, case)
+        if child_ignored:
+            kind = "manifest" if child_name == HANDOFF_MANIFEST_FILENAME else child_name
+            raise RepositoryInventoryError(
+                f"The repository handoff {kind} is ignored by fallback rule {child_provenance or '<unknown>'}.",
+                2,
+            )
+
+
+def _user_ignore(path_rel: str, filename: str, patterns: list[str]) -> bool:
+    def matches(value: str, pattern: str) -> bool:
+        normalized_value = str(value).replace("\\", "/").rstrip("/")
+        normalized_pattern = str(pattern).replace("\\", "/").rstrip("/")
+        if not normalized_pattern:
+            return False
+        return fnmatch.fnmatchcase(
+            normalized_value.casefold(), normalized_pattern.casefold()
+        )
+
+    return any(
+        matches(filename, pattern) or matches(path_rel, pattern)
+        for pattern in patterns
+        if pattern
+    )
+
+
+def _sensitive_category(path: Path, scan_scope: Path, engine_module: Any) -> str:
+    name = path.name.casefold()
+    if name in getattr(engine_module, "SENSITIVE_NAMES", set()) or name.startswith(".env."):
+        return "sensitive_filename"
+    if path.suffix.casefold() in getattr(engine_module, "SENSITIVE_SUFFIXES", set()):
+        return "sensitive_extension"
+    try:
+        parts = tuple(part.casefold() for part in path.relative_to(scan_scope).parts)
+    except ValueError:
+        parts = (name,)
+    if set(parts).intersection(getattr(engine_module, "SENSITIVE_DIR_NAMES", set())):
+        return "sensitive_directory"
+    sequences = getattr(engine_module, "SENSITIVE_PATH_SEQUENCES", set())
+    if any(
+        parts[index:index + len(sequence)] == sequence
+        for sequence in sequences
+        for index in range(max(0, len(parts) - len(sequence) + 1))
+    ):
+        return "sensitive_credential_store"
+    return "sensitive_path"
+
+
+def _sensitive_directory(path: Path, scan_scope: Path, engine_module: Any) -> bool:
+    checker = getattr(engine_module, "_looks_sensitive", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(path / "__riri_inventory_probe__", scan_scope))
+    except Exception:
+        return False
+
+
+def _is_nested_repository(path: Path, repository_root: Path) -> bool:
+    try:
+        # A present .git entry is a boundary even when malformed; do not mix it
+        # into the parent inventory.
+        os.lstat(path / ".git")
+        return path.resolve(strict=True) != repository_root.resolve(strict=True) and is_nested_repo_boundary(
+            path, repository_root
+        )
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # An unreadable nested marker is treated conservatively as a boundary.
+        return True
+
+
+def _load_initial_fallback_rules(
+    scope: Any,
+    deadline: _Deadline,
+    git_dir: Optional[Path],
+) -> tuple[list[IgnoreRule], bool]:
+    rules, case = _load_scope_ignore_rules(scope, deadline, git_dir)
+    return rules, bool(case)
+
+
+def _walk_inventory(
+    scope: Any,
+    args: Any,
+    engine_module: Any,
+    deadline: _Deadline,
+    *,
+    fallback: bool,
+    initial_rules: Optional[list[IgnoreRule]] = None,
+    fallback_case_sensitive: bool = True,
+    git_context: Optional[_GitContext] = None,
+    tracked_paths: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    root = Path(scope.repository_root)
+    scan_scope = Path(scope.scan_scope)
+    handoff_key = _canonical(Path(scope.handoff_root)).as_posix().casefold()
+    owned_dir_keys = {handoff_key}
+    owned_pointer_keys: set[str] = set()
+    try:
+        ledger_owned = repo_ledger.list_owned_paths_for_repo(
+            root, ledger_dir=getattr(args, "_ledger_dir", None),
+        )
+        for rel in ledger_owned.get("handoff_dirs", ()):
+            owned_dir_keys.add(_canonical(root.joinpath(*rel.split("/"))).as_posix().casefold())
+        for rel in ledger_owned.get("pointers", ()):
+            owned_pointer_keys.add(_canonical(root.joinpath(*rel.split("/"))).as_posix().casefold())
+    except repo_ledger.LedgerError:
+        pass
+    allocated_pointer_rel = getattr(args, "_allocated_pointer_rel", None)
+    if isinstance(allocated_pointer_rel, str) and allocated_pointer_rel:
+        owned_pointer_keys.add(
+            _canonical(root.joinpath(*allocated_pointer_rel.split("/"))).as_posix().casefold()
+        )
+    ignored_names = {
+        str(value).casefold()
+        for value in getattr(engine_module, "DEFAULT_IGNORED_DIRS", set())
+    }
+    no_gitignore = getattr(args, "no_gitignore", False) is True
+    rules_for_dir: dict[Path, list[IgnoreRule]] = {}
+    if fallback and not no_gitignore:
+        rules_for_dir[scan_scope] = list(initial_rules or [])
+
+    directories: list[Path] = [scan_scope]
+    files: list[_FileEntry] = []
+    file_exclusions: list[dict[str, Any]] = []
+    git_ignored_directories: dict[str, str] = {}
+    git_invalid_paths = 0
+    rollups: list[dict[str, Any]] = []
+    scan_errors: list[dict[str, str]] = []
+    inventory_complete = True
+    truncation_reasons: list[str] = []
+    discovered = 0
+    user_patterns = [str(value) for value in (getattr(args, "ignore", None) or []) if str(value)]
+    stop = False
+
+    def add_rollup(path: Path, reason: str, private: bool = False) -> None:
+        item: dict[str, Any] = {"reason": reason, "count": 1}
+        if not private:
+            item["path"] = _display_rel(path, root)
+        rollups.append(item)
+
+    def onerror(exc: OSError) -> None:
+        nonlocal inventory_complete
+        inventory_complete = False
+        error_path = Path(exc.filename) if getattr(exc, "filename", None) else scan_scope
+        scan_errors.append({
+            "path": _display_rel(error_path, root) or ".",
+            "error": type(exc).__name__,
+            "message": str(exc)[:240],
+        })
+
+    for current, dirnames, filenames in os.walk(
+        scan_scope,
+        topdown=True,
+        followlinks=False,
+        onerror=onerror,
+    ):
+        deadline.check()
+        current_path = Path(current)
+        current_rules = rules_for_dir.get(current_path) if fallback and not no_gitignore else []
+        if fallback and not no_gitignore and current_rules is None:
+            dirnames[:] = []
+            continue
+        depth = len(current_path.relative_to(scan_scope).parts)
+        dirnames.sort(key=lambda name: (name.casefold(), name))
+        filenames.sort(key=lambda name: (name.casefold(), name))
+        kept: list[str] = []
+        ignored_dirs_for_parent: dict[str, str] = {}
+        if git_context is not None and not no_gitignore and dirnames:
+            # Ask Git about this directory's immediate children before os.walk
+            # descends. This keeps ignored trees out of the discovery budget
+            # while still allowing ignored parents that contain tracked files.
+            candidates: list[Path] = []
+            for dirname in dirnames:
+                if dirname.casefold() in ignored_names:
+                    continue
+                candidate = current_path / dirname
+                try:
+                    candidate_info = os.lstat(candidate)
+                except OSError:
+                    continue
+                if _is_reparse(candidate, candidate_info) or not stat.S_ISDIR(candidate_info.st_mode):
+                    continue
+                try:
+                    _repo_rel(candidate, root)
+                except RepositoryInventoryError:
+                    continue
+                candidates.append(candidate)
+            if candidates:
+                _unused_files, ignored_dirs_for_parent, invalid_count = _git_ignore_candidates(
+                    git_context,
+                    [],
+                    candidates,
+                    tracked_paths or set(),
+                    scope,
+                    deadline,
+                )
+                git_invalid_paths += invalid_count
+
+        for dirname in dirnames:
+            deadline.check()
+            child = current_path / dirname
+            discovered += 1
+            if discovered > MAX_DISCOVERED_ENTRIES:
+                inventory_complete = False
+                truncation_reasons.append("max_discovered_entries")
+                add_rollup(current_path, "budget_truncated")
+                stop = True
+                break
+            try:
+                info = os.lstat(child)
+            except OSError as exc:
+                inventory_complete = False
+                scan_errors.append({
+                    "path": _display_rel(child, root),
+                    "error": type(exc).__name__,
+                    "message": str(exc)[:240],
+                })
+                continue
+            if _is_reparse(child, info):
+                add_rollup(child, "reparse_point")
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                add_rollup(child, "not_a_directory")
+                continue
+
+            child_key = _canonical(child).as_posix().casefold()
+            if child_key in owned_dir_keys:
+                add_rollup(child, "active_handoff")
+                continue
+            folded = dirname.casefold()
+            if folded in ignored_names:
+                add_rollup(child, "builtin_ignored_directory")
+                continue
+            if _sensitive_directory(child, scan_scope, engine_module):
+                add_rollup(child, "sensitive_directory", private=True)
+                continue
+            if _is_interrupted_directory(dirname, engine_module):
+                add_rollup(child, "interrupted_stage_or_backup")
+                continue
+            ownership = _directory_ownership_reason(child, engine_module)
+            if ownership:
+                add_rollup(child, ownership)
+                continue
+            if _is_nested_repository(child, root):
+                add_rollup(child, "nested_repository_boundary")
+                continue
+            try:
+                child_rel = _repo_rel(child, root)
+            except RepositoryInventoryError:
+                inventory_complete = False
+                add_rollup(child, "invalid_utf8_path")
+                continue
+
+            child_rel_to_scan = child.relative_to(scan_scope).as_posix()
+            if _user_ignore(child_rel_to_scan, dirname, user_patterns):
+                add_rollup(child, "user_ignore_directory")
+                continue
+
+            child_depth = depth + 1
+            if child_depth > MAX_DEPTH:
+                inventory_complete = False
+                if "max_depth" not in truncation_reasons:
+                    truncation_reasons.append("max_depth")
+                add_rollup(child, "max_depth")
+                continue
+            if getattr(args, "no_recursive", False) and current_path == scan_scope:
+                add_rollup(child, "recursive_scan_disabled")
+                continue
+
+            if git_context is not None and not no_gitignore:
+                provenance = ignored_dirs_for_parent.get(child_rel)
+                if provenance:
+                    tracked_prefix = child_rel.rstrip("/") + "/"
+                    has_tracked_descendant = any(
+                        value.casefold().startswith(tracked_prefix.casefold())
+                        for value in (tracked_paths or set())
+                    )
+                    if not has_tracked_descendant:
+                        add_rollup(child, "git_ignore_directory")
+                        continue
+                    git_ignored_directories[child_rel] = provenance
+
+            child_rules = list(current_rules or [])
+            if fallback and not no_gitignore:
+                ignored, _provenance = _is_ignored(
+                    child_rel, True, child_rules, fallback_case_sensitive
+                )
+                if ignored:
+                    add_rollup(child, "gitignore_directory")
+                    continue
+                try:
+                    child_rules.extend(
+                        _read_ignore_file(
+                            child / ".gitignore",
+                            child_rel,
+                            deadline,
+                        )
+                    )
+                except _IgnoreParseError:
+                    inventory_complete = False
+                    if "nested_ignore_parse_error" not in truncation_reasons:
+                        truncation_reasons.append("nested_ignore_parse_error")
+                    add_rollup(child, "ignore_parse_error")
+                    continue
+                rules_for_dir[child] = child_rules
+
+            directories.append(child)
+            kept.append(dirname)
+
+        dirnames[:] = kept
+        if stop:
+            dirnames[:] = []
+            break
+
+        for filename in filenames:
+            deadline.check()
+            path = current_path / filename
+            discovered += 1
+            if discovered > MAX_DISCOVERED_ENTRIES:
+                inventory_complete = False
+                truncation_reasons.append("max_discovered_entries")
+                add_rollup(current_path, "budget_truncated")
+                stop = True
+                break
+            try:
+                info = os.lstat(path)
+            except OSError as exc:
+                inventory_complete = False
+                scan_errors.append({
+                    "path": _display_rel(path, root),
+                    "error": type(exc).__name__,
+                    "message": str(exc)[:240],
+                })
+                continue
+            if _is_reparse(path, info):
+                add_rollup(path, "reparse_point")
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                add_rollup(path, "binary_or_unsupported")
+                continue
+            file_key = _canonical(path).as_posix().casefold()
+            if file_key in owned_pointer_keys or _is_v2_pointer_file(path):
+                add_rollup(path, "active_handoff")
+                continue
+            try:
+                relative = _repo_rel(path, root)
+            except RepositoryInventoryError:
+                inventory_complete = False
+                add_rollup(path, "invalid_utf8_path")
+                continue
+            scan_rel = _repo_rel(scan_scope, root)
+            relative_to_scan = (
+                relative[len(scan_rel.rstrip("/") + "/"):]
+                if scan_rel and relative.startswith(scan_rel.rstrip("/") + "/")
+                else relative
+            )
+            if fallback and not no_gitignore:
+                ignored, provenance = _is_ignored(
+                    relative, False, current_rules or [], fallback_case_sensitive
+                )
+                if ignored:
+                    file_exclusions.append({
+                        "path": relative,
+                        "reason": "git_ignored",
+                        "rule": provenance or "",
+                    })
+                    continue
+            if _user_ignore(relative_to_scan, path.name, user_patterns):
+                file_exclusions.append({
+                    "path": relative,
+                    "reason": "user_ignore_pattern",
+                })
+                continue
+            files.append(
+                _FileEntry(
+                    path=path,
+                    canonical_path=relative,
+                    parent=current_path,
+                    size=int(info.st_size),
+                )
+            )
+        if stop:
+            break
+
+    directories.sort(
+        key=lambda path: (
+            len(path.relative_to(scan_scope).parts),
+            _display_rel(path, root).casefold(),
+            _display_rel(path, root),
+        )
+    )
+    files.sort(key=lambda item: (item.canonical_path.casefold(), item.canonical_path))
+    return {
+        "directories": directories,
+        "files": files,
+        "file_exclusions": file_exclusions,
+        "git_ignored_directories": git_ignored_directories,
+        "git_invalid_paths": git_invalid_paths,
+        "rollups": rollups,
+        "scan_errors": scan_errors,
+        "inventory_complete": inventory_complete,
+        "truncation_reasons": list(dict.fromkeys(truncation_reasons)),
+        "discovered_entries": discovered,
+    }
+
+

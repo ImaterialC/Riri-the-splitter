@@ -1,0 +1,422 @@
+"""Headless GitHub CI Mirror API. Run probes and filesystem operations on a worker.
+
+inspect_repository -> plan_workflow -> apply_plan. Inspection and planning never
+write. Only the narrow caller dialect below is editable. Git commands intended
+for the clipboard never go through the read-only probe runner.
+"""
+
+from __future__ import annotations
+
+import codecs
+from dataclasses import dataclass, field
+from decimal import Decimal
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Final, Mapping, Sequence
+import unicodedata
+from urllib.parse import quote, urlsplit
+
+from .repo_scope import is_verified_macos_root_symlink
+
+
+DEFAULT_WORKFLOW_REPO: Final = "ImaterialC/Riri-the-splitter"
+DEFAULT_WORKFLOW_PATH: Final = ".github/workflows/publish-ai-slices.yml"
+DEFAULT_WORKFLOW_PIN_SHA: Final = "0e9d5ddae0be3a6f3593662541012903f1f507dc"
+DEFAULT_WORKFLOW_PIN_TAG: Final = "v4.0.74"
+WORKFLOW_PATH: Final = ".github/workflows/riri-ai-slices.yml"
+_USES = f"{DEFAULT_WORKFLOW_REPO}/{DEFAULT_WORKFLOW_PATH}@"
+_PRE_BUDGET = frozenset(("6ef1e8c69917b7beb095f342d5e6ff2dac5c1e5f", "b657498d6d5baa2ade7d97105b264776ecfc9400"))
+_V11 = "97549811df0987dc9c6c6df9344dcd8d604e1d53"
+# Exact fenced v4.0.69 recipe in docs/user/CI_MIRROR_BRANCH.md, LF, no final newline.
+_LEGACY_SHA = "a92c98a146a30a9a3afece6f29d2b92fb3ba193b55c3844f70853e26c1a9cce8"
+_MODE = "${{ inputs.mode || 'publish' }}"
+_PR = "${{ inputs.pr_number || '' }}"
+_PR_TYPES = ("opened", "synchronize", "reopened", "closed")
+_BANNERS = ("both", "readme", "agents", "off")
+_INTEGER_LIMITS = (
+    ("max_lines", 50, 50000),
+    ("max_bytes", 4096, 10485760),
+    ("max_tokens", 500, 500000),
+    ("threshold_lines", 1, 50000),
+    ("threshold_bytes", 1024, 10485760),
+)
+_BUDGETS = tuple(key for key, _, _ in _INTEGER_LIMITS) + ("max_file_mb",)
+WORKFLOW_INPUTS = ("mode", "pr_number", "inject_doc_banner", "ignore_patterns", *_BUDGETS)
+_MAX_SIZE = 2 * 1024 * 1024
+_ONE_BYTE_MIB = Decimal("0.00000095367431640625")  # exact 1 / 2**20, independent of thread context
+
+
+class WorkflowError(ValueError):
+    """An actionable refusal suitable for an inline notice."""
+
+
+def _require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise WorkflowError(reason)
+
+
+def _control(value: str) -> bool:
+    return any(unicodedata.category(c) in ("Cc", "Cs") or c in "\u2028\u2029" for c in value)
+
+
+def parse_ignore_patterns(text: str, *, existing: bool = False) -> tuple[str, ...]:
+    """An explicit empty value clears the defaults. Preserve commas only on load."""
+    patterns = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        _require(not _control(raw), "Control character in ignore_patterns")
+        pattern = raw.strip()
+        if not pattern:
+            continue
+        _require(len(raw) <= 512 and len(patterns) < 128, "Limit is 128 patterns of 512 characters")
+        _require(not pattern.startswith(("-", "!")), "Patterns cannot start with '-' or '!'")
+        _require(existing or "," not in pattern, "Use one ignore pattern per line, without commas")
+        _require("${{" not in pattern, "Expressions are unsafe in ignore_patterns")
+        patterns.append(pattern)
+    return tuple(patterns)
+
+
+@dataclass(frozen=True)
+class CISettings:
+    inject_doc_banner: str = "both"
+    ignore_patterns: tuple[str, ...] = ("docs", "backups")
+    pr_mirrors_enabled: bool = True
+    max_lines: int = 600
+    max_bytes: int = 65536
+    max_tokens: int = 9000
+    threshold_lines: int = 300
+    threshold_bytes: int = 32768
+    max_file_mb: Decimal = Decimal("128")
+
+    def __post_init__(self) -> None:
+        _require(self.inject_doc_banner in _BANNERS, "Invalid inject_doc_banner")
+        _require(type(self.pr_mirrors_enabled) is bool, "Expected a PR mirror toggle")
+        patterns = self.ignore_patterns
+        _require(isinstance(patterns, tuple) and all(isinstance(p, str) for p in patterns)
+                 and parse_ignore_patterns("\n".join(patterns), existing=True) == patterns,
+                 "Expected a tuple of trimmed ignore patterns")
+        for key, low, high in _INTEGER_LIMITS:
+            value = getattr(self, key)
+            _require(type(value) is int and low <= value <= high, f"{key} must be in {low}..{high}")
+        size = self.max_file_mb
+        _require(isinstance(size, Decimal) and size.is_finite() and 0 < size <= 256
+                 and size.as_tuple().exponent >= -9 and size >= _ONE_BYTE_MIB,
+                 "max_file_mb must be at least one byte and at most 256 MiB (9 decimal places)")
+
+
+_DEFAULTS = CISettings()
+
+
+def _budget(key: str, raw: str) -> int | Decimal:
+    if raw == "":
+        return getattr(_DEFAULTS, key)
+    if key == "max_file_mb":
+        _require(bool(re.fullmatch(r"(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,9})?", raw)),
+                 "Invalid plain decimal max_file_mb")
+        return Decimal(raw)
+    _require(bool(re.fullmatch(r"[1-9][0-9]{0,7}", raw)), f"Invalid positive integer {key}")
+    return int(raw)
+
+
+def _number(value: int | Decimal) -> str:
+    raw = format(value, "f") if isinstance(value, Decimal) else str(value)
+    return raw.rstrip("0").rstrip(".") if "." in raw else raw
+
+
+def _branch(value: str) -> str:
+    _require(bool(value) and not value.startswith(("-", "/", "refs/")) and value != "@"
+             and not value.endswith(".") and ".." not in value and "@{" not in value and "${{" not in value
+             and not _control(value) and not re.search(r"[\s~^:?*\[\\]", value)
+             and all(p and not p.startswith(".") and not p.endswith(".lock") for p in value.split("/")),
+             "Invalid default branch")
+    return value
+
+
+@dataclass(frozen=True)
+class Caller:
+    ownership: str
+    raw: bytes | None = field(repr=False)
+    reason: str = ""
+    settings: CISettings | None = None
+    branch: str = ""
+    pin: str = ""
+    comment: str = ""
+    manual_pr: bool = False
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def paused(self) -> bool:
+        return self.ownership == "riri_canonical_paused"
+
+
+@dataclass(frozen=True)
+class _Span:
+    start: int
+    end: int
+    value: str
+    comment: str = ""
+
+
+def _scalar(value: str) -> str:
+    if value.startswith('"'):
+        try:
+            result = json.loads(value)
+        except ValueError as exc:
+            raise WorkflowError(f"Invalid double-quoted scalar: {value}") from exc
+        _require(isinstance(result, str), "Expected a quoted string")
+        return result
+    if value.startswith("'"):
+        _require(bool(re.fullmatch(r"'(?:[^']|'')*'", value)), "Invalid single-quoted scalar")
+        return value[1:-1].replace("''", "'")
+    _require(bool(value) and value[0] not in "&*!|>{}[]#%@`" and ": " not in value
+             and not value.endswith(":") and not re.match(r"[-?:](?: |$)", value),
+             f"Unsupported scalar, tag, anchor or alias: {value}")
+    return value
+
+
+def _uncomment(value: str) -> tuple[str, str]:
+    # In quoted scalars a space followed by '#' is data.
+    if value.startswith(("'", '"')):
+        token = re.match(r'''(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")''', value)
+        if token:
+            rest = value[token.end():]
+            _require(not rest.strip() or rest.startswith(" ") and rest.lstrip().startswith("#"),
+                     "Unexpected text after quoted scalar")
+            return token.group(), rest
+    if value.startswith("#"):
+        return "", value
+    raw, sep, _ = value.partition(" #")
+    raw = raw.rstrip()
+    return raw, value[len(raw):] if sep else ""
+
+
+def _scan(lines: list[str]) -> dict[str, _Span]:
+    """Index only two-space block mappings, the three list forms and a literal."""
+    spans: dict[str, _Span] = {}
+    stack: list[str] = []
+    i = 0
+    while i < len(lines):
+        start = i
+        line = lines[i]
+        i += 1
+        _require(not _control(line), f"Tab or control at line {i}")
+        if not line.strip():
+            continue
+        if line.lstrip().startswith("#"):
+            if re.search(r"#\s*riri-paused", line, re.I):
+                marker = re.fullmatch(r"  # riri-paused-(push-branch|pr-mirrors): (\S+)", line)
+                _require(bool(marker) and stack[:1] == ["on"], f"Malformed pause marker at line {i}")
+                key = "#" + marker[1]
+                _require(key not in spans, f"Duplicate marker {key}")
+                spans[key] = _Span(start, i, marker[2])
+            continue
+        match = re.fullmatch(r"""( *)([A-Za-z_][\w-]*|'on'|"on"):(?: +(.*))?""", line)
+        _require(bool(match), f"Unsupported YAML at line {i}: {line.strip()[:64]}")
+        depth, odd = divmod(len(match[1]), 2)
+        _require(not odd and depth <= len(stack), f"Invalid indentation at line {i}")
+        stack = stack[:depth]
+        key = match[2].strip("'\"")
+        path = ".".join([*stack, key])
+        _require(path not in spans, f"Duplicate key {path}")
+        value, comment = _uncomment(match[3] or "")
+        _require("riri-paused" not in comment.lower(), "Misplaced pause marker")
+        if path == "jobs.publish.with.ignore_patterns" and value in ("|", "|-", "|+"):
+            block = []
+            while i < len(lines) and (not lines[i].strip() or lines[i].startswith(" " * 8)):
+                _require(not _control(lines[i]), "Control in literal block")
+                block.append(lines[i][8:])
+                i += 1
+            while block and not block[-1].strip():
+                block.pop()
+                i -= 1
+            value = json.dumps("\n".join(block))
+        elif not value and path in ("on.push.branches", "on.pull_request.types",
+                                    "on.workflow_dispatch.inputs.mode.options"):
+            prefix = " " * (2 * depth) + "- "
+            if i < len(lines) and not lines[i].startswith(prefix):
+                prefix = "  " + prefix
+            items = []
+            while i < len(lines) and lines[i].startswith(prefix):
+                item, note = _uncomment(lines[i][len(prefix):])
+                _require(not _control(lines[i]) and "," not in item and "riri-paused" not in note.lower(),
+                         f"Invalid list item {path}")
+                items.append(item)
+                i += 1
+            value = "[" + ", ".join(items) + "]"
+        elif not value:
+            stack.append(key)
+        spans[path] = _Span(start, i, value, comment)
+    return spans
+
+
+def _list(value: str) -> list[str]:
+    _require(value.startswith("[") and value.endswith("]"), f"Expected list: {value}")
+    items = [item.strip() for item in value[1:-1].split(",")]
+    for item in items:
+        _require(item.startswith(("'", '"')) or not re.search(r"[\[\]{}]", item), "Unexpected flow delimiter")
+    return [_scalar(item) for item in items]
+
+
+_DISPATCH = "on.workflow_dispatch.inputs."
+_WITH = "jobs.publish.with."
+
+
+def _canonical(data: bytes, spans: dict[str, _Span]) -> Caller:
+    """Consume every allowed node once. Any leftover node makes this custom."""
+    nodes = spans.copy()
+
+    def take(path: str, expected: str | None = None) -> str:
+        _require(path in nodes, f"Missing {path}")
+        raw = nodes.pop(path).value
+        _require(expected is None or raw == expected, f"Unexpected {path}: {raw}")
+        return raw
+
+    allowed_top = {"name", "on", "permissions", "jobs"}
+    for path in nodes:
+        if path.startswith("#"):
+            continue
+        parts = path.split(".")
+        if (parts[0] not in allowed_top or
+                (parts[0] == "on" and len(parts) > 1 and parts[1] not in ("push", "pull_request", "workflow_dispatch"))):
+            raise WorkflowError(f"Unsupported {path}")
+    if "name" in nodes:
+        _scalar(take("name"))
+    for path in ("on", "on.workflow_dispatch", "on.workflow_dispatch.inputs",
+                 "jobs", "jobs.publish", "jobs.publish.with"):
+        take(path, "")
+    take("permissions", "{}")
+    permission = take("jobs.publish.permissions")
+    if not permission:
+        take("jobs.publish.permissions.contents", "write")
+    else:
+        _require(bool(re.fullmatch(r"\{ *contents: +write *\}", permission)), "Unexpected publish permissions")
+    paused = "on.push" not in nodes
+    if paused:
+        branch = _branch(take("#push-branch"))
+        pr = "#pr-mirrors" in nodes
+        if pr:
+            take("#pr-mirrors", "true")
+    else:
+        take("on.push", "")
+        branches = _list(take("on.push.branches"))
+        _require(len(branches) == 1, "Expected one push branch")
+        branch = _branch(branches[0])
+        pr = "on.pull_request" in nodes
+        if pr:
+            take("on.pull_request", "")
+            _require(sorted(_list(take("on.pull_request.types"))) == sorted(_PR_TYPES),
+                     "Unexpected pull_request.types")
+    for key in ("mode", "pr_number"):
+        base = _DISPATCH + key
+        if key == "pr_number" and base not in nodes:
+            continue
+        take(base, "")
+        if base + ".description" in nodes:
+            _scalar(take(base + ".description"))
+        if key == "mode":
+            take(base + ".type", "choice")
+            _require(_list(take(base + ".options")) == ["publish", "teardown"], "Invalid mode options")
+            _require(_scalar(take(base + ".default")) == "publish", "Invalid mode default")
+            if base + ".required" in nodes:
+                _require(take(base + ".required") in ("true", "false"), "Invalid mode.required")
+        else:
+            take(base + ".type", "string")
+            take(base + ".required", "false")
+            _require(_scalar(take(base + ".default")) == "", "Invalid pr_number default")
+    manual = _DISPATCH + "pr_number" in spans
+    uses = take("jobs.publish.uses")
+    pin = uses.removeprefix(_USES)
+    _require(uses.startswith(_USES) and bool(re.fullmatch("[0-9a-f]{40}", pin)), "Invalid jobs.publish.uses")
+    comment = spans["jobs.publish.uses"].comment
+    take(_WITH + "mode", _MODE)
+    if manual:
+        take(_WITH + "pr_number", _PR)
+    _require(not pr or manual, "Missing pr_number for PR mirrors")
+    options = {"pr_mirrors_enabled": pr}
+    if _WITH + "inject_doc_banner" in nodes:
+        options["inject_doc_banner"] = _scalar(take(_WITH + "inject_doc_banner"))
+    if _WITH + "ignore_patterns" in nodes:
+        raw = _scalar(take(_WITH + "ignore_patterns"))
+        options["ignore_patterns"] = parse_ignore_patterns(raw, existing=True)
+    for key in _BUDGETS:
+        if _WITH + key in nodes:
+            options[key] = _budget(key, _scalar(take(_WITH + key)))
+    if nodes:
+        raise WorkflowError(f"Unsupported key {next(iter(nodes))}")
+    settings = CISettings(**options)
+    warnings = []
+    if pin != DEFAULT_WORKFLOW_PIN_SHA:
+        warnings.append("Older workflow pin" if pin in _PRE_BUDGET or pin == _V11 else "Unrecognized workflow pin")
+    if comment.strip() != "# " + DEFAULT_WORKFLOW_PIN_TAG:
+        warnings.append("Missing, older or non-release pin comment")
+    if any("," in p for p in settings.ignore_patterns):
+        warnings.append("Comma in ignore_patterns is literal")
+    return Caller("riri_canonical_paused" if paused else "riri_canonical_active", data,
+                  settings=settings, branch=branch, pin=pin, comment=comment, manual_pr=manual,
+                  warnings=tuple(warnings))
+
+
+def _decode(data: bytes) -> str:
+    _require(len(data) <= _MAX_SIZE, "File exceeds 2 MiB")
+    value = data.decode("utf-8-sig")
+    normalized = value.replace("\r\n", "\n")
+    _require("\r" not in normalized and ("\r" not in value or value.count("\r") == value.count("\n")),
+             "Unsupported mixed line endings")
+    return normalized
+
+
+def parse_workflow(data: bytes | None) -> Caller:
+    if data is None:
+        return Caller("absent", None)
+    try:
+        text = _decode(data)
+        if hashlib.sha256(text.removesuffix("\n").encode()).hexdigest() == _LEGACY_SHA:
+            return Caller("legacy_riri_standalone", data)
+        return _canonical(data, _scan(text.split("\n")))
+    except (WorkflowError, UnicodeError) as exc:
+        return Caller("custom_unowned", data, str(exc))
+
+
+_PIN_LINE = f"    uses: {_USES}{DEFAULT_WORKFLOW_PIN_SHA} # {DEFAULT_WORKFLOW_PIN_TAG}"
+_PR_INPUT = [
+    "      pr_number:",
+    "        description: Optional PR number for manual teardown of pr<N>-ai-slices (empty targets ai-slices)",
+    "        type: string",
+    "        required: false",
+    '        default: ""',
+]
+_PR_WITH = "      pr_number: " + _PR
+
+
+def _triggers(branch: str, pr: bool, paused: bool) -> list[str]:
+    if paused:
+        return [f"  # riri-paused-push-branch: {branch}"] + (["  # riri-paused-pr-mirrors: true"] if pr else [])
+    plain = re.fullmatch(r"[a-zA-Z_][\w./-]*", branch) and branch.lower() not in ("true", "false", "null")
+    safe = branch if plain else json.dumps(branch)
+    return ["  push:", f"    branches: [{safe}]"] + _pr_trigger(pr)
+
+
+def _pr_trigger(pr: bool) -> list[str]:
+    return ["  pull_request:", "    types: [" + ", ".join(_PR_TYPES) + "]"] if pr else []
+
+
+def _setting_lines(key: str, settings: CISettings) -> list[str]:
+    prefix = f"      {key}: "
+    value = getattr(settings, key)
+    if key == "ignore_patterns":
+        parse_ignore_patterns("\n".join(value))
+        return [prefix + "|-", *("        " + p for p in value)] if value else [prefix + '""']
+    if key == "inject_doc_banner":
+        return [prefix + value]
+    return [] if value == getattr(_DEFAULTS, key) else [prefix + json.dumps(_number(value))]
+
+

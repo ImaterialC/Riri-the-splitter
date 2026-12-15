@@ -1,0 +1,510 @@
+    def _fetch_mirror(self, target_branch: str, expected_sha: str) -> None:
+        self.remote_git(
+            "fetch",
+            "--depth=1",
+            "origin",
+            f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+        )
+        fetched = _decode(
+            self.git("rev-parse", f"refs/remotes/origin/{target_branch}").stdout
+        ).strip()
+        if fetched != expected_sha:
+            raise PublisherError("The mirror moved during fetch; refusing to use a mismatched snapshot.")
+
+    def _trailers(self, sha: str) -> dict[str, str]:
+        raw = _decode(self.git("show", "-s", f"--format={TRAILERS_FORMAT}", sha).stdout)
+        formatted: list[tuple[str, str]] = []
+        for line in raw.rstrip("\n").split("\x00"):
+            if not line:
+                continue
+            if "\x1f" not in line:
+                raise PublisherError("Mirror commit contains a malformed trailer block.")
+            key, value = line.split("\x1f", 1)
+            if not key:
+                raise PublisherError("Mirror commit contains an empty trailer key.")
+            formatted.append((key, value.strip()))
+
+        # Git's trailers pretty-format can coalesce duplicate keys on some Git
+        # versions. Cross-check the final paragraph in the raw commit message
+        # so duplicate/conflicting headers cannot become an ownership bypass.
+        commit = _decode(self.git("cat-file", "-p", sha).stdout)
+        header_end = commit.find("\n\n")
+        if header_end < 0:
+            raise PublisherError("Mirror commit has no message separator.")
+        message = commit[header_end + 2 :].rstrip("\n")
+        last_paragraph = message.rsplit("\n\n", 1)[-1]
+        raw_pairs: list[tuple[str, str]] = []
+        for line in last_paragraph.splitlines():
+            if line[:1] in {" ", "\t"} and raw_pairs:
+                key, value = raw_pairs[-1]
+                raw_pairs[-1] = (key, value + " " + line.strip())
+                continue
+            match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]*):[ \t]*(.*)", line)
+            if match is None:
+                raw_pairs = []
+                break
+            raw_pairs.append((match.group(1), match.group(2).strip()))
+        if not raw_pairs or len(raw_pairs) != len(formatted):
+            raise PublisherError("Mirror commit trailer block is malformed or does not match Git's trailer parse.")
+        if [(key.casefold(), value) for key, value in raw_pairs] != [
+            (key.casefold(), value) for key, value in formatted
+        ]:
+            raise PublisherError("Mirror commit trailer block is ambiguous or conflicting.")
+        trailers: dict[str, str] = {}
+        seen_keys: set[str] = set()
+        for key, value in raw_pairs:
+            normalized_key = key.casefold()
+            if normalized_key in seen_keys:
+                raise PublisherError(f"Mirror commit contains duplicate trailer key {key!r}.")
+            seen_keys.add(normalized_key)
+            trailers[key] = value
+        if trailers.get("Riri-Mirror-Branch") != "true":
+            raise PublisherError("Refusing to overwrite/delete a mirror without Riri-Mirror-Branch: true ownership trailer.")
+        return trailers
+
+    def _single_parent_is(self, commit_sha: str, source_sha: str) -> bool:
+        raw = _decode(self.git("cat-file", "-p", commit_sha).stdout)
+        parents = [line[7:] for line in raw.splitlines() if line.startswith("parent ")]
+        return parents == [source_sha]
+
+    def _fetch_and_validate_mirror(
+        self,
+        mirror_sha: str,
+        target_branch: str,
+        expected_pr_number: int | None,
+    ) -> dict[str, str]:
+        self._fetch_mirror(target_branch, mirror_sha)
+        trailers = self._trailers(mirror_sha)
+        pr_trailers = [
+            (key, value) for key, value in trailers.items()
+            if key.casefold() == "riri-mirror-pr"
+        ]
+        if expected_pr_number is None and pr_trailers:
+            raise PublisherError(
+                "Refusing an ai-slices mirror carrying a PR-scoped Riri-Mirror-PR trailer."
+            )
+        if expected_pr_number is not None and pr_trailers != [
+            ("Riri-Mirror-PR", str(expected_pr_number))
+        ]:
+            raise PublisherError(
+                f"Refusing {target_branch}: expected exactly Riri-Mirror-PR: {expected_pr_number}."
+            )
+        expected_keys = {
+            "Source-Base-HEAD",
+            "Riri-Commit",
+            "Riri-Config-Hash",
+            "Riri-Mirror-Branch",
+        }
+        if expected_pr_number is not None:
+            expected_keys.add("Riri-Mirror-PR")
+        if set(trailers) != expected_keys:
+            raise PublisherError(
+                f"Refusing {target_branch}: ownership trailer keys do not match "
+                f"the expected scope ({sorted(expected_keys)!r})."
+            )
+        return trailers
+
+    def _preflight_ignore(self, banner: str) -> None:
+        targets = [
+            HANDOFF_DIR,
+            f"{HANDOFF_DIR}/00_MAP.md",
+            f"{HANDOFF_DIR}/_probe/index.md",
+            f"{HANDOFF_DIR}/_probe/01_L1-1.py.txt",
+        ]
+        docs = {
+            "readme": ("README.md",),
+            "agents": ("AGENTS.md",),
+            "both": ("README.md", "AGENTS.md"),
+        }.get(banner, ())
+        has_target = any(
+            self._regular_root_doc(name)
+            for name in docs
+        )
+        if banner == "off" or not has_target:
+            targets.append("AI_CODE_SLICES.md")
+        for target in targets:
+            result = self.git("check-ignore", "-q", "--no-index", "--", target, check=False)
+            if result.returncode == 0:
+                raise PublisherError(
+                    f"Git ignores {target}; add '!ai-code-slices' and '!ai-code-slices/**' "
+                    "(and unignore AI_CODE_SLICES.md when applicable) before publishing."
+                )
+            if result.returncode != 1:
+                detail = _decode(result.stderr).strip()
+                raise PublisherError(f"git check-ignore failed for {target}: {detail or result.returncode}")
+
+    def _regular_root_doc(self, name: str) -> bool:
+        try:
+            mode = (self.root / name).lstat().st_mode
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(mode)
+
+    def _validate_publish_source(self, source_sha: str, checkout_branch: str) -> str:
+        head = _decode(self.git("rev-parse", "HEAD").stdout).strip()
+        if head != source_sha:
+            raise PublisherError("Checked-out HEAD does not match github.sha; refusing to publish.")
+        status = _decode(self.git("status", "--porcelain").stdout)
+        if status:
+            raise PublisherError("Expected a clean caller worktree before generation.")
+        self.git("checkout", "-B", checkout_branch, source_sha)
+        source_sha = _decode(self.git("rev-parse", "HEAD").stdout).strip()
+        status = _decode(self.git("status", "--porcelain").stdout)
+        if status:
+            raise PublisherError("Attaching the caller default branch left a dirty worktree.")
+        handoff = self.root / HANDOFF_DIR
+        if os.path.lexists(handoff):
+            raise PublisherError(
+                f"Refusing to publish because {HANDOFF_DIR}/ already exists on the source branch."
+            )
+        return source_sha
+
+    def _run_riri(self, config: PublishConfig) -> str:
+        source = Path(self.env.get("RIRI_SOURCE", Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "riri"))
+        source = source.resolve()
+        if not source.is_dir():
+            raise PublisherError(f"Pinned Riri source directory does not exist: {source}")
+        with tempfile.TemporaryDirectory(prefix="riri-publish-state-") as state_dir:
+            env = dict(self.env)
+            for key in tuple(env):
+                if key in {"GITHUB_TOKEN", "GH_TOKEN"} or key.startswith("GIT_CONFIG_"):
+                    env.pop(key, None)
+            env.update(
+                {
+                    "PYTHONPATH": str(source / "src"),
+                    "PYTHONUTF8": "1",
+                    "XDG_STATE_HOME": state_dir,
+                }
+            )
+            argv = [
+                sys.executable,
+                "-m",
+                "riri_splitter.cli",
+                "split",
+                ".",
+                *CLI_FLAGS,
+            ]
+            if config.banner != "off":
+                argv.extend([f"--inject-doc-banner={config.banner}", "--yes"])
+            argv.extend(f"--ignore={pattern}" for pattern in config.patterns)
+            for name, _env_name, _minimum, _maximum, _default, flag in INTEGER_BUDGETS:
+                value = getattr(config, name)
+                if value is not None:
+                    argv.append(f"{flag}={value}")
+            if config.max_file_mb is not None:
+                argv.append(f"{MAX_FILE_MB_FLAG}={config.max_file_mb}")
+            _assert_safe_riri_argv(argv)
+            result = self.runner(
+                argv,
+                cwd=str(self.root),
+                env=env,
+                capture_output=True,
+                text=False,
+                shell=False,
+            )
+            log = _decode(result.stdout) + _decode(result.stderr)
+            if result.returncode:
+                tail = log.strip()[-1200:]
+                if result.returncode == 3:
+                    raise PublisherError(
+                        "Riri refused publication (exit 3). If a manual audit banner exists on the default branch, "
+                        "set inject_doc_banner: off or remove the manual banner before retrying."
+                        + (f"\n{tail}" if tail else "")
+                    )
+                raise PublisherError(f"Riri exited with status {result.returncode}.\n{tail}")
+            return log
+
+    @staticmethod
+    def _strict_json(text: str) -> Any:
+        def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in items:
+                if key in result:
+                    raise PublisherError(f"Riri event contains duplicate JSON key {key!r}.")
+                result[key] = value
+            return result
+
+        def bad_constant(value: str) -> None:
+            raise PublisherError(f"Riri event contains invalid JSON constant {value}.")
+
+        try:
+            return json.loads(text, object_pairs_hook=pairs, parse_constant=bad_constant)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise PublisherError(f"Riri publication event is not valid JSON: {exc}") from exc
+
+    def _parse_publication_event(self, log: str) -> tuple[dict[str, Any], list[str]]:
+        normalized_log = log.replace("\r\n", "\n").replace("\r", "\n")
+        pattern = re.compile(
+            r"^\[[^\]\r\n]+\] \[REPO\] RepoHandoffPublished: (\{.*\})$",
+            re.MULTILINE,
+        )
+        matches = pattern.findall(normalized_log)
+        if len(matches) != 1:
+            raise PublisherError("Expected exactly one anchored [REPO] RepoHandoffPublished event.")
+        event = self._strict_json(matches[0])
+        if not isinstance(event, dict):
+            raise PublisherError("RepoHandoffPublished event must be a JSON object.")
+        if event.get("schema_version") != 2 or event.get("layout_version") != 4:
+            raise PublisherError("Unexpected Riri publication schema/layout; expected schema 2, layout 4.")
+        if event.get("handoff_rel") != HANDOFF_DIR:
+            raise PublisherError("Riri published an unexpected handoff_rel.")
+        handoff_path = self.root / HANDOFF_DIR
+        try:
+            if not stat.S_ISDIR(handoff_path.lstat().st_mode):
+                raise PublisherError("ai-code-slices/ must be a real directory, not a symlink.")
+        except FileNotFoundError as exc:
+            raise PublisherError("Riri publication omitted ai-code-slices/.") from exc
+        expected_root = handoff_path.resolve(strict=True)
+        event_root = event.get("handoff_root")
+        if not isinstance(event_root, str):
+            raise PublisherError("Riri publication event omitted handoff_root.")
+        try:
+            if Path(event_root).resolve(strict=True) != expected_root:
+                raise PublisherError("Published handoff_root does not resolve to ai-code-slices/.")
+        except OSError as exc:
+            raise PublisherError(f"Published handoff_root cannot be resolved: {exc}") from exc
+        map_path = expected_root / "00_MAP.md"
+        try:
+            if not stat.S_ISREG(map_path.lstat().st_mode):
+                raise PublisherError("ai-code-slices/00_MAP.md must be a regular non-symlink file.")
+        except FileNotFoundError as exc:
+            raise PublisherError("Riri publication omitted ai-code-slices/00_MAP.md.") from exc
+
+        approved = [HANDOFF_DIR]
+        pointer = event.get("pointer_rel")
+        if pointer is not None:
+            if pointer != "AI_CODE_SLICES.md":
+                raise PublisherError("pointer_rel must be null or exactly AI_CODE_SLICES.md.")
+            approved.append(pointer)
+        for field in ("injected_docs", "stripped_docs"):
+            values = event.get(field, [])
+            if not isinstance(values, list):
+                raise PublisherError(f"{field} must be a list.")
+            for value in values:
+                if not isinstance(value, str) or value not in ALLOWED_DOCS:
+                    raise PublisherError(f"Refusing unexpected {field} path {value!r}.")
+                path = self.root / value
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        raise PublisherError(f"{field} path {value!r} must be a regular non-symlink file.")
+                except FileNotFoundError as exc:
+                    raise PublisherError(f"{field} path {value!r} does not exist.") from exc
+                approved.append(value)
+        if pointer is not None:
+            pointer_path = self.root / pointer
+            try:
+                if not stat.S_ISREG(pointer_path.lstat().st_mode):
+                    raise PublisherError("AI_CODE_SLICES.md must be a regular non-symlink file.")
+            except FileNotFoundError as exc:
+                raise PublisherError("Riri event points to a missing AI_CODE_SLICES.md.") from exc
+        return event, list(dict.fromkeys(approved))
+
+    def _stage_and_verify(self, approved: Sequence[str], target_branch: str) -> None:
+        self.git(
+            "switch", "-C", target_branch,
+            _decode(self.git("rev-parse", "HEAD").stdout).strip()
+        )
+        self.git("add", "-A", "--", *approved)
+        raw_paths = self.git("diff", "--cached", "--name-only", "-z").stdout
+        staged = {item.decode("utf-8", errors="strict") for item in raw_paths.split(b"\x00") if item}
+        for item in staged:
+            if item not in approved and not item.startswith(HANDOFF_DIR + "/"):
+                raise PublisherError(f"Refusing staged path outside the approved set: {item!r}.")
+
+        handoff_root = self.root / HANDOFF_DIR
+        disk_files: set[str] = set()
+        for current, dirnames, filenames in os.walk(handoff_root, followlinks=False):
+            current_path = Path(current)
+            for dirname in list(dirnames):
+                if (current_path / dirname).is_symlink():
+                    raise PublisherError("Generated handoff contains a symlink directory.")
+            for filename in filenames:
+                full_path = current_path / filename
+                try:
+                    mode = full_path.lstat().st_mode
+                except OSError as exc:
+                    raise PublisherError(f"Cannot inspect generated handoff file {full_path}: {exc}") from exc
+                if not stat.S_ISREG(mode):
+                    raise PublisherError("Generated handoff contains a non-regular file.")
+                disk_files.add(full_path.relative_to(self.root).as_posix())
+        staged_handoff = {item for item in staged if item == HANDOFF_DIR or item.startswith(HANDOFF_DIR + "/")}
+        if staged_handoff != disk_files:
+            missing = sorted(disk_files - staged_handoff)
+            extra = sorted(staged_handoff - disk_files)
+            raise PublisherError(
+                "Staged handoff does not exactly match regular files on disk "
+                f"(missing={missing[:5]!r}, extra={extra[:5]!r}); check .gitignore rules."
+            )
+
+    def _write_commit_and_push(
+        self,
+        config: PublishConfig,
+        source_sha: str,
+        tool_sha: str,
+        digest: str,
+        expected_mirror_sha: str,
+    ) -> str:
+        subject = (
+            f"chore({config.target_branch}): publish Riri AI code slices for {source_sha[:12]}"
+            if config.pr_number is not None
+            else f"chore(ai-slices): publish Riri AI code slices for {source_sha[:12]}"
+        )
+        trailers = (
+            f"Source-Base-HEAD: {source_sha}\n"
+            f"Riri-Commit: {tool_sha}\n"
+            f"Riri-Config-Hash: {digest}\n"
+            "Riri-Mirror-Branch: true\n"
+        )
+        if config.pr_number is not None:
+            trailers += f"Riri-Mirror-PR: {config.pr_number}\n"
+        message = f"{subject}\n\n{trailers}"
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", prefix="riri-mirror-", suffix=".txt", delete=False
+        ) as stream:
+            stream.write(message)
+            message_path = Path(stream.name)
+        try:
+            self.git(
+                "-c", "commit.gpgsign=false",
+                "-c", "user.name=github-actions[bot]",
+                "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "commit", "--cleanup=verbatim", "-F", str(message_path),
+            )
+        finally:
+            message_path.unlink(missing_ok=True)
+        head = _decode(self.git("rev-parse", "HEAD").stdout).strip()
+        parent = _decode(self.git("rev-parse", "HEAD^").stdout).strip()
+        if parent != source_sha:
+            raise PublisherError("Mirror commit is not a single child of source_sha.")
+        if _decode(self.git("status", "--porcelain").stdout):
+            raise PublisherError("Worktree is not clean after creating the mirror commit.")
+        target_ref = f"refs/heads/{config.target_branch}"
+        lease = f"{target_ref}:{expected_mirror_sha}"
+        self.remote_git(
+            "push",
+            f"--force-with-lease={lease}",
+            "origin",
+            "--",
+            f"HEAD:{target_ref}",
+        )
+        return head
+
+    def publish(self, config: PublishConfig) -> PublishResult:
+        banner = config.banner
+        source_sha = config.source_sha
+        tool_sha = config.tool_sha
+        self._require_sha(source_sha, "source SHA")
+        source_sha = self._validate_publish_source(source_sha, config.checkout_branch)
+        self._preflight_ignore(banner)
+        live_source_sha = self._ls_remote(config.live_source_ref)
+        mirror_ref = f"refs/heads/{config.target_branch}"
+        mirror_sha = self._ls_remote(mirror_ref)
+        digest = config_hash(config)
+        if mirror_sha:
+            mirror_trailers = self._fetch_and_validate_mirror(
+                mirror_sha, config.target_branch, config.pr_number
+            )
+            mirror_source = mirror_trailers.get("Source-Base-HEAD", "")
+            mirror_tool = mirror_trailers.get("Riri-Commit", "")
+            mirror_config = mirror_trailers.get("Riri-Config-Hash", "")
+            if live_source_sha and mirror_source == live_source_sha and source_sha != live_source_sha:
+                return PublishResult(
+                    mirror_sha, source_sha, tool_sha, "skipped_stale_run", config.target_branch
+                )
+            if (
+                mirror_source == source_sha
+                and mirror_tool == tool_sha
+                and mirror_config == digest
+                and self._single_parent_is(mirror_sha, source_sha)
+            ):
+                return PublishResult(
+                    mirror_sha, source_sha, tool_sha, "skipped_up_to_date", config.target_branch
+                )
+
+        log = self._run_riri(config)
+        _event, approved = self._parse_publication_event(log)
+        self._stage_and_verify(approved, config.target_branch)
+        published_sha = self._write_commit_and_push(
+            config, source_sha, tool_sha, digest, mirror_sha
+        )
+        return PublishResult(
+            published_sha, source_sha, tool_sha, "published", config.target_branch
+        )
+
+    def teardown(self, config: PublishConfig) -> PublishResult:
+        source_sha = config.source_sha
+        tool_sha = config.tool_sha
+        target_ref = f"refs/heads/{config.target_branch}"
+        mirror_sha = self._ls_remote(target_ref)
+        if not mirror_sha:
+            return PublishResult(
+                "", source_sha, tool_sha, "already_absent", config.target_branch
+            )
+        self._fetch_and_validate_mirror(
+            mirror_sha, config.target_branch, config.pr_number
+        )
+        self.remote_git(
+            "push",
+            f"--force-with-lease={target_ref}:{mirror_sha}",
+            "origin",
+            "--",
+            f":{target_ref}",
+        )
+        return PublishResult(
+            mirror_sha, source_sha, tool_sha, "deleted", config.target_branch
+        )
+
+    def run(self) -> PublishResult:
+        config = self._validate_inputs()
+        if config.mode == "teardown":
+            return self.teardown(config)
+        return self.publish(config)
+
+
+def run_workflow(
+    environ: MutableMapping[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    output: Callable[[str], None] = print,
+) -> PublishResult:
+    source_env = os.environ if environ is None else environ
+    token, clean_env = consume_token_and_scrub(source_env)
+    if not token:
+        raise PublisherError("GITHUB_TOKEN was not provided to the reusable workflow step.")
+    if clean_env.get("GITHUB_ACTIONS") == "true":
+        masked = base64.b64encode(("x-access-token:" + token).encode("utf-8")).decode("ascii")
+        output(f"::add-mask::{masked}")
+    publisher = Publisher(clean_env, token, runner=runner, output=output)
+    result = publisher.run()
+    output(f"Action: {result.action_taken}; mirror_sha={result.mirror_sha or '(absent)'}")
+    return result
+
+
+def write_github_outputs(result: PublishResult, output_path: str) -> None:
+    values = {
+        "mirror_sha": result.mirror_sha,
+        "source_sha": result.source_sha,
+        "tool_sha": result.tool_sha,
+        "action_taken": result.action_taken,
+        "target_branch": result.target_branch,
+    }
+    with open(output_path, "a", encoding="utf-8", newline="\n") as stream:
+        for key, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise PublisherError(f"Refusing multiline workflow output for {key}.")
+            stream.write(f"{key}={value}\n")
+
+
+def main() -> int:
+    try:
+        result = run_workflow()
+        output_path = os.environ.get("GITHUB_OUTPUT")
+        if output_path:
+            write_github_outputs(result, output_path)
+        return 0
+    except PublisherError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,510 @@
+    def test_uninstall_sheet_mapped_modal_refresh_lock_and_transition(self) -> None:
+        tk_root = _try_tk_root(self, mapped=True)
+        with tempfile.TemporaryDirectory() as folder:
+            repo_root = Path(folder).resolve(strict=True)
+            wf = repo_root / ci.WORKFLOW_PATH
+            wf.parent.mkdir(parents=True)
+            wf.write_bytes(ci.render_workflow(ci.Caller("absent", None), "install", "main"))
+
+            pending_cb: list = []
+
+            def fake_refresh(_root, cb):
+                pending_cb.append(cb)
+
+            apply_mock = mock.Mock()
+            repo = ci.Repository(repo_root, "owner/repo", "main", ("ai-slices",), ci.parse_workflow(wf.read_bytes()))
+            sheet = UninstallPlanSheet(
+                tk_root,
+                repo,
+                explicit_branch="",
+                copy_callback=mock.Mock(),
+                open_actions_callback=mock.Mock(),
+                refresh_mirrors_callback=fake_refresh,
+                apply_uninstall_callback=apply_mock,
+            )
+            self.addCleanup(sheet._close_sheet)
+            tk_root.update()
+            self.assertEqual(str(sheet.remove_button.cget("state")), "disabled")
+
+            # Starting refresh locks Step 2 Remove and _confirm_remove() refuses while _refreshing.
+            sheet._refresh_mirrors()
+            self.assertTrue(sheet._refreshing)
+            self.assertEqual(str(sheet.remove_button.cget("state")), "disabled")
+            sheet._confirm_remove()
+            apply_mock.assert_not_called()
+
+            # Even if Step 2 was previously unlocked, starting refresh immediately locks it.
+            pending_cb[0]((), "")
+            self.assertEqual(str(sheet.remove_button.cget("state")), "normal")
+            sheet._refresh_mirrors()
+            self.assertEqual(str(sheet.remove_button.cget("state")), "disabled")
+            sheet._confirm_remove()
+            apply_mock.assert_not_called()
+            pending_cb[1]((), "")
+            self.assertEqual(str(sheet.remove_button.cget("state")), "normal")
+            sheet._close_sheet()
+
+    def test_partial_apply_outcome_and_uninstall_trash_error_fail_closed(self) -> None:
+        from riri_splitter import trash
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo_root = Path(folder).resolve(strict=True)
+            (repo_root / ".gitignore").write_bytes(b"*\n")
+            plan = ci.WorkflowPlan(
+                root=repo_root,
+                action="install",
+                workflow=ci.Change(repo_root / ci.WORKFLOW_PATH, None, b"name: x\n"),
+                slug="owner/repo",
+                sync="untracked",
+                exceptions=ci.Change(repo_root / ".gitignore", b"*\n", b"*\n!ai-code-slices\n!ai-code-slices/**\n"),
+            )
+
+            class ImmediateThread:
+                def __init__(self, target=None, daemon=False):
+                    self._target = target
+
+                def start(self):
+                    if self._target:
+                        self._target()
+
+            # Simulate .gitignore already written on disk while apply_plan fails on workflow write.
+            def partial_apply(p, *, cancel=None):
+                p.exceptions.path.write_bytes(p.exceptions.after)
+                raise OSError("workflow write denied")
+
+            dash = SimpleNamespace(
+                _ci_mutation_active=False,
+                _ci_generation=2,
+                _ci_cancel_event=None,
+                _set_busy=mock.Mock(),
+                status=_FakeVar(""),
+                messages=queue.Queue(),
+            )
+            with mock.patch.object(ci, "apply_plan", side_effect=partial_apply), \
+                    mock.patch.object(riri_gui.threading, "Thread", ImmediateThread):
+                RiriDashboard._apply_reviewed_ci_plan(dash, 2, plan)
+            kind, payload = dash.messages.get_nowait()
+            self.assertEqual(kind, "ci_apply_error")
+            self.assertIn("Partial update", payload[1])
+            self.assertIn(".gitignore was updated", payload[1])
+            self.assertIn("riri-ai-slices.yml remained unchanged", payload[1])
+
+            # Uninstall TrashError never falls back to unlink and never edits .gitignore.
+            wf = repo_root / ci.WORKFLOW_PATH
+            wf.parent.mkdir(parents=True)
+            wf_bytes = ci.render_workflow(ci.Caller("absent", None), "install", "main")
+            wf.write_bytes(wf_bytes)
+            u_repo = ci.Repository(repo_root, "owner/repo", "main", (), ci.parse_workflow(wf_bytes))
+            u_plan = ci.plan_workflow(u_repo, "uninstall")
+            with mock.patch.object(ci._Git, "run", return_value=(0, "https://github.com/owner/repo")), \
+                    mock.patch.object(ci._Git, "mirrors", return_value=()), \
+                    mock.patch.object(trash, "move_to_trash", side_effect=trash.TrashError("recycle bin unavailable")):
+                with self.assertRaises(trash.TrashError):
+                    ci.apply_plan(u_plan)
+            self.assertEqual(wf.read_bytes(), wf_bytes)
+
+
+class ExistingCleanAndJoinGuiTests(unittest.TestCase):
+    def test_clean_helpers_parse_build_and_format_without_tk(self) -> None:
+        plan = {
+            "schema_version": 1,
+            "mode": "normal",
+            "status": "ready",
+            "delete_mode": "recycle_bin",
+            "target_root": "C:/Reference/Splitter",
+            "will_remove_subfolder": True,
+            "targets": [f"part_{index}.py" for index in range(17)],
+            "preserved": [{"path": "notes.txt", "reason": "User file"}],
+            "message": "Review the targets.",
+        }
+        line = "[2026-12-07 10:00:00] [CLEAN] CleanPlan: " + json.dumps(plan)
+        self.assertEqual(parse_clean_protocol_line(line), plan)
+        self.assertEqual(
+            build_clean_engine_args("C:/Reference/Splitter", recycle_bin=True, dry_run=True, output_base="C:/Reference"),
+            ["clean", os.path.normpath("C:/Reference/Splitter"), "--recycle-bin", "--output-base", os.path.normpath("C:/Reference"), "--dry-run"],
+        )
+        formatted = format_clean_confirmation_text(plan)
+        self.assertIn("Move to Recycle Bin", formatted)
+        self.assertIn("part_14.py", formatted)
+
+    def test_clean_passes_output_base_only_for_a_direct_child_use_subfolder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            for effective_folder, subfolder_text, expect_output_base in (
+                (base / "Splitter", "Splitter", True),
+                (base / "a" / "b", "a/b", False),
+                (base, "", False),
+            ):
+                with self.subTest(folder=effective_folder):
+                    dashboard = SimpleNamespace(
+                        busy=False,
+                        local_notice=SimpleNamespace(clear=mock.Mock(), set=mock.Mock()),
+                        clean_to_recycle_bin=_FakeVar(True),
+                        output=_FakeVar(str(base)),
+                        output_subfolder_enabled=_FakeVar(True),
+                        output_subfolder=_FakeVar(subfolder_text),
+                        source=_FakeVar("source"),
+                        _source_probe_token=4,
+                        status=_FakeVar(""),
+                        _log=mock.Mock(),
+                        _run_engine=mock.Mock(),
+                    )
+                    with mock.patch("riri_splitter.gui.resolve_output_path", return_value=effective_folder):
+                        RiriDashboard._clean(dashboard)
+                    preview_args = dashboard._run_engine.call_args.args[0]
+                    clean_args = dashboard.pending_clean["clean_args"]
+                    self.assertEqual("--output-base" in preview_args, expect_output_base)
+                    self.assertEqual("--output-base" in clean_args, expect_output_base)
+
+    def test_doc_banner_check_and_manifest_free_pack_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / "repo"
+            repo.mkdir()
+            (repo / "README.md").write_text("# My Repo\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# Agents\nSee ai-code-slices/00_MAP.md\n", encoding="utf-8")
+            res = check_repo_doc_banners(repo, "ai-code-slices")
+            self.assertEqual(res["missing"], ["README.md"])
+            self.assertEqual(res["linked"], ["AGENTS.md"])
+
+            handoff = Path(folder) / "ai-code-slices"
+            pack = handoff / "src__core"
+            pack.mkdir(parents=True)
+            (handoff / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.2\n", encoding="utf-8")
+            (pack / "index.md").write_text("# `src/core.py`\n", encoding="utf-8")
+            self.assertIn("AI-Only", detect_manifest_free_pack_error(pack) or "")
+            (pack / "1_MANIFEST.json").write_text("{}", encoding="utf-8")
+            self.assertIsNone(detect_manifest_free_pack_error(pack))
+
+    def test_dialog_centering_clamps_to_screen(self) -> None:
+        self.assertEqual(
+            _centered_window_origin(160, 90, 900, 620, 500, 320, 1920, 1080),
+            (360, 240),
+        )
+        self.assertEqual(
+            _centered_window_origin(100, 100, 600, 400, 2200, 1400, 1920, 1080),
+            (0, 0),
+        )
+
+
+class Slice2CHardeningRegressionTests(unittest.TestCase):
+    def _launch(self) -> tuple[tk.Tk, RiriDashboard, Path]:
+        root = _try_tk_root(self)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        store_path = Path(td.name) / "RiriSplitter" / "profiles.json"
+        patcher = mock.patch.object(riri_profiles, "config_path", return_value=store_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        dash = RiriDashboard(root)
+        self.addCleanup(dash._destroy_window)
+        _pump_dashboard_startup(root, dash)
+        return root, dash, Path(td.name)
+
+    def test_ci_refresh_race_and_repo_path_edit_invalidation(self) -> None:
+        _root, dash, td = self._launch()
+        dash._switch_workspace("ci")
+        repo_a = td / "repo_a"
+        repo_b = td / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        obj_a = ci.Repository(repo_a, "owner/a", "main", (), ci.Caller("absent", None))
+        obj_b = ci.Repository(repo_b, "owner/b", "main", (), ci.Caller("absent", None))
+
+        dash._ci_repo = obj_a
+        dash._hydrate_ci_from_repo(obj_a)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "normal")
+
+        # Editing ci_repo_path immediately invalidates _ci_repo and disables dependent actions.
+        dash.ci_repo_path.set(str(repo_b))
+        self.assertIsNone(dash._ci_repo)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "disabled")
+        self.assertEqual(str(dash.ci_preview_btn.cget("state")), "disabled")
+
+        # A -> B refresh race: stale A result must be ignored; B hydrates cleanly.
+        gen_a = dash._ci_generation + 1
+        dash._ci_generation = gen_a + 1
+        dash.messages.put(("ci_inspect_done", (gen_a, obj_a, None)))
+        dash.messages.put(("ci_inspect_done", (gen_a + 1, obj_b, None)))
+        dash._drain_pending_messages()
+        self.assertEqual(dash._ci_repo, obj_b)
+        self.assertEqual(dash.ci_slug_var.get(), "github.com/owner/b")
+
+        # Inspection failure clears _ci_repo and disables actions.
+        dash.messages.put(("ci_inspect_error", (dash._ci_generation, "git broken")))
+        dash._drain_pending_messages()
+        self.assertIsNone(dash._ci_repo)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "disabled")
+        dash._on_close()
+
+    def test_ci_plan_post_compute_cancel_and_single_terminal_outcome(self) -> None:
+        _root, dash, td = self._launch()
+        dash._switch_workspace("ci")
+        repo_dir = td / "repo"
+        repo_dir.mkdir()
+        repo = ci.Repository(repo_dir, "owner/repo", "main", (), ci.Caller("absent", None))
+        dash._ci_repo = repo
+        dash._hydrate_ci_from_repo(repo)
+        plan = ci.WorkflowPlan(
+            root=repo_dir,
+            action="install",
+            workflow=ci.Change(repo_dir / ci.WORKFLOW_PATH, None, b"name: x\n"),
+            slug="owner/repo",
+            sync="untracked",
+        )
+
+        class ImmediateThread:
+            def __init__(self, target=None, daemon=False):
+                self._target = target
+
+            def start(self):
+                if self._target:
+                    self._target()
+
+        # Simulate cancellation occurring right after plan_workflow finishes before returning.
+        def plan_and_cancel(*_args, cancel=None, **_kwargs):
+            cancel.set()
+            return plan
+
+        with mock.patch.object(ci, "plan_workflow", side_effect=plan_and_cancel), \
+                mock.patch.object(riri_gui.threading, "Thread", ImmediateThread), \
+                mock.patch.object(riri_gui, "PlanSheet") as sheet_cls:
+            dash._drain_pending_messages()
+            dash._start_ci_plan("install")
+            self.assertTrue(dash.busy)
+            events = []
+            while not dash.messages.empty():
+                events.append(dash.messages.get_nowait())
+            plan_events = [(k, p) for (k, p) in events if k == "ci_plan_outcome"]
+            self.assertEqual(len(plan_events), 1)
+            kind, payload = plan_events[0]
+            self.assertEqual(payload[1], "CANCELLED")
+            dash.messages.put((kind, payload))
+            dash._drain_pending_messages()
+        sheet_cls.assert_not_called()
+        self.assertFalse(dash.busy)
+
+        # Non-owning operation_id cannot release busy held by active operation.
+        dash._active_operation_id = 42
+        dash.busy = True
+        self.assertFalse(dash._release_busy(41))
+        self.assertTrue(dash.busy)
+        self.assertTrue(dash._release_busy(42))
+        self.assertFalse(dash.busy)
+
+        # Banner worker captures generation/root/settings at dispatch time and ignores stale results.
+        dash._ci_generation = 10
+        dash.messages.put(("ci_doc_banner_done", (9, str(repo_dir.resolve()), dash._ci_settings_key(ci.CISettings()), {"reminder": "stale"})))
+        with mock.patch.object(dash, "_log") as log_mock:
+            dash._drain_pending_messages()
+        log_mock.assert_not_called()
+        dash._on_close()
+
+    def test_secret_warning_obligation_survives_budget_edit_until_complete_preview(self) -> None:
+        _root, dash, td = self._launch()
+        dash._switch_workspace("ci")
+        repo_dir = td / "repo"
+        repo_dir.mkdir()
+        repo = ci.Repository(repo_dir, "owner/repo", "main", (), ci.Caller("absent", None))
+        dash._ci_repo = repo
+        dash._hydrate_ci_from_repo(repo)
+        # Never-warned repo allows write without upfront preview.
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "normal")
+
+        # Complete preview detects secret -> blocks write.
+        key1 = dash._ci_settings_key(dash._ci_settings_from_ui())
+        with mock.patch.object(riri_gui.threading, "Thread"):
+            dash._show_ci_preview(
+                {
+                    "selected_file_count": 2,
+                    "split_file_count": 1,
+                    "projected_parts": 2,
+                    "inventory_complete": True,
+                    "secret_warnings": [{"canonical_path": ".env", "line": 1, "pattern_name": "key"}],
+                },
+                key1,
+            )
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "disabled")
+
+        # Editing budget must NOT clear stale_previously_warned or re-enable write.
+        dash.ci_max_lines.set("700")
+        self.assertTrue(dash._ci_secret_stale_obligation)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "disabled")
+
+        # Incomplete preview with 0 warnings must NOT clear stale_previously_warned.
+        key2 = dash._ci_settings_key(dash._ci_settings_from_ui())
+        with mock.patch.object(riri_gui.threading, "Thread"):
+            dash._show_ci_preview(
+                {
+                    "selected_file_count": 2,
+                    "split_file_count": 1,
+                    "projected_parts": 2,
+                    "inventory_complete": False,
+                    "secret_warnings": [],
+                },
+                key2,
+            )
+        self.assertTrue(dash._ci_secret_stale_obligation)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "disabled")
+
+        # Fresh complete preview with 0 warnings resolves the obligation.
+        with mock.patch.object(riri_gui.threading, "Thread"):
+            dash._show_ci_preview(
+                {
+                    "selected_file_count": 2,
+                    "split_file_count": 1,
+                    "projected_parts": 2,
+                    "inventory_complete": True,
+                    "secret_warnings": [],
+                },
+                key2,
+            )
+        self.assertFalse(dash._ci_secret_stale_obligation)
+        self.assertEqual(str(dash.ci_primary_btn.cget("state")), "normal")
+        dash._on_close()
+
+    def test_clean_plan_sheet_untruncated_and_identity_bound(self) -> None:
+        tk_root = _try_tk_root(self, mapped=True)
+        plan = {
+            "schema_version": 1,
+            "mode": "normal",
+            "status": "ready",
+            "delete_mode": "recycle_bin",
+            "target_root": str(Path(tempfile.gettempdir()).resolve() / "out"),
+            "will_remove_subfolder": True,
+            "targets": [f"target_{i}.py" for i in range(20)],
+            "restore_in_place": [{"path": f"doc_{i}.md", "reason": "strip"} for i in range(18)],
+            "preserved": [{"path": f"keep_{i}.txt", "reason": "extra"} for i in range(17)],
+            "message": "Review complete list.",
+        }
+        body = format_clean_confirmation_text(plan)
+        self.assertNotIn("... and", body)
+        self.assertIn("target_19.py", body)
+        self.assertIn("doc_17.md", body)
+        self.assertIn("keep_16.txt", body)
+
+        sheet = CleanPlanSheet(tk_root, body=body, plan=plan, tracked_warning=True)
+        self.addCleanup(sheet._decline)
+        tk_root.update()
+        text_contents = sheet.text_box.get("1.0", "end-1c")
+        self.assertIn("target_19.py", text_contents)
+        self.assertIn("doc_17.md", text_contents)
+        self.assertIn("keep_16.txt", text_contents)
+        sheet._decline()
+
+        # Root/mode mismatch must refuse before opening CleanPlanSheet.
+        dash = SimpleNamespace(
+            _closing=False,
+            _source_probe_token=1,
+            source=_FakeVar("src"),
+            pending_clean={
+                "workspace": "local",
+                "token": 1,
+                "raw": "src",
+                "expected_target_root": str(Path(tempfile.gettempdir()).resolve() / "expected"),
+                "expected_delete_mode": "recycle_bin",
+                "expected_mode": "normal",
+                "clean_args": ["clean", "expected", "--recycle-bin", "--yes"],
+                "clean_label": "clean",
+            },
+            local_notice=SimpleNamespace(set=mock.Mock()),
+            ci_notice=SimpleNamespace(set=mock.Mock()),
+            status=_FakeVar(""),
+        )
+        with mock.patch.object(riri_gui, "CleanPlanSheet") as sheet_cls:
+            RiriDashboard._show_clean_preview(dash, "clean_preview", 0, plan)
+        sheet_cls.assert_not_called()
+        dash.local_notice.set.assert_called_once()
+
+    def test_partial_write_notice_survives_post_apply_refresh(self) -> None:
+        root, dash, td = self._launch()
+        dash._switch_workspace("ci")
+        repo_dir = td / "repo"
+        repo_dir.mkdir()
+        repo = ci.Repository(repo_dir, "owner/repo", "main", (), ci.Caller("absent", None))
+        dash._ci_repo = repo
+        dash._hydrate_ci_from_repo(repo)
+        gen = dash._ci_generation
+
+        with mock.patch.object(ci, "inspect_repository", return_value=repo):
+            dash.messages.put((
+                "ci_apply_error",
+                (gen, "Write denied. Partial update: .gitignore was updated, while riri-ai-slices.yml remained unchanged.", 7, "FAILED", " Partial update: .gitignore was updated, while riri-ai-slices.yml remained unchanged."),
+            ))
+            dash._drain_pending_messages()
+            for _ in range(20):
+                root.update()
+                dash._drain_pending_messages()
+                if dash._ci_repo is not None:
+                    break
+        self.assertIn("Partial update", dash.ci_partial_write_notice._text.get())
+        self.assertIn(".gitignore was updated", dash.ci_partial_write_notice._text.get())
+        dash._on_close()
+
+    def test_wrapping_button_bar_independent_rows_and_scoped_wheel_bindings(self) -> None:
+        root = _try_tk_root(self, mapped=True)
+        bar = WrappingButtonBar(root)
+        bar.pack(fill="x")
+        widths = (60, 60, 60, 220, 70)
+        buttons = []
+        for idx, w in enumerate(widths):
+            btn = bar.add_button(ttk.Button(bar, text=f"B{idx}", width=max(4, w // 8)))
+            buttons.append(btn)
+        root.geometry("280x240+40+40")
+        root.update_idletasks()
+        bar._perform_relayout(force=True)
+        root.update()
+        # Independent row frames: row 0 buttons don't inherit row 1's wide button width.
+        self.assertGreaterEqual(len(bar._row_frames), 2)
+        for btn in buttons:
+            self.assertLessEqual(btn.winfo_x() + btn.winfo_width(), 280)
+
+        # Scoped wheel bindings: no bind_all, two containers don't clobber, nested Text is skipped.
+        with mock.patch.object(tk.Canvas, "bind_all") as bind_all_mock, \
+                mock.patch.object(tk.Canvas, "unbind_all") as unbind_all_mock:
+            sf1 = ScrollableFrame(root, initial_height=80)
+            sf2 = ScrollableFrame(root, initial_height=80)
+            nested_text = tk.Text(sf1.inner, height=3)
+            lbl1 = ttk.Label(sf1.inner, text="inside")
+            sf1.bind_wheel_scope()
+            sf2.bind_wheel_scope()
+            bind_all_mock.assert_not_called()
+            unbind_all_mock.assert_not_called()
+            self.assertIn(sf1._wheel_tag, lbl1.bindtags())
+            self.assertNotIn(sf1._wheel_tag, nested_text.bindtags())
+            self.assertNotEqual(sf1._wheel_tag, sf2._wheel_tag)
+            self.assertFalse(sf1._can_scroll_event(SimpleNamespace(widget=nested_text)))
+
+    def test_timer_cancellation_stdin_devnull_and_bounded_child_reap(self) -> None:
+        root, dash, _td = self._launch()
+        self.assertTrue(dash.startup_complete)
+        dash.source.set(str(Path(__file__).resolve()))
+        self.assertIsNotNone(dash._source_probe_after)
+        self.assertTrue(dash._after_ids)
+
+        fake_proc = SimpleNamespace(
+            poll=mock.Mock(side_effect=[None, None, 0]),
+            terminate=mock.Mock(),
+            kill=mock.Mock(),
+            wait=mock.Mock(return_value=0),
+            stdout=iter([]),
+        )
+        with mock.patch.object(riri_gui.subprocess, "Popen", return_value=fake_proc) as popen_mock:
+            dash._run_engine(["verify", str(Path(__file__).resolve().parent)], "verify")
+        self.assertIs(popen_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+        # Inject a live child to verify _destroy_window terminates/reaps before root.destroy.
+        live_proc = SimpleNamespace(
+            poll=mock.Mock(return_value=None),
+            terminate=mock.Mock(),
+            kill=mock.Mock(),
+            wait=mock.Mock(return_value=-9),
+        )
+        with dash._process_lock:
+            dash._tracked_processes[id(live_proc)] = live_proc
+        dash._destroy_window()
+        live_proc.terminate.assert_called_once()
+        live_proc.kill.assert_called_once()
+        self.assertFalse(dash._after_ids)
+
+

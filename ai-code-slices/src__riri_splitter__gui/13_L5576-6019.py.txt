@@ -1,0 +1,444 @@
+    def _ci_show_secret_paths(self) -> None:
+        if not self._ci_secret_warnings:
+            return
+        lines = []
+        for item in self._ci_secret_warnings[:100]:
+            if isinstance(item, Mapping):
+                path = item.get("canonical_path", "(unknown)")
+                line = item.get("line", "?")
+                pattern = item.get("pattern_name", "pattern")
+                lines.append(f"{path}:{line}  [{pattern}]")
+        if len(self._ci_secret_warnings) > 100:
+            lines.append(f"... and {len(self._ci_secret_warnings) - 100} more")
+        self._show_selectable_copy_dialog(
+            "Secret-Pattern Warning Paths (Contents Redacted)",
+            "\n".join(lines),
+        )
+
+    def _ci_primary_clicked(self) -> None:
+        repo = self._ci_repo
+        if repo is None or repo.caller is None:
+            return
+        ownership = repo.caller.ownership
+        action = (
+            "install" if ownership == "absent"
+            else ("migrate" if ownership == "legacy_riri_standalone" else "update")
+        )
+        self._start_ci_plan(action)
+
+    def _ci_secondary_trigger_clicked(self) -> None:
+        repo = self._ci_repo
+        if repo is None or repo.caller is None:
+            return
+        action = "resume" if repo.caller.paused else "pause"
+        self._start_ci_plan(action)
+
+    def _build_ci_identity(
+        self,
+        op_id: int,
+        repo: "Repository",
+        settings_key: str,
+    ) -> _CIOperationIdentity:
+        assert repo.root is not None
+        raw_wf = repo.caller.raw if repo.caller is not None else None
+        return _CIOperationIdentity(
+            operation_id=op_id,
+            workspace="ci",
+            repo_generation=self._ci_generation,
+            canonical_root=_canonical_path_str(repo.root),
+            settings_fingerprint=settings_key,
+            workflow_baseline_hash=_workflow_baseline_hash(raw_wf),
+        )
+
+    def _ci_identity_matches(
+        self,
+        identity: _CIOperationIdentity,
+        *,
+        check_settings: bool = True,
+    ) -> bool:
+        if getattr(self, "_closing", False) or getattr(self, "active_workspace", "ci") != identity.workspace:
+            return False
+        if self._ci_generation != identity.repo_generation:
+            return False
+        repo = getattr(self, "_ci_repo", None)
+        if repo is None or repo.root is None:
+            return False
+        if _canonical_path_str(repo.root) != identity.canonical_root:
+            return False
+        raw_path = self.ci_repo_path.get().strip().strip('"')
+        if raw_path and _canonical_path_str(raw_path) != identity.canonical_root:
+            return False
+        raw_wf = repo.caller.raw if repo.caller is not None else None
+        if _workflow_baseline_hash(raw_wf) != identity.workflow_baseline_hash:
+            return False
+        if check_settings:
+            try:
+                current_key = self._ci_settings_key(self._ci_settings_from_ui())
+            except Exception:
+                return False
+            if current_key != identity.settings_fingerprint:
+                return False
+        return True
+
+    def _start_ci_plan(self, action: str) -> None:
+        if self._closing or self.busy or self._ci_mutation_active:
+            return
+        repo = self._ci_repo
+        if repo is None or repo.root is None:
+            self.ci_notice.set("warning", "Select a Git repository first.")
+            return
+        from .repo_ci_workflow import WorkflowError, plan_workflow
+
+        try:
+            settings = (
+                repo.caller.settings
+                if action in {"pause", "resume"} and repo.caller and repo.caller.settings is not None
+                else self._ci_settings_from_ui()
+            )
+            ui_settings_key = self._ci_settings_key(self._ci_settings_from_ui()) if action not in {"pause", "resume"} else self._ci_settings_key(settings)
+        except WorkflowError as exc:
+            self.ci_notice.set("error", str(exc))
+            return
+
+        if action in {"install", "update", "migrate", "resume"} and (
+            self._ci_secret_stale_obligation or (self._ci_secret_warnings and not self._is_ci_secret_acked())
+        ):
+            self.ci_notice.set("warning", "Resolve and acknowledge secret-pattern warnings from a complete CI Preview before writing the workflow.")
+            return
+
+        explicit_branch = self.ci_explicit_branch.get().strip()
+        update_pin = bool(self.ci_update_pin.get()) if action == "update" else False
+        fix_ignore = action in {"install", "update", "migrate", "resume"} and any(c.blocked for c in repo.ignores)
+        op_id = self._next_operation_id()
+        identity = self._build_ci_identity(op_id, repo, ui_settings_key)
+        self._active_operation_id = op_id
+        cancel = self._register_cancel_event(threading.Event())
+        self._ci_cancel_event = cancel
+        self._set_busy(True)
+        self.status.set(f"Planning {action} in the background...")
+
+        def worker() -> None:
+            status_tag = "FAILED"
+            outcome_payload: Any = "Workflow planning failed unexpectedly."
+            try:
+                plan = plan_workflow(
+                    repo,
+                    action,
+                    settings,
+                    explicit_branch=explicit_branch,
+                    update_pin=update_pin,
+                    fix_ignore=fix_ignore,
+                    cancel=cancel,
+                )
+                if cancel.is_set():
+                    status_tag = "CANCELLED"
+                    outcome_payload = None
+                else:
+                    status_tag = "SUCCESS"
+                    outcome_payload = plan
+            except InterruptedError:
+                status_tag = "CANCELLED"
+                outcome_payload = None
+            except Exception as exc:
+                status_tag = "CANCELLED" if cancel.is_set() else "FAILED"
+                outcome_payload = None if status_tag == "CANCELLED" else str(exc)
+            finally:
+                self._discard_cancel_event(cancel)
+                self.messages.put(("ci_plan_outcome", (identity, status_tag, outcome_payload, repo, cancel)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _present_plan_sheet(
+        self,
+        gen: int,
+        plan: "WorkflowPlan",
+        repo: "Repository",
+        *,
+        identity: Optional[_CIOperationIdentity] = None,
+        cancel: Optional[threading.Event] = None,
+    ) -> None:
+        if (cancel is not None and cancel.is_set()) or gen != self._ci_generation or self._closing:
+            self.ci_notice.set("warning", "Repository or settings changed or operation cancelled before review. Plan discarded.")
+            return
+        if identity is not None and not self._ci_identity_matches(
+            identity, check_settings=(plan.action not in {"pause", "resume"}),
+        ):
+            self.ci_notice.set("warning", "Repository or settings changed before review. Plan discarded.")
+            return
+        from .repo_ci_workflow import DEFAULT_WORKFLOW_PIN_SHA, DEFAULT_WORKFLOW_PIN_TAG
+
+        if plan.action in {"install", "migrate"} or (hasattr(self, "ci_update_pin") and self.ci_update_pin.get()):
+            pin_summary = f"{DEFAULT_WORKFLOW_PIN_SHA[:12]} ({DEFAULT_WORKFLOW_PIN_TAG})"
+        elif repo.caller and repo.caller.pin:
+            pin_summary = f"Preserved {repo.caller.pin[:12]} {repo.caller.comment.strip()}"
+        else:
+            pin_summary = DEFAULT_WORKFLOW_PIN_TAG
+
+        sheet = PlanSheet(self.root, plan, pin_summary=pin_summary)
+        self.root.wait_window(sheet)
+        if not sheet.approved:
+            self.status.set("Workflow change declined; no files were written.")
+            return
+        if (cancel is not None and cancel.is_set()) or gen != self._ci_generation or self._closing:
+            self.ci_notice.set("warning", "Repository or settings changed during review; stale plan refused.")
+            return
+        if identity is not None and (
+            not self._ci_identity_matches(identity, check_settings=(plan.action not in {"pause", "resume"}))
+            or _canonical_path_str(sheet.plan.root) != identity.canonical_root
+            or _workflow_baseline_hash(sheet.plan.workflow.before) != identity.workflow_baseline_hash
+        ):
+            self.ci_notice.set("warning", "Repository or settings changed during review; stale plan refused.")
+            return
+        if identity is not None:
+            self._apply_reviewed_ci_plan(gen, sheet.plan, identity=identity)
+        else:
+            self._apply_reviewed_ci_plan(gen, sheet.plan)
+
+    def _apply_reviewed_ci_plan(
+        self,
+        gen: int,
+        plan: "WorkflowPlan",
+        *,
+        identity: Optional[_CIOperationIdentity] = None,
+    ) -> None:
+        if getattr(self, "_closing", False) or self._ci_mutation_active or gen != self._ci_generation:
+            self.ci_notice.set("warning", "Plan is stale; refresh and review again.")
+            return
+        if identity is not None and not self._ci_identity_matches(
+            identity, check_settings=(plan.action not in {"pause", "resume"}),
+        ):
+            self.ci_notice.set("warning", "Plan identity is stale; refresh and review again.")
+            return
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else 1
+        if hasattr(self, "_active_operation_id"):
+            self._active_operation_id = op_id
+        cancel = threading.Event()
+        if hasattr(self, "_register_cancel_event"):
+            self._register_cancel_event(cancel)
+        self._ci_cancel_event = cancel
+        self._ci_mutation_active = True
+        self._set_busy(True)
+        self.status.set(f"Applying {plan.action}...")
+
+        def worker() -> None:
+            from .repo_ci_workflow import apply_plan
+
+            status_tag = "FAILED"
+            err_msg = "Workflow update failed unexpectedly."
+            partial = ""
+            try:
+                apply_plan(plan, cancel=cancel)
+                status_tag = "SUCCESS"
+            except InterruptedError:
+                status_tag = "CANCELLED"
+            except Exception as exc:
+                status_tag = "FAILED"
+                if plan.exceptions is not None:
+                    try:
+                        exc_path = plan.exceptions.path
+                        wf_path = plan.workflow.path
+                        exc_now = exc_path.read_bytes() if os.path.lexists(exc_path) else None
+                        wf_now = wf_path.read_bytes() if os.path.lexists(wf_path) else None
+                        if exc_now != plan.exceptions.before and wf_now == plan.workflow.before:
+                            partial = (
+                                f" Partial update: {exc_path.name} was updated, "
+                                f"while {wf_path.name} remained unchanged."
+                            )
+                    except OSError:
+                        pass
+                err_msg = f"{exc}{partial}"
+            finally:
+                if hasattr(self, "_discard_cancel_event"):
+                    self._discard_cancel_event(cancel)
+                if status_tag == "SUCCESS":
+                    self.messages.put(("ci_apply_done", (gen, plan, op_id, status_tag)))
+                elif status_tag == "CANCELLED":
+                    self.messages.put(("ci_apply_cancelled", (gen, op_id, status_tag)))
+                else:
+                    self.messages.put(("ci_apply_error", (gen, err_msg, op_id, status_tag, partial)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ci_uninstall(self) -> None:
+        if self._closing or self.busy or self._ci_mutation_active:
+            return
+        repo = self._ci_repo
+        if repo is None or repo.root is None or repo.caller is None:
+            return
+        gen = self._ci_generation
+        identity = self._build_ci_identity(self._next_operation_id(), repo, "")
+
+        def cancel_refresh() -> None:
+            if self._uninstall_refresh_cancel is not None:
+                self._uninstall_refresh_cancel.set()
+
+        def refresh_mirrors(root: Path, cb: Callable[[Optional[tuple[str, ...]], str], None]) -> None:
+            cancel_refresh()
+            cancel = self._register_cancel_event(threading.Event())
+            self._uninstall_refresh_cancel = cancel
+
+            def worker() -> None:
+                try:
+                    from .repo_ci_workflow import inspect_repository
+
+                    fresh = inspect_repository(root, cancel=cancel)
+                    if cancel.is_set():
+                        return
+                    err = "" if fresh.mirrors is not None else "Could not verify remote mirrors."
+                    self.messages.put(("ci_uninstall_mirrors", (gen, fresh.mirrors, err, cb)))
+                except InterruptedError:
+                    return
+                except Exception as exc:
+                    if not cancel.is_set():
+                        self.messages.put(("ci_uninstall_mirrors", (gen, None, str(exc), cb)))
+                finally:
+                    self._discard_cancel_event(cancel)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def apply_uninstall(repo_snapshot: "Repository") -> None:
+            cancel_refresh()
+            if self._closing or not self._ci_identity_matches(identity, check_settings=False):
+                self.ci_notice.set("warning", "Repository state changed; reopen Uninstall after Refresh.")
+                return
+            from .repo_ci_workflow import plan_workflow
+
+            op_id = self._next_operation_id()
+            self._active_operation_id = op_id
+            self._set_busy(True)
+            self._ci_mutation_active = True
+            self.status.set("Moving workflow to Recycle Bin...")
+
+            def worker() -> None:
+                from .repo_ci_workflow import apply_plan
+
+                status_tag = "FAILED"
+                u_plan: Any = None
+                err_msg = "Uninstall failed unexpectedly."
+                try:
+                    u_plan = plan_workflow(repo_snapshot, "uninstall")
+                    apply_plan(u_plan)
+                    status_tag = "SUCCESS"
+                except Exception as exc:
+                    status_tag = "FAILED"
+                    err_msg = str(exc)
+                finally:
+                    if status_tag == "SUCCESS":
+                        self.messages.put(("ci_apply_done", (gen, u_plan, op_id, status_tag)))
+                    else:
+                        self.messages.put(("ci_apply_error", (gen, err_msg, op_id, status_tag, "")))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        sheet = UninstallPlanSheet(
+            self.root,
+            repo,
+            explicit_branch=self.ci_explicit_branch.get(),
+            copy_callback=self._ci_copy_with_feedback,
+            open_actions_callback=self._ci_open_actions_for_slug,
+            refresh_mirrors_callback=refresh_mirrors,
+            apply_uninstall_callback=apply_uninstall,
+            on_close_callback=cancel_refresh,
+        )
+        self.root.wait_window(sheet)
+
+    def _ci_clean_legacy(self) -> None:
+        if getattr(self, "_closing", False) or self.busy or self._ci_mutation_active:
+            return
+        repo = self._ci_repo
+        if repo is None or repo.root is None or not repo.legacy:
+            self.ci_notice.set("info", "No legacy local slice folders were detected.")
+            return
+        target_name, target_state = repo.legacy[0]
+        if len(repo.legacy) > 1:
+            chosen = self._choose_legacy_clean_target(repo.legacy)
+            if chosen is None:
+                return
+            target_name, target_state = chosen
+        target_path = repo.root / target_name
+        preview_args = build_clean_engine_args(target_path, recycle_bin=True, dry_run=True)
+        clean_args = build_clean_engine_args(target_path, recycle_bin=True, yes=True)
+        op_id = self._next_operation_id() if hasattr(self, "_next_operation_id") else 0
+        self.pending_clean = {
+            "operation_id": op_id,
+            "workspace": "ci",
+            "generation": self._ci_generation,
+            "repo_root": str(repo.root),
+            "expected_target_root": str(target_path),
+            "expected_delete_mode": "recycle_bin",
+            "expected_mode": "repository_handoff",
+            "clean_label": "ci_legacy_clean",
+            "clean_args": clean_args,
+            "tracked_warning": target_state == "tracked",
+            "plan": None,
+        }
+        self._log(f"[CI CLEAN] Requesting verified CleanPlan for legacy '{target_name}' (Recycle Bin locked).")
+        self._run_engine(
+            preview_args,
+            "ci_legacy_clean_preview",
+            workspace="ci",
+            ci_generation=self._ci_generation,
+            ci_root=str(repo.root),
+        )
+
+    def _choose_legacy_clean_target(self, legacy: tuple[tuple[str, str], ...]) -> Optional[tuple[str, str]]:
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title("Choose Legacy Local Slice Folder")
+        choice_var = tk.StringVar(value=legacy[0][0])
+        selected: dict[str, Optional[tuple[str, str]]] = {"value": None}
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Select the exact legacy local folder to inspect and clean (Recycle Bin):",
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        for name, state in legacy:
+            ttk.Radiobutton(
+                frame,
+                text=f"{name}/ ({state})",
+                variable=choice_var,
+                value=name,
+            ).pack(anchor="w", pady=2)
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x", pady=(10, 0))
+
+        def cancel() -> None:
+            selected["value"] = None
+            _release_modal_dialog(dialog)
+            dialog.destroy()
+
+        def ok() -> None:
+            picked = choice_var.get()
+            selected["value"] = next((item for item in legacy if item[0] == picked), None)
+            _release_modal_dialog(dialog)
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", lambda _e: cancel())
+        ttk.Button(btns, text="Cancel", command=cancel).pack(side="right")
+        ttk.Button(btns, text="Inspect Target", style="Primary.TButton", command=ok).pack(side="right", padx=(0, 6))
+        dialog.update_idletasks()
+        x, y = _centered_window_origin(
+            self.root.winfo_rootx(), self.root.winfo_rooty(),
+            max(1, self.root.winfo_width()), max(1, self.root.winfo_height()),
+            max(1, dialog.winfo_reqwidth()), max(1, dialog.winfo_reqheight()),
+            dialog.winfo_screenwidth(), dialog.winfo_screenheight(),
+        )
+        dialog.geometry(f"+{x}+{y}")
+        _present_modal_dialog(dialog, self.root)
+        self.root.wait_window(dialog)
+        return selected["value"]
+
+    # ------------------------------------------------------------------
+    # Logging, queue drain, and shutdown
+    # ------------------------------------------------------------------
+
+    def _log(self, text: str) -> None:
+        try:
+            self.history.append(str(text))
+        except Exception as exc:
+            self.messages.put(("history_error", str(exc)))
+

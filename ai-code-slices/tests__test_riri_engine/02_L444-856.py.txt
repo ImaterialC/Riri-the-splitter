@@ -1,0 +1,413 @@
+    def test_split_reuses_latest_numbered_output_cache_after_source_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n" for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            first_output = output / "module_part"
+            self.assertTrue(first_output.is_dir())
+
+            source.write_text(original + "new_value = 123\n", encoding="utf-8")
+            self.assertEqual(riri_engine.main(args), 0)
+            latest_output = output / "module_2_part"
+            self.assertTrue(first_output.is_dir())
+            self.assertTrue(latest_output.is_dir())
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args), 0)
+            self.assertIn("[CACHED]", log.getvalue())
+            self.assertIn(str(latest_output), log.getvalue())
+            self.assertFalse((output / "module_3_part").exists())
+
+    def test_existing_output_confirmation_check_and_purge_for_standard_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n"
+                for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dir = output / "module_part"
+            with (
+                patch.object(riri_engine, "_owned_part_dir", return_value=True),
+                patch.object(riri_engine, "_contains_reparse_point", return_value=False),
+                patch.object(riri_engine, "load_part_manifest", return_value={}),
+                patch.object(riri_engine, "MAX_RECONSTRUCTION_BYTES", 1),
+            ):
+                valid, detail = riri_engine._check_part_directory_matches_source(part_dir, source)
+                self.assertFalse(valid)
+                self.assertIn("safety limit", detail)
+            manual = part_dir / "manual-note.txt"
+            manual.write_text("purge requires explicit confirmation", encoding="utf-8")
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
+            self.assertIn("[CONFIRM] Existing Riri output:", log.getvalue())
+            self.assertIn(part_dir.name, log.getvalue())
+            self.assertTrue(manual.is_file())
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
+            source.write_text(original + "new_value = 100\n", encoding="utf-8")
+            with contextlib.redirect_stdout(log := io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 1)
+            self.assertIn("FAIL: module.py", log.getvalue())
+            self.assertTrue(manual.is_file())
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
+            self.assertFalse(manual.exists())
+            self.assertTrue(part_dir.is_dir())
+
+    def test_purge_existing_cleans_unchanged_output_when_source_becomes_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dir = output / "module_part"
+            self.assertTrue(part_dir.is_dir())
+
+            source.write_text("value = 1\n", encoding="utf-8")
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main(
+                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000", "--purge-existing"]
+                )
+
+            self.assertEqual(code, 0, log.getvalue())
+            self.assertIn("1 kept", log.getvalue())
+            self.assertFalse(part_dir.exists())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
+
+    def test_normal_kept_transition_preserves_user_modified_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dir = output / "module_part"
+            modified_part = next(part_dir.glob("P*.py"))
+            modified_part.write_bytes(modified_part.read_bytes() + b"# user edit\n")
+            preserved_bytes = modified_part.read_bytes()
+            source.write_text("value = 1\n", encoding="utf-8")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = riri_engine.main(
+                    args + ["--threshold-lines", "300", "--threshold-bytes", "100000"]
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(modified_part.read_bytes(), preserved_bytes)
+            self.assertTrue(part_dir.is_dir())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
+
+    def test_purge_restores_previous_output_when_replacement_split_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n"
+                for index in range(24)
+            )
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            original_output = output / "module_part"
+            renamed_output = original_output
+            sentinel = renamed_output / "manual-note.txt"
+            sentinel.write_text("preserve this until replacement is complete", encoding="utf-8")
+            original_parts = sorted(renamed_output.glob("P*.py"))
+            original_part_bytes = [item.read_bytes() for item in original_parts]
+
+            log = io.StringIO()
+            with patch.object(
+                riri_engine, "make_partition",
+                side_effect=RuntimeError("simulated partition safe work limit"),
+            ), contextlib.redirect_stdout(log):
+                code = riri_engine.main(args + ["--purge-existing"])
+
+            self.assertEqual(code, 1)
+            self.assertTrue(renamed_output.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve this until replacement is complete")
+            self.assertEqual(
+                [item.read_bytes() for item in sorted(renamed_output.glob("P*.py"))],
+                original_part_bytes,
+            )
+            self.assertTrue(original_output.is_dir())
+            self.assertFalse(list(output.glob(".riri-purge-stage-*")))
+            self.assertIn("Restored previous output", log.getvalue())
+            self.assertIn("simulated partition safe work limit", log.getvalue())
+
+    def test_interrupted_purge_staging_directories_are_ignored_by_scans_and_matching(self) -> None:
+        stage_name = ".riri-purge-stage-" + "a" * 32
+        self.assertTrue(riri_engine._is_interrupted_part_stage(stage_name))
+        self.assertFalse(riri_engine._is_interrupted_part_stage("my-project-folder"))
+
+    def test_changed_source_uses_new_sibling_and_keeps_previous_result(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24))
+            source.write_text(original, encoding="utf-8")
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            previous = output / "module_part"
+            previous_parts = sorted(previous.glob("P*.py"))
+            previous_bytes = b"".join(path.read_bytes() for path in previous_parts)
+
+            source.write_text(original + "new_value = 123\n", encoding="utf-8")
+            self.assertEqual(riri_engine.main(args), 0)
+            fresh = output / "module_2_part"
+            self.assertTrue(previous.is_dir())
+            self.assertEqual(b"".join(path.read_bytes() for path in previous_parts), previous_bytes)
+            self.assertTrue(self._source_index_file(fresh).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(fresh)]), 0)
+
+    def test_markdown_source_parts_keep_unique_extended_context_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "notes.md"
+            output = base / "generated"
+            original = "".join(
+                f"## Section {index}\n\nContent for section {index}.\n\n"
+                for index in range(24)
+            ).encode("utf-8")
+            source.write_bytes(original)
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dir = output / "notes_part"
+            manifest = riri_engine.load_part_manifest(part_dir)
+            self.assertGreater(len(manifest["parts"]), 1)
+            for item in manifest["parts"]:
+                self.assertNotEqual(item["filename"], item["context_filename"])
+                self.assertEqual(
+                    item["context_filename"],
+                    f'{item["filename"]}.context.md',
+                )
+                self.assertTrue((part_dir / item["filename"]).is_file())
+                self.assertTrue((part_dir / item["context_filename"]).is_file())
+            source_parts = b"".join(
+                (part_dir / item["filename"]).read_bytes()
+                for item in manifest["parts"]
+            )
+            self.assertEqual(source_parts, original)
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+
+    def test_split_verify_and_join_preserve_original_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            original = ("def item_{}():\n    return {}\n\n".format(i, i) for i in range(24))
+            source_bytes = "".join(original).encode("utf-8")
+            source.write_bytes(source_bytes)
+
+            split_code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(split_code, 0)
+            part_dirs = list(output.glob("*_part"))
+            self.assertEqual(len(part_dirs), 1)
+            self.assertTrue((part_dirs[0] / riri_engine.SOURCE_MANIFEST).is_file())
+            self.assertTrue((part_dirs[0] / riri_engine.README_AI).is_file())
+            extended_manifest = riri_engine.load_part_manifest(part_dirs[0])
+            self.assertEqual(
+                [item["context_filename"] for item in extended_manifest["parts"]],
+                [Path(item["filename"]).with_suffix(".md").name for item in extended_manifest["parts"]],
+            )
+            for item in extended_manifest["parts"]:
+                self.assertTrue((part_dirs[0] / item["context_filename"]).is_file())
+            source_index_path = self._source_index_file(part_dirs[0])
+            extended_index = source_index_path.read_text(encoding="utf-8")
+            extended_machine_manifest = (part_dirs[0] / riri_engine.SOURCE_MANIFEST).read_text(encoding="utf-8")
+            ordered_names = sorted(item.name for item in part_dirs[0].iterdir())
+            self.assertEqual(ordered_names[0], source_index_path.name)
+            self.assertLess(ordered_names.index(riri_engine.SOURCE_MANIFEST), ordered_names.index(riri_engine.README_AI))
+            first_part_name = min(item["filename"] for item in extended_manifest["parts"])
+            self.assertLess(ordered_names.index(riri_engine.README_AI), ordered_names.index(first_part_name))
+            self.assertIn(riri_engine.sha256_bytes(source_bytes), extended_machine_manifest)
+            for part in extended_manifest["parts"]:
+                self.assertIn(part["sha256"], extended_machine_manifest)
+            self.assertNotIn(riri_engine.sha256_bytes(source_bytes), extended_index)
+            catalog_path = part_dirs[0] / riri_engine.SYMBOL_CATALOG
+            catalog_text = catalog_path.read_text(encoding="utf-8")
+            self.assertIn(f"[`{riri_engine.SYMBOL_CATALOG}`]({riri_engine.SYMBOL_CATALOG})", extended_index)
+            self.assertNotIn("## Symbols", extended_index)
+            self.assertNotIn("item_0", extended_index)
+            self.assertIn("## Symbols", catalog_text)
+            self.assertIn("`item_0`", catalog_text)
+            self.assertNotIn("&#95;", catalog_text)
+            self.assertNotIn("  - Source:", extended_index)
+            extended_readme = (part_dirs[0] / riri_engine.README_AI).read_text(encoding="utf-8")
+            self.assertIn(f"Open `{extended_manifest['index_filename']}` first, then search", extended_readme)
+            self.assertIn("machine-only integrity data", extended_readme)
+
+            self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
+            restored = base / "restored.py"
+            self.assertEqual(
+                riri_engine.main(["join", str(part_dirs[0]), "--output", str(restored)]),
+                0,
+            )
+            self.assertEqual(restored.read_bytes(), source_bytes)
+
+            cached_args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            cached_result = riri_engine.split_one(source, output, source.parent, cached_args)
+            self.assertEqual(cached_result["status"], "cached")
+
+    def test_exact_parts_mode_creates_the_requested_count(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "exact.py"
+            output = base / "generated"
+            source.write_text(
+                "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(20)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--parts", "3", "--max-lines", "100",
+                "--max-bytes", "65536", "--max-tokens", "9000",
+                "--threshold-lines", "1", "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+            part_dirs = list(output.glob("*_part"))
+            self.assertEqual(len(part_dirs), 1)
+            manifest = riri_engine.load_part_manifest(part_dirs[0])
+            self.assertEqual(len(manifest["parts"]), 3)
+
+
+    def test_multi_file_folder_scan_groups_source_part_folders_under_subpart(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            (source / "alpha.py").write_text(
+                "".join(f"def alpha_{i}():\n    return {i}\n\n" for i in range(30)),
+                encoding="utf-8",
+            )
+            (nested / "beta.py").write_text(
+                "".join(f"def beta_{i}():\n    return {i}\n\n" for i in range(30)),
+                encoding="utf-8",
+            )
+            output = base / "output"
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "8192",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+            self.assertEqual(code, 0)
+
+            part_dirs = sorted((output / "subpart").rglob("*_part"))
+            self.assertEqual(len(part_dirs), 2)
+            project_index_path = self._project_index_file(output)
+            self.assertTrue(project_index_path.is_file())
+            self.assertEqual(list((output / "subpart").glob("0_INDEX_*.md")), [])
+            project_index = project_index_path.read_text(encoding="utf-8")
+            for part_dir in part_dirs:
+                self.assertTrue(self._source_index_file(part_dir).is_file())
+                self.assertIn(part_dir.relative_to(output).as_posix(), project_index)
+            self.assertTrue((output / ".ai-code-splitter-root.json").is_file())
+            self.assertFalse((output / ".gitignore").exists())
+            self.assertEqual(riri_engine.main(["verify", str(part_dirs[0])]), 0)
+
+    def test_multi_file_folder_scan_can_write_flat_and_create_optional_gitignore(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            source.mkdir()
+            (source / "alpha.py").write_text("x = 1\n" * 40, encoding="utf-8")
+            (source / "beta.py").write_text("y = 2\n" * 40, encoding="utf-8")
+            output = base / "output"
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "8192",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--no-subpart", "--create-gitignore",
+            ])
+            self.assertEqual(code, 0)
+            part_dirs = sorted(output.glob("*_part"))
+            self.assertEqual({path.name for path in part_dirs}, {"alpha_part", "beta_part"})
+            self.assertFalse((output / "subpart").exists())
+            project_index_path = self._project_index_file(output)
+            self.assertTrue(project_index_path.is_file())
+            self.assertIn("alpha_part", project_index_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                (output / ".gitignore").read_text(encoding="utf-8"),
+                "# Generated by Riri Splitter. Optional Git ignore policy.\n*_part/\n# Legacy Riri output folders\n*.parts/\n",
+            )
+            for part_dir in part_dirs:
+                self.assertTrue(self._source_index_file(part_dir).is_file())
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
