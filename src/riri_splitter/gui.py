@@ -1241,6 +1241,15 @@ class InlineNotice(ttk.Frame):
         if self._dismiss_btn is not None:
             self._dismiss_btn.pack(side="right", padx=(4, 0))
 
+        def _px(widget: tk.Misc, option: str, default: int = 0) -> int:
+            try:
+                raw = widget.cget(option)
+                if raw in ("", None):
+                    return default
+                return int(widget.winfo_pixels(raw))
+            except (tk.TclError, TypeError, ValueError):
+                return default
+
         def _compute_wrap(container_width: int) -> int:
             actions_requested_width = int(self._actions.winfo_reqwidth())
             visible_actions = any(
@@ -1255,9 +1264,9 @@ class InlineNotice(ttk.Frame):
             # Container border/padding, label's default 1px padx on each side,
             # and the action column's 8px left grid gap are outside the text area.
             horizontal_chrome = (
-                2 * int(self._container.cget("bd"))
-                + 2 * int(self._container.cget("padx"))
-                + 2 * int(self._label.cget("padx"))
+                2 * _px(self._container, "bd", 1)
+                + 2 * _px(self._container, "padx", 8)
+                + 2 * _px(self._label, "padx", 1)
                 + 8
             )
             return max(1, container_width - horizontal_chrome - actions_width)
@@ -1266,6 +1275,15 @@ class InlineNotice(ttk.Frame):
             self._container, self._label, min_wrap=80, pad=0, min_width=1,
             compute_wrap=_compute_wrap,
         )
+        last_actions_width = [0]
+
+        def _on_actions_configure(event: Any) -> None:
+            width = int(getattr(event, "width", 0) or 0)
+            if width > 1 and width != last_actions_width[0]:
+                last_actions_width[0] = width
+                self._refresh_wraplength()
+
+        self._actions.bind("<Configure>", _on_actions_configure, add="+")
         self._container.grid_remove()
 
     def _invoke_action(self) -> None:
