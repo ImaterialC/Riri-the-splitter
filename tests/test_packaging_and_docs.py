@@ -118,6 +118,29 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertIn("64 hex", self.readme)
         self.assertIn("`handoff-manifest.json` / `1_MANIFEST.json`", self.readme)
         self.assertIn("`pip install -e .`", self.readme)
+        self.assertIn("Local Split", self.readme)
+        self.assertIn("GitHub CI Mirror", self.readme)
+        self.assertIn("ci_state.json", self.readme)
+        self.assertIn("Copy CLI --repo-mode Command", self.readme)
+        self.assertIn("Riri never automatically stages, commits, pushes, or deletes remote branches.", self.readme)
+
+    def test_getting_started_covers_two_workspaces_and_ci_safeguards(self) -> None:
+        guide = (ROOT / "docs/user/GETTING_STARTED.md").read_text(encoding="utf-8")
+        for required in (
+            "Local Split",
+            "GitHub CI Mirror",
+            "Reset to Defaults",
+            "ci_state.json",
+            "profiles.json",
+            "Copy CLI --repo-mode Command",
+            "Preview Slices",
+            "Secret-pattern",
+            "Uninstall...",
+            "Clean Legacy Local Slices",
+            "never automatically stages, commits, pushes, or deletes remote branches",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required.lower(), guide.lower())
 
     def test_ci_mirror_guide_is_linked_and_preserves_generation_only_invariant(
         self,
@@ -227,7 +250,7 @@ class PackagingAndDocsTests(unittest.TestCase):
         self.assertNotIn("${{ github.workflow }}", workflow)
         self.assertIn(".github/scripts/publish_ai_slices.py", workflow)
         self.assertIn(".github/scripts", self.tests_workflow)
-        self.assertIn('os: [ubuntu-latest, windows-latest, macos-latest]', self.tests_workflow)
+        self.assertIn('os: [ubuntu-latest, windows-latest]', self.tests_workflow)
         self.assertIn('python-version: ["3.10", "3.12", "3.13", "3.15"]', self.tests_workflow)
 
         guide = self.ci_mirror_guide

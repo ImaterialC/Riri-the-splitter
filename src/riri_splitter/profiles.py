@@ -1,6 +1,7 @@
 """Persistent storage for five independent Riri project profiles."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -131,7 +132,24 @@ def default_profiles() -> list[dict[str, Any]]:
     ]
 
 
-def normalize_profile(value: Any, index: int) -> dict[str, Any]:
+def extract_raw_repo_fields(value: Any) -> dict[str, Any]:
+    """Return a deep copy of stored legacy repo_* keys without coercing values."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: copy.deepcopy(raw_value)
+        for key, raw_value in value.items()
+        if isinstance(key, str) and key.startswith("repo_")
+    }
+
+
+def normalize_profile(
+    value: Any,
+    index: int,
+    *,
+    preserve_legacy_repo: bool = False,
+) -> dict[str, Any]:
+    raw_repo = extract_raw_repo_fields(value) if preserve_legacy_repo else None
     profile = {**DEFAULT_PROFILE, "name": f"Project {index}"}
     if isinstance(value, dict):
         for key in DEFAULT_PROFILE:
@@ -236,13 +254,30 @@ def normalize_profile(value: Any, index: int) -> dict[str, Any]:
     # enable controls; strings such as "false" must never be truthy.
     for key in ("include_sensitive", "force", "include_subfolders", "filter_extensions", "extended_context", "group_multi_file_parts", "create_gitignore", "repo_mode"):
         profile[key] = profile[key] is True
-    # Repository roots belong to the current runtime selection, never a profile.
-    for key in ("repository_root", "scan_scope", "handoff_root"):
-        profile.pop(key, None)
+    if raw_repo is not None:
+        for key in list(profile):
+            if key.startswith("repo_"):
+                profile.pop(key, None)
+        profile.update(raw_repo)
+    # Runtime repository roots, transient workspace state, and ci_* settings
+    # never belong in profiles.json. Legacy repo_use_root is preserved verbatim
+    # when preserve_legacy_repo=True and stripped in default CLI normalization.
+    strip_keys = (
+        ("repository_root", "scan_scope", "handoff_root")
+        if preserve_legacy_repo
+        else ("repository_root", "scan_scope", "handoff_root", "repo_use_root")
+    )
+    for key in list(profile):
+        if key in strip_keys or key.startswith("ci_"):
+            profile.pop(key, None)
     return profile
 
 
-def load_store(path: Path | None = None) -> dict[str, Any]:
+def load_store(
+    path: Path | None = None,
+    *,
+    preserve_legacy_repo: bool = False,
+) -> dict[str, Any]:
     """Load profiles without ever turning a damaged store into an overwrite target.
 
     A missing file is a normal first-run condition. An unreadable, malformed,
@@ -289,7 +324,11 @@ def load_store(path: Path | None = None) -> dict[str, Any]:
         if not isinstance(raw, list):
             raise ValueError("Invalid profile list.")
         profiles = [
-            normalize_profile(raw[index] if index < len(raw) else {}, index + 1)
+            normalize_profile(
+                raw[index] if index < len(raw) else {},
+                index + 1,
+                preserve_legacy_repo=preserve_legacy_repo,
+            )
             for index in range(PROFILE_COUNT)
         ]
         active = int(data.get("active_profile", 0))
@@ -309,12 +348,21 @@ def load_store(path: Path | None = None) -> dict[str, Any]:
         )
 
 
-def save_store(data: dict[str, Any], path: Path | None = None) -> Path:
+def save_store(
+    data: dict[str, Any],
+    path: Path | None = None,
+    *,
+    preserve_legacy_repo: bool = False,
+) -> Path:
     target = path or config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = data.get("profiles", [])
     profiles = [
-        normalize_profile(raw[index] if index < len(raw) else {}, index + 1)
+        normalize_profile(
+            raw[index] if index < len(raw) else {},
+            index + 1,
+            preserve_legacy_repo=preserve_legacy_repo,
+        )
         for index in range(PROFILE_COUNT)
     ]
     active = int(data.get("active_profile", 0))

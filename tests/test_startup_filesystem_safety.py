@@ -59,6 +59,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
         self.assertNotIn("engine", imported)
         self.assertNotIn("estimator", imported)
         self.assertNotIn("repo_doc_banner", imported)
+        self.assertNotIn("repo_ci_workflow", imported)
         self.assertIn("extensions", imported)
 
     def test_missing_profile_store_is_first_run_and_writable(self) -> None:
@@ -463,7 +464,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
             "walk", "scandir", "listdir", "glob", "rglob",
             "Popen", "run", "call", "check_call", "check_output",
         }
-        for name in ("__init__", "_build", "_show_repo_estimate", "_select_main_tab"):
+        for name in ("__init__", "_build", "_show_estimate", "_show_ci_preview", "_switch_workspace"):
             with self.subTest(method=name):
                 method = methods[name]
                 attr_calls = {
@@ -481,17 +482,7 @@ class StartupAndFilesystemSafetyTests(unittest.TestCase):
 
         init_args = [arg.arg for arg in methods["__init__"].args.args]
         self.assertIn("startup_message", init_args)
-
-        show_repo_body = methods["_show_repo_estimate"].body
-        self.assertTrue(show_repo_body)
-        final_stmt = show_repo_body[-1]
-        self.assertIsInstance(final_stmt, ast.Expr)
-        self.assertIsInstance(final_stmt.value, ast.Call)
-        self.assertIsInstance(final_stmt.value.func, ast.Attribute)
-        self.assertEqual(final_stmt.value.func.attr, "_select_main_tab")
-        self.assertEqual(len(final_stmt.value.args), 1)
-        self.assertIsInstance(final_stmt.value.args[0], ast.Constant)
-        self.assertEqual(final_stmt.value.args[0].value, "estimate")
+        self.assertNotIn("_select_main_tab", methods)
 
 
 if __name__ == "__main__":

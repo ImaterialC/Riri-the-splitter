@@ -47,6 +47,115 @@ STARTUP_MESSAGES = (
 )
 
 
+def _is_process_dpi_aware(user32: object) -> bool:
+    """Return True when the current process is already DPI-aware on Windows."""
+    try:
+        import ctypes
+
+        try:
+            awareness = ctypes.c_int(0)
+            if ctypes.windll.shcore.GetProcessDpiAwareness(0, ctypes.byref(awareness)) == 0:
+                return awareness.value != 0
+        except (AttributeError, OSError):
+            pass
+        try:
+            return bool(user32.IsProcessDPIAware())
+        except (AttributeError, OSError):
+            pass
+    except Exception:
+        pass
+    return False
+
+
+def configure_windows_dpi_awareness() -> bool:
+    """Enable Windows Per-Monitor v2 DPI awareness before Tk creates a root window."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        try:
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return True
+            if _is_process_dpi_aware(user32):
+                return True
+        except (AttributeError, OSError):
+            pass
+        try:
+            shcore = ctypes.windll.shcore
+            if shcore.SetProcessDpiAwareness(2) == 0 or _is_process_dpi_aware(user32):
+                return True
+        except (AttributeError, OSError):
+            pass
+        try:
+            user32.SetProcessDPIAware()
+            return _is_process_dpi_aware(user32)
+        except (AttributeError, OSError):
+            pass
+    except Exception:
+        pass
+    return False
+
+
+def windows_dpi_and_work_area(root: object) -> tuple[int, tuple[int, int] | None]:
+    """Return effective Windows DPI (96 if unaware/non-Windows) and optional work-area (w, h)."""
+    if sys.platform != "win32":
+        return 96, None
+    dpi = 96
+    work_area: tuple[int, int] | None = None
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        user32 = ctypes.windll.user32
+        if _is_process_dpi_aware(user32):
+            try:
+                hwnd = int(root.winfo_id()) if hasattr(root, "winfo_id") else 0
+                if hwnd:
+                    win_dpi = int(user32.GetDpiForWindow(hwnd))
+                    if win_dpi >= 96:
+                        dpi = win_dpi
+            except Exception:
+                pass
+            if dpi == 96:
+                try:
+                    sys_dpi = int(user32.GetDpiForSystem())
+                    if sys_dpi >= 96:
+                        dpi = sys_dpi
+                except Exception:
+                    pass
+        rect = wintypes.RECT()
+        if user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+            if w > 0 and h > 0:
+                work_area = (w, h)
+    except Exception:
+        pass
+    return dpi, work_area
+
+
+def apply_windows_tk_scaling(root: object) -> float:
+    """Ensure Tk scaling matches effective Windows DPI without double-scaling."""
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        import ctypes
+
+        if not _is_process_dpi_aware(ctypes.windll.user32):
+            return 1.0
+        dpi, _ = windows_dpi_and_work_area(root)
+        if hasattr(root, "tk") and dpi >= 96:
+            current = float(root.tk.call("tk", "scaling"))
+            target = dpi / 72.0
+            if abs(current - target) > 0.05:
+                root.tk.call("tk", "scaling", target)
+        return max(1.0, dpi / 96.0)
+    except Exception:
+        return 1.0
+
+
 def choose_startup_message() -> str:
     """Choose one short, local startup line without performing any I/O."""
     return random.choice(STARTUP_MESSAGES)
@@ -54,6 +163,7 @@ def choose_startup_message() -> str:
 
 def main() -> None:
     started = time.perf_counter()
+    configure_windows_dpi_awareness()
     try:
         import tkinter as tk
         from tkinter import messagebox, ttk
@@ -64,6 +174,8 @@ def main() -> None:
         except Exception:
             pass
         return
+    scale = apply_windows_tk_scaling(root)
+    _, work_area = windows_dpi_and_work_area(root)
     # Use the repository's original 64x64 artwork for the first window too.
     # Retain the PhotoImage on the root; Tk otherwise may release its image data.
     try:
@@ -77,8 +189,14 @@ def main() -> None:
     startup_paths = sys.argv[1:]
     startup_message = choose_startup_message()
     root.title("Riri Splitter")
-    root.geometry("760x510")
-    root.minsize(700, 480)
+    init_w, init_h = int(round(880 * scale)), int(round(620 * scale))
+    min_w, min_h = int(round(760 * scale)), int(round(520 * scale))
+    if work_area is not None:
+        max_w, max_h = max(320, work_area[0] - 40), max(280, work_area[1] - 40)
+        init_w, init_h = min(init_w, max_w), min(init_h, max_h)
+        min_w, min_h = min(min_w, max_w), min(min_h, max_h)
+    root.geometry(f"{init_w}x{init_h}")
+    root.minsize(min_w, min_h)
     splash = ttk.Frame(root, padding=24)
     splash.pack(fill="both", expand=True)
     ttk.Label(splash, text="Riri Splitter", font=("Segoe UI", 14, "bold")).pack(pady=(120, 8))
