@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from riri_splitter import engine
+from riri_splitter.repo_scope import MANUAL_NON_GIT_NOTICE
+
+
+class RepositoryCliPreflightTests(unittest.TestCase):
+    @staticmethod
+    def _run(*args: object) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = engine.main([str(arg) for arg in args])
+        return code, output.getvalue()
+
+    @staticmethod
+    def _snapshot(root: Path) -> tuple[str, ...]:
+        return tuple(sorted(item.relative_to(root).as_posix() for item in root.rglob("*")))
+
+    @staticmethod
+    def _make_git_repo(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".git").mkdir()
+        return root
+
+    def test_split_parser_repo_flags_are_safe_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            args = engine.build_parser().parse_args(["split", folder])
+        self.assertIs(args.repo_mode, False)
+        self.assertIsNone(args.repo_handoff_dir)
+        self.assertIs(args.include_untracked, False)
+        self.assertIs(args.no_gitignore, False)
+        self.assertIs(args.no_pack_manifest, False)
+        self.assertIs(args.use_repo_root, False)
+        self.assertIs(args.manual_repo_root, False)
+        self.assertIs(args.confirm_broad_run, False)
+        self.assertIs(args.recover_orphans, False)
+
+    def test_conflicting_and_repo_only_flags_fail_closed_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            source_file = root / "module.py"
+            source_file.write_text("print('safe')\n", encoding="utf-8")
+            cases = (
+                ("repo-mode + create-gitignore", ("--repo-mode", "--create-gitignore", "--dry-run")),
+                ("repo-mode + output", ("--repo-mode", "--output", str(root / "external"), "--dry-run")),
+                ("handoff-dir without repo-mode", ("--repo-handoff-dir", "handoff")),
+                ("include-untracked without repo-mode", ("--include-untracked",)),
+                ("no-gitignore without repo-mode", ("--no-gitignore",)),
+                ("no-pack-manifest without repo-mode", ("--no-pack-manifest",)),
+                ("use-repo-root without repo-mode", ("--use-repo-root",)),
+                ("manual-repo-root without repo-mode", ("--manual-repo-root",)),
+                ("confirm-broad-run without repo-mode", ("--confirm-broad-run",)),
+                ("recover-orphans without repo-mode", ("--recover-orphans",)),
+                ("repo-mode + force", ("--repo-mode", "--force")),
+                ("repo-mode + purge-existing", ("--repo-mode", "--purge-existing")),
+                ("repo-mode + confirm-existing", ("--repo-mode", "--confirm-existing")),
+                ("repo-mode + check-integrity", ("--repo-mode", "--check-integrity")),
+                ("single-file target", ("--repo-mode", "--dry-run")),
+            )
+            for label, flags in cases:
+                with self.subTest(case=label):
+                    before = self._snapshot(root)
+                    target = source_file if label == "single-file target" else root
+                    code, output = self._run("split", target, *flags)
+                    self.assertEqual(code, 2, output)
+                    self.assertEqual(self._snapshot(root), before)
+
+    def test_invalid_git_marker_bare_repo_and_git_metadata_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            invalid = parent / "invalid-marker"
+            invalid.mkdir()
+            (invalid / ".git").write_text("not a gitdir pointer\n", encoding="utf-8")
+            bare = parent / "bare"
+            bare.mkdir()
+            (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (bare / "objects").mkdir()
+            (bare / "refs").mkdir()
+            repo = self._make_git_repo(parent / "repo")
+            metadata = repo / ".git" / "objects"
+            metadata.mkdir()
+            cases = ((invalid, "invalid_marker"), (bare, "bare_repository"), (metadata, "inside_git_metadata"))
+            for target, expected_status in cases:
+                with self.subTest(status=expected_status):
+                    before = self._snapshot(parent)
+                    code, output = self._run("split", target, "--repo-mode", "--dry-run")
+                    self.assertEqual(code, 2, output)
+                    self.assertIn(expected_status, output)
+                    self.assertEqual(self._snapshot(parent), before)
+
+    def test_symlinked_target_is_rejected_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            real_repo = self._make_git_repo(parent / "real-repo")
+            link = parent / "linked-repo"
+            try:
+                link.symlink_to(real_repo, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            before = self._snapshot(parent)
+            code, output = self._run("split", link, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("reparse_point", output)
+            self.assertEqual(self._snapshot(parent), before)
+
+    def test_invalid_handoff_paths_and_case_collisions_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "Existing-Handoff").mkdir()
+            unsafe = (
+                "../escape",
+                chr(92) * 2 + "server" + chr(92) + "share",
+                "CON",
+                ".git/child",
+                "existing-handoff",
+            )
+            for handoff in unsafe:
+                with self.subTest(handoff=handoff):
+                    before = self._snapshot(root)
+                    code, output = self._run(
+                        "split", root, "--repo-mode", "--dry-run",
+                        "--repo-handoff-dir", handoff,
+                    )
+                    self.assertEqual(code, 2, output)
+                    self.assertIn("unsafe scope", output)
+                    self.assertEqual(self._snapshot(root), before)
+
+    def test_handoff_path_reparse_escape_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            root = self._make_git_repo(parent / "repo")
+            outside = parent / "outside"
+            outside.mkdir()
+            link = root / "redirect"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Directory symlinks unavailable: {exc}")
+            before = self._snapshot(parent)
+            code, output = self._run(
+                "split", root, "--repo-mode", "--dry-run",
+                "--repo-handoff-dir", "redirect/handoff",
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("unsafe scope", output)
+            self.assertEqual(self._snapshot(parent), before)
+
+    def test_not_found_requires_explicit_manual_root(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "plain-project"
+            root.mkdir()
+            before = self._snapshot(root)
+            code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("--manual-repo-root", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_walk_limit_detection_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            detection = SimpleNamespace(status="walk_limit", diagnostic="bounded walk reached its limit")
+            before = self._snapshot(root)
+            with mock.patch("riri_splitter.engine.detect_repository_root", return_value=detection):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("walk_limit", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_valid_git_root_nested_scope_and_explicit_root_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            nested = root / "src" / "component"
+            nested.mkdir(parents=True)
+            canonical_root = root.resolve()
+            canonical_nested = nested.resolve()
+            before = self._snapshot(root)
+
+            code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
+            self.assertIn(f"[REPO] handoff_root={canonical_root / 'ai-code-slices'}", output)
+            self.assertIn("[REPO] is_git_repo=true", output)
+            self.assertIn("[REPO] include_untracked=false", output)
+            self.assertIn("[REPO] create_gitignore=False", output)
+
+            code, output = self._run("split", nested, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_nested}", output)
+            self.assertNotEqual(root, nested)
+
+            code, output = self._run(
+                "split", nested, "--repo-mode", "--dry-run", "--use-repo-root",
+            )
+            self.assertEqual(code, 0, output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertIn(f"[REPO] scan_scope={canonical_root}", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_manual_non_git_root_emits_notice_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "manual-project"
+            root.mkdir()
+            canonical_root = root.resolve()
+            before = self._snapshot(root)
+            code, output = self._run(
+                "split", root, "--repo-mode", "--dry-run", "--manual-repo-root",
+            )
+            self.assertEqual(code, 0, output)
+            self.assertIn(MANUAL_NON_GIT_NOTICE, output)
+            self.assertIn("[REPO] is_git_repo=false", output)
+            self.assertIn(f"[REPO] repository_root={canonical_root}", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_without_dry_run_generates_a_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("value = 1\n", encoding="utf-8")
+            code, output = self._run(
+                "split", root, "--repo-mode", "--include-untracked",
+            )
+            self.assertEqual(code, 0, output)
+            published_lines = [
+                line for line in output.splitlines()
+                if "] [REPO] RepoHandoffPublished: " in line
+            ]
+            self.assertEqual(len(published_lines), 1, output)
+            published = json.loads(published_lines[0].split("] [REPO] RepoHandoffPublished: ", 1)[1])
+            self.assertEqual(published["schema_version"], 2)
+            self.assertEqual(published["layout_version"], 4)
+            self.assertIs(published["full_integrity"], False)
+            self.assertEqual(published["handoff_rel"], "ai-code-slices")
+            self.assertEqual(published["pointer_rel"], "AI_CODE_SLICES.md")
+            self.assertEqual(Path(published["handoff_root"]).resolve(), (root / "ai-code-slices").resolve())
+            handoff = root / "ai-code-slices"
+            self.assertTrue((handoff / "00_MAP.md").is_file())
+            self.assertTrue((root / "AI_CODE_SLICES.md").is_file())
+            self.assertFalse((handoff / "README.md").exists())
+            self.assertFalse((handoff / "MAP.md").exists())
+            self.assertFalse((handoff / ".riri-handoff-marker.json").exists())
+            self.assertFalse((handoff / "handoff-manifest.json").exists())
+            self.assertFalse((handoff / "exclusions.json").exists())
+            self.assertFalse((handoff / ".ai-code-splitter-root.json").exists())
+            self.assertFalse((root / ".ai-code-splitter-root.json").exists())
+            self.assertFalse(any(path.name.startswith((".riri-handoff-stage-", ".riri-handoff-prev-")) for path in root.iterdir()))
+
+            # Clean default AI-Only handoff, then verify --full-integrity emits in-repo JSON manifests.
+            self.assertEqual(self._run("clean", handoff, "--yes")[0], 0)
+            code2, output2 = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--full-integrity",
+            )
+            self.assertEqual(code2, 0, output2)
+            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
+            self.assertTrue((handoff / "handoff-manifest.json").is_file())
+            self.assertTrue((handoff / "00_MAP.md").is_file())
+            self.assertTrue((handoff / "exclusions.json").is_file())
+            manifest = json.loads((handoff / "handoff-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["mode"], "repository_handoff")
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["layout_version"], 4)
+            self.assertEqual(manifest["files"][0]["canonical_path"], "sample.py")
+
+    @staticmethod
+    def _repo_decision(output: str) -> dict[str, object]:
+        lines = [
+            line for line in output.splitlines()
+            if "] [REPO] RepoDecision: " in line
+        ]
+        if len(lines) != 1:
+            raise AssertionError(f"Expected one RepoDecision event, got {len(lines)}: {output}")
+        return json.loads(lines[0].split("] [REPO] RepoDecision: ", 1)[1])
+

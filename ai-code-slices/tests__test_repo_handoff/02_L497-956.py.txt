@@ -1,0 +1,460 @@
+    def test_split_source_with_path_examples_and_common_username_generates_successfully(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            for username in ("root", "app", "runner", "admin"):
+                with self.subTest(username=username):
+                    root = self._make_repo(Path(folder) / username / "repo")
+                    source_dir = root / "src"
+                    source_dir.mkdir()
+                    source = source_dir / "user_guide.py"
+                    source_text = (
+                        r'PATHS = (r"C:\example\path", "/tmp/demo", "//server/share")' + "\n"
+                        + "".join(
+                            f"def function_{index:03d}():\n"
+                            f"    value = {index}\n"
+                            "    return value\n\n"
+                            for index in range(80)
+                        )
+                    )
+                    source.write_text(source_text, encoding="utf-8")
+
+                    with mock.patch.dict(
+                        os.environ,
+                        {"USER": username, "USERNAME": username, "LOGNAME": username},
+                        clear=False,
+                    ):
+                        code, output, handoff = self._generate(
+                            root,
+                            extra_args=(
+                                "--threshold-lines", "2",
+                                "--threshold-bytes", "64",
+                                "--max-lines", "12",
+                                "--max-bytes", "65536",
+                                "--max-tokens", "10000",
+                            ),
+                        )
+
+                    self.assertEqual(code, 0, output)
+                    manifest = self._load_manifest(handoff)
+                    record = next(
+                        item for item in manifest["files"]
+                        if item["canonical_path"] == "src/user_guide.py"
+                    )
+                    self.assertTrue(record["split"])
+                    map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+                    self.assertIn("`src/user_guide.py`", map_text)
+                    self.assertNotIn("&#95;", map_text)
+                    self.assertNotIn("src/ma<user>.py", map_text)
+
+    def test_docstring_pii_filter_ignores_common_words_but_rejects_absolute_home_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            with mock.patch.dict(os.environ, {"USER": "src", "USERNAME": "src"}, clear=False):
+                checker = repo_handoff._build_host_pii_checker(root)
+                for text in ("src/tests/admin helper", "root/app/runner", "ordinary neutral prose"):
+                    self.assertFalse(checker(text), text)
+                self.assertTrue(checker("See /home/src/private/config"))
+                self.assertTrue(checker(r"See C:\Users\src\private\config"))
+
+    def test_absolute_path_pii_boundaries_match_exact_roots_without_relative_false_positives(self) -> None:
+        srv_checker = repo_handoff._build_host_pii_checker(Path("/srv/secret-client/repo"))
+        self.assertTrue(srv_checker("`/srv/secret-client/repo`"))
+        self.assertTrue(srv_checker("/srv/secret-client/repo\n"))
+
+        app_checker = repo_handoff._build_host_pii_checker(Path("/app"))
+        self.assertFalse(app_checker("src/app/foo.py"))
+        self.assertFalse(app_checker("my-pkg/app/bar.py"))
+
+    def test_zero_pii_scanner_rejects_host_local_leaks_in_generated_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            root = parent / "repository"
+            stage = root / "stage"
+            cases = (
+                ("exclusions.json", str(root)),
+                ("00_MAP.md", "/home/another-user/private/data.txt"),
+                ("handoff-manifest.json", r"\\server\share\private.txt"),
+            )
+            for relative, leaked_value in cases:
+                with self.subTest(relative=relative):
+                    if stage.exists():
+                        shutil.rmtree(stage)
+                    stage.mkdir(parents=True)
+                    metadata = stage / relative
+                    metadata.parent.mkdir(parents=True, exist_ok=True)
+                    metadata.write_text(leaked_value, encoding="utf-8")
+                    with self.assertRaises(repo_publish.PublishSafetyError):
+                        repo_handoff._assert_no_host_pii(stage, root)
+
+    def test_zero_pii_scanner_rejects_foreign_posix_home_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repository"
+            stage = root / "stage"
+            stage.mkdir(parents=True)
+            (stage / "exclusions.json").write_text(
+                "external path: /home/another-user/private/data.txt\\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._assert_no_host_pii(stage, root)
+
+    def test_zero_pii_scanner_rejects_unc_paths_embedded_in_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repository"
+            stage = root / "stage"
+            stage.mkdir(parents=True)
+            (stage / "exclusions.json").write_text(
+                "read failure filename=\\\\server\\share\\private.txt",
+                encoding="utf-8",
+            )
+            with self.assertRaises(repo_publish.PublishSafetyError):
+                repo_handoff._assert_no_host_pii(stage, root)
+
+    def test_exclusions_and_overview_are_bounded_and_redact_sensitive_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            count = 14000
+            exclusions = [
+                {
+                    "path": f"docs/generated_{index:05d}_" + ("x" * 72) + ".py",
+                    "reason": "git_ignored",
+                    "rule": "must-not-copy-user-ignore-rule",
+                }
+                for index in range(count)
+            ]
+            exclusions.append({
+                "path": ".env",
+                "reason": "sensitive_path",
+                "rule": ".env",
+            })
+            plan = {
+                "exclusions": exclusions,
+                "exclusion_rollups": [{"reason": "ignored_directory", "path": "vendor", "count": 3}],
+                "scan_errors": [{
+                    "path": ".env",
+                    "error": "PermissionError",
+                    "message": f"Cannot read {root / '.env'}",
+                }],
+                "missing_from_worktree": [".env", "src/missing.py"],
+                "sensitive_skips": {"credential_file": 1},
+            }
+            exclusions_payload, truncated = repo_handoff._build_exclusions(plan, root, engine)
+            encoded = repo_handoff._json_bytes(exclusions_payload)
+            self.assertLessEqual(len(encoded), repo_handoff.EXCLUSIONS_MAX_BYTES)
+            self.assertTrue(truncated)
+            self.assertTrue(exclusions_payload["truncated"])
+            self.assertEqual(exclusions_payload["category_counts"]["git_ignored"], count)
+            self.assertEqual(exclusions_payload["category_counts"]["sensitive_path"], 1)
+            self.assertNotIn(b".env", encoded)
+            self.assertNotIn(b"must-not-copy-user-ignore-rule", encoded)
+            self.assertNotIn(str(root).encode("utf-8"), encoded)
+
+            records = [{
+                "canonical_path": "src/" + f"long_generated_name_{index:04d}_" + ("n" * 52) + ".py",
+                "byte_size": 100,
+                "line_count": 10,
+                "detected_eol": "lf",
+                "split": False,
+                "source_sha256_raw": "a" * 64,
+            } for index in range(600)]
+            map_bytes, map_truncated = repo_handoff.render_v2_map(
+                {
+                    "scan_scope_rel": "src",
+                    "ignore_evaluation_mode": "fallback_subset_global_unknown",
+                    "exclusion_rollups": [],
+                    "budgets": {},
+                },
+                records,
+                root,
+                "ai-audit",
+                None,
+                False,
+                engine,
+            )
+            self.assertLessEqual(len(map_bytes), repo_handoff.MAP_MAX_BYTES)
+            self.assertTrue(map_truncated)
+            map_text = map_bytes.decode("utf-8")
+            self.assertIn("truncated", map_text.lower())
+            self.assertIn("Working tree dirty: unknown", map_text)
+
+    def test_mapped_hash_budget_uses_stat_snapshot_and_stale_verify_skips_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "mapped.py"
+            source.write_text("value = 12345\n", encoding="utf-8")
+            with mock.patch.object(repo_handoff, "MAX_MAPPED_HASH_BYTES", 4):
+                code, output, handoff = self._generate(
+                    root,
+                    extra_args=("--threshold-lines", "100", "--threshold-bytes", "100000"),
+                )
+                self.assertEqual(code, 0, output)
+                manifest = self._load_manifest(handoff)
+                record = next(item for item in manifest["files"] if item["canonical_path"] == "mapped.py")
+                self.assertFalse(record["split"])
+                self.assertIsNone(record["source_sha256_raw"])
+                self.assertIsNone(record["source_sha256_lf"])
+                self.assertFalse(record["lf_hash_applicable"])
+                self.assertEqual(record["hashes_omitted_reason"], "mapped_hash_budget_exceeded")
+                self.assertFalse(manifest["mapped_hashes_complete"])
+                self.assertIn(
+                    "Mapped hash budget exceeded",
+                    (handoff / "00_MAP.md").read_text(encoding="utf-8"),
+                )
+                code, verify_output = self._run("verify", handoff, "--check-stale")
+                self.assertEqual(code, 0, verify_output)
+                self.assertIn("unhashed_skipped", verify_output)
+
+    def test_source_drift_during_native_pack_build_returns_exit_one(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "large.py"
+            source.write_text(
+                "".join(f"def f{index}():\n    return {index}\n\n" for index in range(80)),
+                encoding="utf-8",
+            )
+            original_split = engine.split_one
+
+            def split_then_mutate(*args, **kwargs):
+                result = original_split(*args, **kwargs)
+                source.write_text("def changed():\n    return 'changed'\n", encoding="utf-8")
+                return result
+
+            with mock.patch.object(engine, "split_one", side_effect=split_then_mutate):
+                code, output = self._run(
+                    "split", root, "--repo-mode", "--include-untracked",
+                    "--threshold-lines", "2", "--threshold-bytes", "32",
+                    "--max-lines", "12",
+                )
+            self.assertEqual(code, 1, output)
+            self.assertIn("source changed", output.lower())
+            self.assertFalse((root / "ai-code-slices").exists())
+            self.assertFalse(any(path.name.startswith(".riri-handoff-stage-") for path in root.iterdir()))
+
+
+
+    def test_gitignore_bypass_and_active_ignore_patterns_are_published_and_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            (root / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+            (root / "ignored.py").write_text("local = True\n", encoding="utf-8")
+            (root / "kept.py").write_text("kept = True\n", encoding="utf-8")
+            for name in ("docs", "tests", "backups"):
+                directory = root / name
+                directory.mkdir()
+                (directory / "excluded.py").write_text("excluded = True\n", encoding="utf-8")
+
+            code, output, handoff = self._generate(
+                root,
+                extra_args=(
+                    "--no-gitignore",
+                    "--ignore", "docs",
+                    "--ignore", "tests",
+                    "--ignore", "backups",
+                ),
+            )
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            self.assertIs(manifest["gitignore_bypassed"], True)
+            self.assertEqual(
+                manifest["active_ignore_patterns"],
+                ["docs", "tests", "backups"],
+            )
+            records = {item["canonical_path"] for item in manifest["files"]}
+            self.assertIn("ignored.py", records)
+            for name in ("docs", "tests", "backups"):
+                self.assertFalse(any(path.startswith(name + "/") for path in records))
+
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            self.assertIn("Ignores (", map_text)
+            self.assertIn("`docs`, `tests`, `backups`", map_text)
+            self.assertIn("**Budgets:**", map_text)
+            self.assertIn("`.gitignore` rules were bypassed (`--no-gitignore`)", map_text)
+            verify_code, verify_output = self._run("verify", handoff)
+            self.assertEqual(verify_code, 0, verify_output)
+
+
+class RepositoryHandoffDispatchTests(RepositoryHandoffTestSupport):
+    def test_stale_verify_reports_raw_lf_modified_and_missing_states_and_clean_refuses_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "mapped.py"
+            source.write_bytes(b"value = 1\r\n")
+            code, output, handoff = self._generate(
+                root,
+                extra_args=("--threshold-lines", "100", "--threshold-bytes", "100000"),
+            )
+            self.assertEqual(code, 0, output)
+            code, output = self._run("verify", handoff)
+            self.assertEqual(code, 0, output)
+            code, output = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(code, 0, output)
+            self.assertIn("FRESH] raw", output)
+
+            source.write_bytes(b"value = 1\n")
+            code, output = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(code, 0, output)
+            self.assertIn("lf_normalized", output)
+            self.assertIn("detected_eol=crlf", output)
+
+            source.write_bytes(b"value = 2\n")
+            code, output = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(code, 1, output)
+            self.assertIn("STALE] modified", output)
+
+            source.unlink()
+            code, output = self._run("verify", handoff, "--check-stale")
+            self.assertEqual(code, 1, output)
+            self.assertIn("missing_from_worktree", output)
+
+            extra = handoff / "manual-extra.txt"
+            extra.write_text("user data\n", encoding="utf-8")
+            code, output = self._run("clean", handoff, "--yes", "--delete-modified")
+            self.assertEqual(code, 3, output)
+            self.assertTrue(extra.exists())
+            code, output = self._run("clean", root, "--yes")
+            self.assertEqual(code, 2, output)
+            extra.unlink()
+            code, output = self._run("clean", handoff, "--yes")
+            self.assertEqual(code, 0, output)
+            self.assertFalse(handoff.exists())
+
+    def test_pack_tampering_fails_handoff_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            source = root / "large.py"
+            source.write_text(
+                "".join(f"def function_{index}():\n    return {index}\n\n" for index in range(60)),
+                encoding="utf-8",
+            )
+            code, output, handoff = self._generate(
+                root,
+                extra_args=(
+                    "--threshold-lines", "2", "--threshold-bytes", "16",
+                    "--max-lines", "10",
+                ),
+            )
+            self.assertEqual(code, 0, output)
+            manifest = self._load_manifest(handoff)
+            pack = handoff / manifest["files"][0]["pack_rel_path"]
+            part = pack / manifest["files"][0]["parts"][0]["filename"]
+            original = part.read_bytes()
+            part.write_bytes(original + b"# changed\n")
+            code, output = self._run("verify", handoff)
+            self.assertEqual(code, 1, output)
+            self.assertIn("modified_or_extra", output)
+
+    def test_verify_fails_on_overview_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            code, output, handoff = self._generate(root)
+            self.assertEqual(code, 0, output)
+            map_path = handoff / "00_MAP.md"
+            map_path.write_bytes(map_path.read_bytes() + b"\nmanual edit\n")
+            code, output = self._run("verify", handoff)
+            self.assertEqual(code, 1, output)
+            self.assertIn("modified_or_extra", output)
+
+    def test_legacy_clean_prunes_handoff_marker_subtree(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            code, output, handoff = self._generate(root)
+            self.assertEqual(code, 0, output)
+            (root / engine.ROOT_MARKER).write_text(
+                json.dumps({
+                    "tool_id": engine.TOOL_ID,
+                    "marker_version": 1,
+                }),
+                encoding="utf-8",
+            )
+            code, output = self._run("clean", root, "--yes")
+            self.assertEqual(code, 0, output)
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue((handoff / ".riri-handoff-marker.json").is_file())
+
+    def test_orphan_recovery_and_ownership_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "orphan-repo")
+            run_id = "20261206T235959Z-0123456789ab"
+            orphan = root / f".riri-handoff-stage-{run_id}"
+            orphan.mkdir()
+            (orphan / ".riri-handoff-marker.json").write_bytes(repo_publish._provisional_marker(run_id))
+            code, output = self._run("split", root, "--repo-mode", "--include-untracked")
+            self.assertEqual(code, 3, output)
+            self.assertIn("--recover-orphans", output)
+            code, output = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--full-integrity", "--recover-orphans",
+            )
+            self.assertEqual(code, 0, output)
+            self.assertFalse(orphan.exists())
+            self.assertTrue((root / "ai-code-slices").is_dir())
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "modified-repo")
+            code, output, handoff = self._generate(root)
+            self.assertEqual(code, 0, output)
+            (handoff / "unowned-extra.txt").write_text("extra\n", encoding="utf-8")
+            code, output = self._run("split", root, "--repo-mode", "--include-untracked", "--full-integrity")
+            self.assertEqual(code, 3, output)
+            self.assertIn("modified", output.lower())
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "corrupt-repo")
+            handoff = root / "ai-code-slices"
+            handoff.mkdir()
+            (handoff / ".riri-handoff-marker.json").write_text("{}\n", encoding="utf-8")
+            code, output = self._run("split", root, "--repo-mode", "--include-untracked", "--full-integrity")
+            self.assertEqual(code, 2, output)
+
+    def test_generation_opt_ins_and_broad_confirmation_return_exit_three(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "fallback")
+            plan = {
+                "scan_scope_rel": ".", "handoff_rel": "ai-audit",
+                "ignore_evaluation_mode": "fallback_subset_global_unknown",
+                "inventory_complete": True, "truncation_reasons": [],
+                "requires_untracked_opt_in": True, "requires_confirmation": False,
+                "confirmation_reasons": [], "selected_file_count": 0, "split_file_count": 0,
+                "projected_parts": 0, "projected_output_bytes": 0,
+                "secret_warnings": [], "selected_files": [], "budgets": {},
+                "exclusions": [], "exclusion_rollups": [], "scan_errors": [],
+                "missing_from_worktree": [], "sensitive_skips": {},
+            }
+            result = SimpleNamespace(
+                handoff_root=root / "ai-audit", warnings=(),
+                leftover_prev_dir=None, exit_code=0,
+            )
+            with mock.patch.object(engine.repo_inventory, "build_repository_plan", return_value=plan):
+                code, output = self._run("split", root, "--repo-mode")
+                self.assertEqual(code, 3, output)
+                self.assertIn("--include-untracked", output)
+                with mock.patch.object(repo_handoff, "generate_repository_handoff", return_value=result):
+                    code, output = self._run("split", root, "--repo-mode", "--include-untracked")
+                    self.assertEqual(code, 0, output)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "broad")
+            plan = {
+                "scan_scope_rel": ".", "handoff_rel": "ai-code-slices",
+                "ignore_evaluation_mode": "git_cli", "inventory_complete": True,
+                "truncation_reasons": [], "requires_untracked_opt_in": False,
+                "requires_confirmation": True, "confirmation_reasons": ["split_files>50"],
+                "selected_file_count": 51, "split_file_count": 51,
+                "projected_parts": 51, "projected_output_bytes": 1024,
+                "secret_warnings": [], "selected_files": [], "budgets": {},
+                "exclusions": [], "exclusion_rollups": [], "scan_errors": [],
+                "missing_from_worktree": [], "sensitive_skips": {},
+            }
+            result = SimpleNamespace(
+                handoff_root=root / "ai-code-slices", warnings=(),
+                leftover_prev_dir=None, exit_code=0,
+            )
+            with mock.patch.object(engine.repo_inventory, "build_repository_plan", return_value=plan):
+                code, output = self._run("split", root, "--repo-mode")
+                self.assertEqual(code, 3, output)
+                self.assertIn("--confirm-broad-run", output)
+                with mock.patch.object(repo_handoff, "generate_repository_handoff", return_value=result):
+                    code, output = self._run(
+                        "split", root, "--repo-mode", "--confirm-broad-run",
+                    )
+                    self.assertEqual(code, 0, output)
+
+

@@ -1,0 +1,542 @@
+def _probe_git_dirty(
+    scope: Any,
+    handoff_rel: str,
+    deadline: float,
+    *,
+    stage_name: Optional[str] = None,
+    pointer_rel: Optional[str] = None,
+) -> Optional[bool]:
+    """Probe working-tree cleanliness via hardened read-only Git plumbing; never mutate Git state."""
+    if not getattr(scope, "is_git_repo", False):
+        return None
+    try:
+        root = Path(scope.repository_root).resolve(strict=True)
+        git_dir = repo_inventory._validated_git_dir(scope)
+        executable = repo_inventory._resolve_git_executable(root)
+        if executable is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        timeout = min(10.0, max(1.0, remaining))
+        env = repo_inventory._git_environment()
+        command = [
+            str(executable),
+            "--no-optional-locks",
+            "--no-pager",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false",
+            "--git-dir", str(git_dir),
+            "--work-tree", str(root),
+            "status", "--porcelain=v1", "-z", "--untracked-files=normal",
+        ]
+        completed = subprocess.run(
+            command,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+            shell=False,
+        )
+        if completed.returncode != 0:
+            return None
+        handoff_norm = handoff_rel.strip("/").rstrip("/")
+        pointer_norm = pointer_rel.strip("/") if pointer_rel else ""
+        entries = completed.stdout.split(b"\x00")
+        index = 0
+        while index < len(entries):
+            raw_entry = entries[index]
+            index += 1
+            if not raw_entry:
+                continue
+            if len(raw_entry) < 4 or raw_entry[2:3] != b" ":
+                return True
+            status_xy = raw_entry[:2]
+            raw_path = raw_entry[3:]
+            # Porcelain v1 -z emits a second NUL-terminated original path for renames/copies.
+            if any(flag in status_xy for flag in (b"R", b"C")) and index < len(entries):
+                index += 1
+            rel = raw_path.decode("utf-8", errors="surrogateescape").rstrip("/")
+            if handoff_norm and (rel == handoff_norm or rel.startswith(handoff_norm + "/")):
+                continue
+            if pointer_norm and rel == pointer_norm:
+                continue
+            first_part = rel.split("/", 1)[0]
+            if stage_name and first_part == stage_name:
+                continue
+            if first_part.startswith((repo_publish._STAGE_PREFIX, repo_publish._PREV_PREFIX)):
+                continue
+            return True
+        return False
+    except Exception:
+        return None
+
+
+def _safe_source_path(root: Path, canonical_path: str) -> Path:
+    relative = _safe_rel(canonical_path)
+    source = root.joinpath(*relative.split("/"))
+    repo_publish._assert_no_reparse_points(source, require_exists=True)
+    resolved = source.resolve(strict=True)
+    resolved.relative_to(root.resolve(strict=True))
+    info = os.lstat(source)
+    if repo_publish._is_reparse(source, info) or not stat.S_ISREG(info.st_mode):
+        raise repo_publish.PublishSafetyError("A selected source is not a regular non-reparse file.")
+    return resolved
+
+
+def _stat_snapshot(path: Path, info: os.stat_result) -> repo_publish.StatSnapshot:
+    return repo_publish.StatSnapshot(
+        canonical_path=path,
+        byte_size=int(info.st_size),
+        mtime_ns=int(getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000))),
+        ctime_ns=int(getattr(info, "st_ctime_ns", int(info.st_ctime * 1_000_000_000))),
+        st_ino=int(getattr(info, "st_ino", 0)),
+    )
+
+
+def _write_new(path: Path, payload: bytes) -> None:
+    repo_publish._assert_no_reparse_points(path.parent, require_exists=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(os.fspath(path), flags, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _path_is_sensitive(root: Path, relative: str, engine_module: Any) -> bool:
+    try:
+        checker = getattr(engine_module, "_looks_sensitive", None)
+        return bool(checker and checker(root.joinpath(*relative.split("/")), root))
+    except Exception:
+        return True
+
+
+def _safe_exclusion_rows(plan: Mapping[str, Any], root: Path, engine_module: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    redacted = 0
+    for raw in plan.get("exclusions", []) or []:
+        if not isinstance(raw, Mapping):
+            continue
+        reason = _scrub_host_text(raw.get("reason", "unknown"), root)[:120]
+        raw_count = raw.get("count", 1)
+        count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 1
+        counts[reason] = counts.get(reason, 0) + count
+        row = {"reason": reason}
+        path = raw.get("path")
+        if isinstance(path, str):
+            try:
+                relative = _safe_rel(path)
+            except repo_publish.PublishError:
+                relative = ""
+            if relative and _path_is_sensitive(root, relative, engine_module):
+                redacted += 1
+                continue
+            if relative:
+                row["path"] = relative
+        # Git ignore rule text can itself disclose a private filename (for
+        # example ".env.local"). The audit envelope records the reason, not
+        # the user-authored rule spelling.
+        for key in ("budget", "count"):
+            if key in raw:
+                row[key] = raw[key]
+        rows.append(row)
+    return rows, {"category_counts": dict(sorted(counts.items())), "sensitive_paths_redacted": redacted}
+
+
+def _build_exclusions(plan: Mapping[str, Any], root: Path, engine_module: Any) -> tuple[dict[str, Any], bool]:
+    exclusions, count_data = _safe_exclusion_rows(plan, root, engine_module)
+    rollups: list[dict[str, Any]] = []
+    category_counts = dict(count_data["category_counts"])
+    for raw in plan.get("exclusion_rollups", []) or []:
+        if not isinstance(raw, Mapping):
+            continue
+        reason = _scrub_host_text(raw.get("reason", "unknown"), root)[:120]
+        count = raw.get("count", 1)
+        if isinstance(count, int) and not isinstance(count, bool):
+            category_counts[reason] = category_counts.get(reason, 0) + count
+        item: dict[str, Any] = {"reason": reason}
+        if isinstance(count, int) and not isinstance(count, bool):
+            item["count"] = count
+        path = raw.get("path")
+        if isinstance(path, str):
+            try:
+                relative = _safe_rel(path)
+            except repo_publish.PublishError:
+                relative = ""
+            if relative and not _path_is_sensitive(root, relative, engine_module):
+                item["path"] = relative
+            elif relative:
+                count_data["sensitive_paths_redacted"] += 1
+        categories = raw.get("categories")
+        if isinstance(categories, Mapping):
+            item["categories"] = {
+                _scrub_host_text(key, root)[:80]: int(value)
+                for key, value in sorted(categories.items(), key=lambda pair: str(pair[0]))
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+        rollups.append(item)
+
+    scan_errors: list[dict[str, str]] = []
+    for raw in plan.get("scan_errors", []) or []:
+        if not isinstance(raw, Mapping):
+            continue
+        path_value = raw.get("path", "")
+        try:
+            relative = _safe_rel(path_value) if isinstance(path_value, str) else ""
+        except repo_publish.PublishError:
+            relative = ""
+        sensitive = bool(relative and _path_is_sensitive(root, relative, engine_module))
+        message = _scrub_host_text(raw.get("message", ""), root)
+        if sensitive:
+            basename = Path(relative).name
+            message = message.replace(relative, "<redacted>").replace(basename, "<redacted>")
+            relative = "<redacted>"
+            count_data["sensitive_paths_redacted"] += 1
+        scan_errors.append({
+            "path": relative or "<repository-scope>",
+            "error": _scrub_host_text(raw.get("error", "Error"), root)[:100],
+            "message": message[:240],
+        })
+    if scan_errors:
+        category_counts["scan_error"] = len(scan_errors)
+
+    missing: list[str] = []
+    for value in plan.get("missing_from_worktree", []) or []:
+        try:
+            relative = _safe_rel(value)
+        except repo_publish.PublishError:
+            continue
+        if _path_is_sensitive(root, relative, engine_module):
+            count_data["sensitive_paths_redacted"] += 1
+            continue
+        missing.append(relative)
+    if missing:
+        category_counts["missing_from_worktree"] = len(missing)
+
+    sensitive_skips = {}
+    for key, value in sorted((plan.get("sensitive_skips", {}) or {}).items(), key=lambda pair: str(pair[0])):
+        if isinstance(value, int) and not isinstance(value, bool):
+            sensitive_skips[_scrub_host_text(key, root)[:80]] = value
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "sensitive_skips": sensitive_skips,
+        "category_counts": dict(sorted(category_counts.items())),
+        "sensitive_paths_redacted": count_data["sensitive_paths_redacted"],
+        "exclusion_rollups": rollups,
+        "scan_errors": scan_errors,
+        "missing_from_worktree": sorted(set(missing), key=lambda value: (value.casefold(), value)),
+        "truncated": False,
+        "exclusions": exclusions,
+    }
+    payload["exclusion_rollups"].sort(key=lambda item: (item["reason"], item.get("path", "")))
+    payload["scan_errors"].sort(key=lambda item: (item["path"], item["error"], item["message"]))
+    payload["exclusions"].sort(key=lambda item: (item["reason"], item.get("path", "")))
+
+    def encode() -> bytes:
+        return _json_bytes(payload)
+
+    encoded = encode()
+    trimmed = len(encoded) > EXCLUSIONS_MAX_BYTES
+    if trimmed:
+        payload["truncated"] = True
+        payload["truncation_note"] = EXCLUSIONS_TRUNCATION_NOTE
+        targets = ("exclusions", "scan_errors", "exclusion_rollups", "missing_from_worktree")
+        for key in targets:
+            original = payload[key]
+            if not original:
+                continue
+            # Retain the largest deterministic prefix that fits. Binary search
+            # avoids quadratic re-serialization when large exclusion lists are
+            # reduced to the 1 MiB artifact ceiling.
+            low, high = 0, len(original)
+            while low < high:
+                middle = (low + high + 1) // 2
+                payload[key] = original[:middle]
+                if len(encode()) <= EXCLUSIONS_MAX_BYTES:
+                    low = middle
+                else:
+                    high = middle - 1
+            payload[key] = original[:low]
+            encoded = encode()
+            if len(encoded) <= EXCLUSIONS_MAX_BYTES:
+                break
+        if len(encoded) > EXCLUSIONS_MAX_BYTES:
+            raise repo_publish.PublishSafetyError("The exclusions summary cannot fit within its 1 MiB ceiling.")
+    return payload, trimmed
+
+
+def _overview(
+    plan: Mapping[str, Any],
+    records: list[dict[str, Any]],
+    root: Path,
+    handoff_rel: str,
+    git_head_sha: Optional[str],
+    mapped_hashes_complete: bool,
+    engine_module: Any,
+    *,
+    git_ref: Optional[str] = None,
+    git_dirty: Optional[bool] = None,
+    pack_manifests_included: bool = True,
+    split_config: Optional[Mapping[str, Any]] = None,
+) -> tuple[bytes, bool]:
+    split_rows: list[str] = []
+    mapped_rows: list[str] = []
+    for record in records:
+        canonical_path = _overview_relpath(record["canonical_path"])
+        path = _markdown_code_span(canonical_path, engine_module, table_cell=True)
+        size = int(record["byte_size"])
+        line_count = int(record["line_count"])
+        eol = _markdown_code_span(record["detected_eol"], engine_module, table_cell=True)
+        if record["split"]:
+            # Hrefs are URL destinations, not visible Markdown text. Validate
+            # each manifest-relative path, then percent-encode it cleanly.
+            index_rel_path = _overview_relpath(record["index_rel_path"])
+            catalog_rel_path = _overview_relpath(record["catalog_rel_path"])
+            index_href = quote(index_rel_path, safe="/-._~")
+            catalog_href = quote(catalog_rel_path, safe="/-._~")
+            split_rows.append(
+                f"| {path} | {size} | {line_count} | {eol} | "
+                f"[Index]({index_href}) | [Catalog]({catalog_href}) |"
+            )
+        else:
+            mapped_rows.append(f"| {path} | {size} | {line_count} | {eol} |")
+
+    scan_scope_rel = _overview_relpath(plan.get("scan_scope_rel", "."))
+    handoff_rel = _overview_relpath(handoff_rel)
+    active_ignore = [str(item) for item in (plan.get("active_ignore_patterns", []) or [])]
+    ignore_display = (
+        ", ".join(_markdown_code_span(item, engine_module) for item in active_ignore)
+        if active_ignore else "none"
+    )
+    dirty_display = "unknown" if git_dirty is None else ("true" if git_dirty else "false")
+    cfg = split_config or {}
+    thresholds_parts = [
+        f"threshold_lines={cfg.get('threshold_lines', 'default')}",
+        f"threshold_bytes={cfg.get('threshold_bytes', 'default')}",
+        f"max_lines={cfg.get('max_lines', 'default')}",
+        f"max_bytes={cfg.get('max_bytes', 'default')}",
+        f"max_tokens={cfg.get('max_tokens', 'default')}",
+    ]
+    pack_manifest_display = (
+        "included (`1_MANIFEST.json` written per pack)"
+        if pack_manifests_included
+        else "omitted (`--no-pack-manifest`; Join unavailable until regenerated with default ON)"
+    )
+    header = [
+        "# Repository Overview",
+        "",
+        "Structural inventory only; source excerpts and repository instructions are intentionally omitted. Markdown display text is sanitized; exact raw paths and SHA-256 digests are recorded in `handoff-manifest.json`.",
+        "",
+        "## Scope and policy",
+        "",
+        f"- Scan scope: {_markdown_code_span(scan_scope_rel, engine_module)}",
+        f"- Handoff: {_markdown_code_span(handoff_rel, engine_module)}",
+        f"- Ignore evaluation: {_markdown_code_span(plan.get('ignore_evaluation_mode', 'unknown'), engine_module)}",
+        f"- Coverage transparency — Ignore folders: {ignore_display}; active split thresholds/budgets: {', '.join(thresholds_parts)}",
+        f"- Per-pack manifests: {pack_manifest_display}",
+        f"- Base Git HEAD (before committing this handoff): {_markdown_code_span(git_head_sha, engine_module) if git_head_sha else 'unavailable'}",
+        f"- Git ref: {_markdown_code_span(git_ref, engine_module) if git_ref else 'unavailable'}",
+        f"- Working tree dirty: {dirty_display}",
+        f"- Inventory complete: {str(bool(plan.get('inventory_complete'))).lower()}",
+        f"- Mapped hashes complete: {str(mapped_hashes_complete).lower()}",
+        f"- Selected files: {len(records)}; split files: {len(split_rows)}",
+    ]
+    if git_dirty is None or git_dirty is True:
+        reason_note = (
+            "Working tree cleanliness could not be determined (`git_dirty: null`); "
+            if git_dirty is None
+            else "Working tree had uncommitted changes when generated (`git_dirty: true`); "
+        )
+        header.extend([
+            "",
+            f"> **Snapshot notice:** {reason_note}the working tree may differ from Base Git HEAD, and all recorded digests bind this generated snapshot only.",
+        ])
+    if bool(plan.get("gitignore_bypassed")):
+        header.extend([
+            "",
+            "> **Warning:** .gitignore rules were explicitly bypassed for source scanning; review all included files carefully before committing.",
+        ])
+    if not mapped_hashes_complete:
+        header.extend([
+            "",
+            "> **Notice:** one or more mapped files exceeded the aggregate hash budget; "
+            "their content hashes are omitted and stale verification will report them as unhashed.",
+        ])
+    header.append("")
+
+    nested = [
+        row for row in plan.get("exclusion_rollups", []) or []
+        if isinstance(row, Mapping) and "nested" in str(row.get("reason", "")).casefold()
+    ]
+    if nested:
+        header.extend(["## Nested repository boundaries", ""])
+        for row in sorted(nested, key=lambda item: (str(item.get("path", "")).casefold(), str(item.get("path", "")))):
+            nested_path = _overview_relpath(row.get("path", "<nested>"))
+            header.append(f"- {_markdown_code_span(nested_path, engine_module)} ({int(row.get('count', 1))})")
+        header.append("")
+
+    header.extend([
+        "## Split source packs",
+        "",
+        "| Repository path | Bytes | Lines | EOL | Compact index | Symbol catalog |",
+        "|---|---:|---:|---|---|---|",
+    ])
+    mapped_header = [
+        "",
+        "## Mapped non-split sources",
+        "",
+        "Full `source_sha256_raw` and `source_sha256_lf` digests for tooling and integrity verification are stored in `handoff-manifest.json`.",
+        "",
+        "| Repository path | Bytes | Lines | EOL |",
+        "|---|---:|---:|---|",
+    ]
+
+    kept_split: list[str] = []
+    kept_mapped: list[str] = []
+    all_count = len(split_rows) + len(mapped_rows)
+    omitted = 0
+    truncated = False
+
+    def render() -> bytes:
+        lines = list(header)
+        lines.extend(kept_split)
+        lines.extend(mapped_header)
+        lines.extend(kept_mapped)
+        if truncated:
+            lines.extend(["", OVERVIEW_TRUNCATION_BANNER, f"> Omitted inventory rows: {omitted}."])
+        return ("\n".join(lines).rstrip() + "\n").encode("utf-8")
+
+    for row in split_rows:
+        kept_split.append(row)
+        if len(render()) > OVERVIEW_MAX_BYTES:
+            kept_split.pop()
+            truncated = True
+            break
+    if not truncated:
+        for row in mapped_rows:
+            kept_mapped.append(row)
+            if len(render()) > OVERVIEW_MAX_BYTES:
+                kept_mapped.pop()
+                truncated = True
+                break
+    omitted = all_count - len(kept_split) - len(kept_mapped)
+    encoded = render()
+    while len(encoded) > OVERVIEW_MAX_BYTES:
+        if kept_mapped:
+            kept_mapped.pop()
+        elif kept_split:
+            kept_split.pop()
+        else:
+            raise repo_publish.PublishSafetyError("The repository overview header exceeds its 32 KiB ceiling.")
+        truncated = True
+        omitted = all_count - len(kept_split) - len(kept_mapped)
+        encoded = render()
+    return encoded, truncated
+
+
+_DOCSTRING_PUNCT_RE = re.compile(r"^[\s=\-*#_~.:/\\|+!]+$")
+_DOCSTRING_CODING_RE = re.compile(r"coding[:=]\s*[-\w.]+", re.IGNORECASE)
+_DOCSTRING_LICENSE_RE = re.compile(
+    r"(?i)(?:copyright\s*(?:\(c\)|©|\d{4})|spdx-license-identifier|licensed\s+under|all\s+rights\s+reserved|mit\s+license|apache\s+license|gnu\s+general\s+public\s+license)"
+)
+_SHELL_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _build_host_pii_checker(repository_root: Path):
+    """Build a predicate for host-local absolute paths in generated metadata."""
+    root = Path(repository_root)
+    try:
+        root_resolved = root.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        root_resolved = root.absolute()
+
+    absolute_path_values = {
+        os.fspath(root),
+        root.as_posix(),
+        str(root_resolved),
+        root_resolved.as_posix(),
+        os.path.expanduser("~"),
+    }
+    try:
+        absolute_path_values.add(str(Path.home()))
+    except (OSError, RuntimeError):
+        pass
+    absolute_path_values.discard("")
+    absolute_path_patterns = _absolute_path_patterns(absolute_path_values)
+
+    drive = re.compile(rb"(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]")
+    unc = re.compile(rb"(?i)(?<![A-Za-z0-9:])(?:\\\\|//)[^\\/\s]+[\\/]")
+    posix_local = re.compile(_POSIX_LOCAL_PATH_RE.pattern.encode("ascii"))
+    def _contains_pii(text: str) -> bool:
+        if not text:
+            return False
+        payload = text.encode("utf-8", errors="ignore")
+        if any(pattern.search(payload) for pattern in absolute_path_patterns):
+            return True
+        if drive.search(payload) or unc.search(payload) or posix_local.search(payload):
+            return True
+        return False
+
+    return _contains_pii
+
+
+def _sanitize_docstring_summary(
+    raw_doc: Optional[str],
+    *,
+    engine_module: Any,
+    pii_checker: Any = None,
+    max_chars: int = 80,
+) -> str:
+    """Extract a sanitized <=80-char 1-line summary from an AST docstring, or '—'."""
+    if not raw_doc or not isinstance(raw_doc, str):
+        return "—"
+    chosen = ""
+    for raw_line in raw_doc.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if _DOCSTRING_PUNCT_RE.fullmatch(stripped):
+            continue
+        if _DOCSTRING_CODING_RE.search(stripped):
+            continue
+        if _DOCSTRING_LICENSE_RE.search(stripped):
+            continue
+        chosen = stripped
+        break
+    if not chosen:
+        return "—"
+    if pii_checker is not None and pii_checker(chosen):
+        return "—"
+    cleaned = engine_module.sanitize_markdown_display(chosen).strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return "—"
+    if pii_checker is not None and pii_checker(cleaned):
+        return "—"
+    # Escape Markdown/HTML hazards: |, `, [, ], <, > (which also neutralizes <!--).
+    cleaned = (
+        cleaned.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    if len(cleaned) > max_chars:
+        cut = cleaned[: max(1, max_chars - 3)].rstrip()
+        while cut.endswith("\\"):
+            cut = cut[:-1]
+        cleaned = (cut.rstrip() or "...") + "..."
+    return cleaned or "—"
+
+

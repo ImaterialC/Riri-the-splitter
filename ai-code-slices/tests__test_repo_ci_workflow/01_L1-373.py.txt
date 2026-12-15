@@ -1,0 +1,373 @@
+"""Contract tests for the headless CI workspace. No display, credentials or network."""
+
+from __future__ import annotations
+
+import ast
+import codecs
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from decimal import Decimal
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from riri_splitter import repo_ci_workflow as ci
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LIVE = (ROOT / ci.WORKFLOW_PATH).read_bytes().replace(b"\r\n", b"\n")
+PIN = b"0e9d5ddae0be3a6f3593662541012903f1f507dc"
+OLD_PIN = b"97549811df0987dc9c6c6df9344dcd8d604e1d53"
+TEST_PIN = b"6ef1e8c69917b7beb095f342d5e6ff2dac5c1e5f"
+# riri-ai-slices.yml at e97485f. Keep the fixture independent of the renderer.
+V11 = b"""name: Publish AI Code Slices Mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish or remove the owned ai-slices mirror
+        type: choice
+        options: [publish, teardown]
+        default: publish
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@97549811df0987dc9c6c6df9344dcd8d604e1d53 # v4.0.73
+    with:
+      mode: ${{ inputs.mode || 'publish' }}
+      inject_doc_banner: both
+      ignore_patterns: |-
+        docs
+        backups
+"""
+PRE_MERGE = V11.replace(OLD_PIN, TEST_PIN).replace(b"# v4.0.73", b"# pre-merge test PR #89")
+LEGACY = (ROOT / "docs/user/CI_MIRROR_BRANCH.md").read_text(encoding="utf-8").split(
+    "## Workflow recipe")[1].split("```yaml\n")[1].split("```")[0].encode()
+
+
+def render(raw, action="update", settings=None, **kwargs):
+    return ci.render_workflow(ci.parse_workflow(raw), action, "main", settings, **kwargs)
+
+
+class CallerTests(unittest.TestCase):
+    def test_install_matches_live_and_workflow_contract(self):
+        self.assertEqual(render(None, "install"), LIVE)
+        self.assertEqual(ci.DEFAULT_WORKFLOW_PIN_SHA.encode(), PIN)
+        self.assertEqual(ci.DEFAULT_WORKFLOW_PIN_TAG, "v4.0.74")
+        source = (ROOT / ci.DEFAULT_WORKFLOW_PATH).read_text(encoding="utf-8")
+        inputs = source.split("    inputs:\n")[1].split("    outputs:")[0]
+        self.assertCountEqual(re.findall(r"^      (\w+):$", inputs, re.M), ci.WORKFLOW_INPUTS)
+        self.assertEqual(len(ci.WORKFLOW_INPUTS), 10)
+        for name in ci.WORKFLOW_INPUTS[4:]:
+            self.assertNotIn(name.encode() + b":", LIVE)
+        no_pr = render(None, "install", ci.CISettings(pr_mirrors_enabled=False))
+        self.assertNotIn(b"pr_number", no_pr)
+        self.assertNotIn(b"pull_request", no_pr)
+
+    def test_exact_noop_and_pause_reopen_resume(self):
+        for fixture in (LIVE, V11, PRE_MERGE):
+            for raw in (fixture, codecs.BOM_UTF8 + fixture.rstrip().replace(b"\n", b"\r\n")):
+                with self.subTest(pin=ci.parse_workflow(raw).pin):
+                    self.assertEqual(render(raw), raw)
+                    paused = render(raw, "pause")
+                    self.assertEqual(paused.split(b"  workflow_dispatch:")[1],
+                                     raw.split(b"  workflow_dispatch:")[1])
+                    self.assertNotIn(b"  push:", paused)
+                    self.assertNotIn(b"  pull_request:", paused)
+                    self.assertEqual(b"riri-paused-pr-mirrors" in paused, fixture == LIVE)
+                    self.assertEqual(render(paused, "resume"), raw)
+                    settings = replace(ci.parse_workflow(paused).settings, inject_doc_banner="readme")
+                    updated = render(paused, settings=settings)
+                    self.assertTrue(ci.parse_workflow(updated).paused)
+                    self.assertEqual(render(updated, "resume"), raw.replace(b"banner: both", b"banner: readme"))
+
+    def test_formats_and_literal_blocks(self):
+        for trigger in (b"on:", b"'on':", b'"on":'):
+            for literal in (b"|", b"|-", b"|+"):
+                raw = LIVE.replace(b"\non:", b"\n" + trigger).replace(b"|-", literal)
+                raw = raw.replace(b"[main]", b"\n      - main").replace(
+                    b"[opened, synchronize, reopened, closed]",
+                    b"\n      - closed\n      - opened\n      - synchronize\n      - reopened")
+                self.assertEqual(render(raw), raw)
+                self.assertEqual(ci.parse_workflow(raw).settings, ci.CISettings())
+        raw = LIVE.replace(b"    permissions:\n      contents: write", b"    permissions: { contents: write }")
+        self.assertEqual(render(raw), raw)
+
+    def test_preserve_dependabot_comments_and_exact_budgets(self):
+        raw = LIVE.replace(PIN, b"b" * 40).replace(b"# v4.0.74", b"# v4.0.99 # keep this")
+        raw += b'      max_bytes: "50000"  # exact\n      threshold_bytes: 12001\n      max_file_mb: "0.0100"\n'
+        raw = codecs.BOM_UTF8 + raw.rstrip().replace(b"\n", b"\r\n")
+        caller = ci.parse_workflow(raw)
+        self.assertTrue(caller.warnings)
+        self.assertEqual(caller.settings.max_bytes, 50000)
+        self.assertEqual(caller.settings.max_file_mb, Decimal(".01"))
+        updated = render(raw, settings=replace(caller.settings, inject_doc_banner="off"))
+        self.assertEqual(updated, raw.replace(b"banner: both", b"banner: off"))
+        self.assertEqual(render(render(raw, "pause"), "resume"), raw)
+        self.assertNotIn(b"max_bytes:", render(raw, settings=replace(caller.settings, max_bytes=65536)))
+
+    def test_explicit_pin_upgrade_and_premerge_capabilities(self):
+        unknown = V11.replace(OLD_PIN, b"a" * 40).replace(b"v4.0.73", b"v4.0.74")
+        for raw in (V11, PRE_MERGE, unknown):
+            with self.assertRaisesRegex(ci.WorkflowError, "v4.0.74"):
+                render(raw, settings=ci.CISettings())
+            updated = render(raw, settings=ci.CISettings(), update_pin=True)
+            self.assertIn(PIN, updated)
+            self.assertIn(b"pull_request:", updated)
+            self.assertEqual(updated.count(b"pr_number:"), 2)
+            self.assertEqual(ci.parse_workflow(updated).settings, ci.CISettings())
+            self.assertEqual(render(raw), raw)
+        with self.assertRaisesRegex(ci.WorkflowError, "budgets"):
+            render(PRE_MERGE, settings=ci.CISettings(pr_mirrors_enabled=False, max_bytes=50000))
+
+    def test_manual_teardown_survives_disable_and_resume(self):
+        off = replace(ci.CISettings(), pr_mirrors_enabled=False)
+        expected = LIVE.replace(b"  pull_request:\n    types: [opened, synchronize, reopened, closed]\n", b"")
+        self.assertEqual(render(LIVE, settings=off), expected)
+        self.assertEqual(render(render(expected, "pause"), "resume"), expected)
+        self.assertEqual(render(expected, settings=ci.CISettings()), LIVE)
+        paused = render(LIVE, "pause")
+        self.assertEqual(render(render(paused, settings=off), "resume"), expected)
+
+    def test_ignore_defaults_explicit_clear_load_warning_and_update(self):
+        settings = ci.CISettings(ignore_patterns=())
+        raw = render(LIVE, settings=settings)
+        self.assertIn(b'ignore_patterns: ""', raw)
+        self.assertEqual(ci.parse_workflow(raw).settings, settings)
+        for scalar in (b"'docs,tests'", b'"docs,tests"', b"docs,tests"):
+            existing = raw.replace(b'ignore_patterns: ""', b"ignore_patterns: " + scalar)
+            parsed = ci.parse_workflow(existing)
+            self.assertTrue(parsed.warnings)
+            self.assertEqual(parsed.settings.ignore_patterns, ("docs,tests",))
+            self.assertEqual(render(existing), existing)
+        for pattern in ("docs,tests", "-a", " !b", "a\tb", "c\x00", "x" * 513,
+                        "docs\n" * 129, "${{ github.token }}"):
+            with self.subTest(pattern=pattern[:16]), self.assertRaises(ci.WorkflowError):
+                ci.parse_ignore_patterns(pattern)
+        with self.assertRaises(ci.WorkflowError):
+            render(LIVE, settings=ci.CISettings(ignore_patterns=("docs,tests",)))
+        self.assertEqual(len(ci.parse_ignore_patterns(("x" * 512 + "\r\n") * 128)), 128)
+
+    def test_budget_bounds_and_publisher_syntax(self):
+        limits = {"max_lines": (50, 50000), "max_bytes": (4096, 10485760),
+                  "max_tokens": (500, 500000), "threshold_lines": (1, 50000),
+                  "threshold_bytes": (1024, 10485760)}
+        for key, (lo, hi) in limits.items():
+            for value in (lo, hi):
+                settings = ci.CISettings(**{key: value})
+                raw = render(LIVE, settings=settings)
+                self.assertIn(f'{key}: "{value}"'.encode(), raw)
+                self.assertEqual(ci.parse_workflow(raw).settings, settings)
+            for bad in (lo - 1, hi + 1, True, 1.0):
+                with self.assertRaises(ci.WorkflowError):
+                    ci.CISettings(**{key: bad})
+        for bad in ("0", ".1", "01", "1.", "1e-1", "0.000000953", "0.0000009540", "NaN",
+                    "Infinity", "-1", " 2", "256.000000001"):
+            self.assertEqual(ci.parse_workflow(LIVE + f'      max_file_mb: "{bad}"\n'.encode()).ownership,
+                             "custom_unowned", bad)
+        for good in ("0.000000954", "1.50", "256"):
+            s = ci.CISettings(max_file_mb=Decimal(good))
+            self.assertEqual(ci.parse_workflow(render(LIVE, settings=s)).settings, s)
+
+    def test_unsupported_constructs_are_never_writable(self):
+        cases = (
+            (b"pull_request:", b"pull_request_target:"), (b"\non:", b"\n---\non:"),
+            (b"  push:", b"  push:\n    tags: [main]"), (b"  push:", b"  push:\n    paths-ignore: [docs]"),
+            (b"  push:", b"  schedule: []\n  push:"), (b"[main]", b"[main, dev]"),
+            (b"types:", b"branches: [main]\n    types:"), (b"closed]", b"edited]"),
+            (b"  push:", b"\tpush:"), (b"permissions: {}", b"permissions: write-all"),
+            (b"contents: write", b"contents: write\n      actions: write"),
+            (b"contents: write", b"contents: write\n      contents: write"),
+            (b"jobs:", b"concurrency: a\njobs:"), (b"jobs:", b"jobs:\n  extra:\n    steps: []"),
+            (b"    with:", b"    env: {}\n    with:"), (b"    with:", b"    secrets: inherit\n    with:"),
+            (b"    with:", b"    steps: []\n    with:"), (b"    with:", b"    with:\n      bad: true"),
+            (b"    with:", b"    with:\n      <<: *x"), (b"    with:", b"    with: &x"),
+            (b"      inject_doc_banner:", b"      inject_doc_banner: both\n      inject_doc_banner:"),
+            (b"|-", b">"), (b"|-", b">-"), (b"|-", b"&x |-"), (b"|-", b"!str |-"),
+            (b"|-", b"*alias"), (b"mode: " + ci._MODE.encode(), b"mode: teardown"),
+            (b"      mode:", b"      mode:\n        type: choice"), (b"default: publish", b"default: teardown"),
+            (b"required: false", b"required: true"), (PIN, PIN.upper()), (PIN, b"main"),
+            (b"inputs.pr_number", b"inputs.bad"), (b"  push:", b"  # riri-paused-push-branch: main\n  push:"),
+        )
+        for old, new in cases:
+            with self.subTest(new=new):
+                raw = LIVE.replace(old, new, 1)
+                parsed = ci.parse_workflow(raw)
+                self.assertEqual(parsed.ownership, "custom_unowned")
+                self.assertTrue(parsed.reason)
+                with self.assertRaises(ci.WorkflowError):
+                    render(raw)
+        self.assertEqual(ci.parse_workflow(b"\xff").ownership, "custom_unowned")
+
+    def test_pause_marker_integrity_and_remote_mismatch(self):
+        paused = render(LIVE, "pause")
+        for bad in (paused.replace(b"mirrors: true", b"mirrors: false"),
+                    paused.replace(b"  # riri-paused-pr", b"  # riri-paused-push-branch: main\n  # riri-paused-pr"),
+                    paused.replace(b"push-branch:", b"bad:")):
+            self.assertEqual(ci.parse_workflow(bad).ownership, "custom_unowned")
+        with self.assertRaises(ci.WorkflowError):
+            ci.render_workflow(ci.parse_workflow(paused), "resume", "develop")
+
+    def test_legacy_exact_recipe_only(self):
+        self.assertEqual(ci.parse_workflow(LEGACY).ownership, "legacy_riri_standalone")
+        self.assertEqual(render(LEGACY, "migrate"), LIVE)
+        self.assertEqual(ci.parse_workflow(LEGACY.replace(b"ubuntu-latest", b"other")).ownership,
+                         "custom_unowned")
+        with self.assertRaises(ci.WorkflowError):
+            render(LEGACY, "update")
+
+
+
+class FileTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.path = self.root / ci.WORKFLOW_PATH
+        self.path.parent.mkdir(parents=True)
+        self.path.write_bytes(LIVE)
+
+    def pause_plan(self):
+        repo = ci.Repository(self.root, "owner/repo", "main", (), ci.parse_workflow(LIVE))
+        return ci.plan_workflow(repo, "pause")
+
+    def test_atomic_mode_bom_newlines_and_diff(self):
+        raw = codecs.BOM_UTF8 + LIVE.rstrip().replace(b"\n", b"\r\n")
+        self.path.write_bytes(raw)
+        if os.name == "posix":
+            self.path.chmod(0o640)
+        repo = ci.Repository(self.root, "owner/repo", "main", (), ci.parse_workflow(raw))
+        plan = ci.plan_workflow(repo, "pause")
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.assertIn("-  push:", plan.workflow.diff)
+        ci.apply_plan(plan)
+        self.assertEqual(self.path.read_bytes(), render(raw, "pause"))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+
+    def test_concurrent_edit_immediately_before_replace(self):
+        plan = self.pause_plan()
+        with patch.object(ci.os, "fsync", side_effect=lambda _: self.path.write_bytes(b"external edit")):
+            with self.assertRaisesRegex(ci.WorkflowError, "changed since preview"):
+                ci.apply_plan(plan)
+        self.assertEqual(self.path.read_bytes(), b"external edit")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_replace_failure_preserves_original_and_removes_temp(self):
+        with patch.object(ci.os, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                ci.apply_plan(self.pause_plan())
+        self.assertEqual(self.path.read_bytes(), LIVE)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_hardlink_after_preview(self):
+        plan = self.pause_plan()
+        sibling = self.root / "other"
+        os.link(self.path, sibling)
+        with self.assertRaises(ci.WorkflowError):
+            ci.apply_plan(plan)
+        self.assertEqual(sibling.read_bytes(), LIVE)
+
+    def test_reparse_parent_refused(self):
+        plan = self.pause_plan()
+        original = ci._linked
+        parent = self.path.parent.stat()
+        with patch.object(ci, "_linked", side_effect=lambda s: os.path.samestat(parent, s) or original(s)):
+            with self.assertRaisesRegex(ci.WorkflowError, "Unsafe directory"):
+                ci.apply_plan(plan)
+        self.assertEqual(self.path.read_bytes(), LIVE)
+
+    def test_reparse_attribute_and_symlink_mode(self):
+        from types import SimpleNamespace
+        self.assertTrue(ci._linked(SimpleNamespace(st_mode=stat.S_IFLNK)))
+        self.assertTrue(ci._linked(SimpleNamespace(st_mode=stat.S_IFREG,
+                                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)))
+
+    def test_symlink_refused(self):
+        plan = self.pause_plan()
+        sibling = self.root / "other"
+        self.path.rename(sibling)
+        try:
+            self.path.symlink_to(sibling)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        with self.assertRaises(ci.WorkflowError):
+            ci.apply_plan(plan)
+        self.assertEqual(sibling.read_bytes(), LIVE)
+
+    def test_duplicate_scan_includes_yaml_but_not_reusable_definition(self):
+        directory = self.path.parent
+        shutil.copyfile(ROOT / ci.DEFAULT_WORKFLOW_PATH, directory / "publish-ai-slices.yml")
+        self.assertEqual(ci._duplicates(self.root), ())
+        (directory / "other.yaml").write_bytes(V11)
+        (directory / "legacy.yml").write_bytes(LEGACY)
+        self.assertEqual(ci._duplicates(self.root), ("legacy.yml", "other.yaml"))
+        with self.assertRaisesRegex(ci.WorkflowError, "Duplicate"):
+            self.pause_plan()
+
+    @patch.object(ci._Git, "run", return_value=(0, "https://github.com/owner/repo"))
+    def test_uninstall_requires_verified_absence_and_trash(self, run):
+        from riri_splitter import trash
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"local\n")
+        repo = ci.Repository(self.root, "owner/repo", "main", (), ci.parse_workflow(LIVE))
+        for mirrors in (None, ("ai-slices",), ("pr42-ai-slices",)):
+            with self.assertRaises(ci.WorkflowError):
+                ci.plan_workflow(replace(repo, mirrors=mirrors), "uninstall")
+        plan = ci.plan_workflow(repo, "uninstall")
+        self.assertEqual(replace(plan, sync="untracked").post_write_commands(), "")
+        self.assertIn("git add -u --", replace(plan, sync="clean").post_write_commands())
+        with patch.object(ci._Git, "mirrors", return_value=("ai-slices",)):
+            with self.assertRaises(ci.WorkflowError):
+                ci.apply_plan(plan)
+        with patch.object(ci._Git, "mirrors", return_value=()), \
+                patch.object(trash, "move_to_trash", side_effect=trash.TrashError("blocked")) as move:
+            with self.assertRaises(trash.TrashError):
+                ci.apply_plan(plan)
+            move.assert_called_once_with(self.path)
+        self.assertEqual(self.path.read_bytes(), LIVE)
+        self.assertEqual(ignore.read_bytes(), b"local\n")
+
+    def test_recent_repos_thread_safe_bounded_and_profile_isolated(self):
+        config = self.root / "config"
+        self.assertEqual(ci.load_recent_repos(config), ())
+        self.assertFalse(config.exists())
+        repos = [self.root / str(n) for n in range(10)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda p: ci.remember_repo(config, p), repos))
+        self.assertCountEqual(ci.load_recent_repos(config), map(str, repos))
+        self.assertEqual([p.name for p in config.iterdir()], ["ci_state.json"])
+        profile = config / "profiles.json"
+        profile.write_bytes(b'{"version":1,"repo_legacy":42}')
+        before = profile.stat().st_mtime_ns
+        self.assertEqual(ci.remember_repo(config, repos[0])[0], str(repos[0]))
+        self.assertEqual(len(ci.remember_repo(config, self.root)), 10)
+        self.assertEqual(profile.read_bytes(), b'{"version":1,"repo_legacy":42}')
+        self.assertEqual(profile.stat().st_mtime_ns, before)
+        self.assertFalse((config / "profiles.json.lock").exists())
+        state = config / "ci_state.json"
+        state.write_bytes(b'{"recent_ci_repos": [], "recent_ci_repos": []}')
+        with self.assertRaises(ci.WorkflowError):
+            ci.remember_repo(config, self.root)
+        state.write_bytes(b"{not-json")
+        with self.assertRaises(ValueError):
+            ci.remember_repo(config, self.root)
+        self.assertEqual(state.read_bytes(), b"{not-json")
+
+

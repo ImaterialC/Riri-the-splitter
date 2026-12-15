@@ -1,0 +1,430 @@
+    def _build_ci_workspace(self, parent: ttk.Frame) -> None:
+        # 1. Repository Header
+        header = ttk.LabelFrame(parent, text="Repository", padding=5)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        header.columnconfigure(1, weight=1)
+
+        ttk.Label(header, text="Folder").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.ci_repo_entry = ttk.Entry(header, textvariable=self.ci_repo_path)
+        self.ci_repo_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        self.ci_repo_browse_btn = ttk.Button(header, text="Browse...", command=self._ci_browse_repo)
+        self.ci_repo_browse_btn.grid(row=0, column=2, padx=(6, 0), pady=2)
+        self.ci_refresh_btn = ttk.Button(header, text="Refresh", command=self._ci_refresh_clicked)
+        self.ci_refresh_btn.grid(row=0, column=3, padx=(4, 0), pady=2)
+
+        ttk.Label(header, text="Recent").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.ci_mru_combo = ttk.Combobox(header, textvariable=self.ci_mru_choice, state="readonly")
+        self.ci_mru_combo.grid(row=1, column=1, columnspan=3, sticky="ew", pady=2)
+        self.ci_mru_combo.bind("<<ComboboxSelected>>", self._ci_mru_selected, add="+")
+
+        self.ci_notice = InlineNotice(parent, dismissible=True)
+        self.ci_notice.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.ci_partial_write_notice = InlineNotice(parent, dismissible=True)
+        self.ci_partial_write_notice.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+
+        # 2. Orthogonal Status Card
+        status_box = ttk.LabelFrame(parent, text="CI Mirror Status", padding=5)
+        self.ci_status_box = status_box
+        status_box.grid(row=3, column=0, sticky="ew", pady=(0, 5))
+        status_box.columnconfigure(1, weight=1)
+        status_box.columnconfigure(3, weight=1)
+
+        self._ci_status_labels: list[ttk.Label] = []
+        rows = (
+            ("GitHub repo", self.ci_slug_var, "Edit state", self.ci_sync_badge),
+            ("Default branch", self.ci_branch_var, "Git sync", self.ci_git_sync_var),
+            ("Workflow (.yml)", self.ci_workflow_var, "Pinned SHA", self.ci_pin_var),
+            ("PR mirrors", self.ci_pr_status_var, "Remote mirrors", self.ci_mirrors_var),
+            (".gitignore", self.ci_gitignore_var, "Legacy slices", self.ci_legacy_var),
+        )
+        for r_idx, (l1, v1, l2, v2) in enumerate(rows):
+            ttk.Label(status_box, text=l1, foreground="#555555").grid(row=r_idx, column=0, sticky="nw", padx=(0, 6), pady=2)
+            lbl1 = ttk.Label(status_box, textvariable=v1, wraplength=280, justify="left")
+            lbl1.grid(row=r_idx, column=1, sticky="ew", padx=(0, 12), pady=2)
+            ttk.Label(status_box, text=l2, foreground="#555555").grid(row=r_idx, column=2, sticky="nw", padx=(0, 6), pady=2)
+            lbl2 = ttk.Label(status_box, textvariable=v2, wraplength=280, justify="left")
+            lbl2.grid(row=r_idx, column=3, sticky="ew", pady=2)
+            self._ci_status_labels.extend([lbl1, lbl2])
+
+        self.ci_explicit_branch_row = ttk.Frame(status_box)
+        self.ci_explicit_branch_row.grid(row=len(rows), column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        ttk.Label(
+            self.ci_explicit_branch_row,
+            text="Remote default branch unknown — enter explicitly:",
+            foreground="#8A5300",
+        ).pack(side="left", padx=(0, 6))
+        self.ci_explicit_branch_entry = ttk.Entry(
+            self.ci_explicit_branch_row, textvariable=self.ci_explicit_branch, width=22,
+        )
+        self.ci_explicit_branch_entry.pack(side="left")
+        self.ci_explicit_branch_row.grid_remove()
+        for status_label in self._ci_status_labels:
+            _bind_coalesced_wraplength(
+                status_label, status_label, min_wrap=80, pad=0, min_width=1,
+            )
+
+        # 3. Workflow Settings
+        cfg = ttk.LabelFrame(parent, text="Workflow Settings (.github/workflows/riri-ai-slices.yml)", padding=5)
+        cfg.grid(row=4, column=0, sticky="ew", pady=(0, 5))
+        cfg.columnconfigure(1, weight=1)
+
+        row0 = WrappingButtonBar(cfg)
+        self.ci_settings_bar = row0
+        row0.grid(row=0, column=0, columnspan=2, sticky="ew", pady=2)
+        banner_pair = ttk.Frame(row0)
+        ttk.Label(banner_pair, text="Doc banner").pack(side="left", padx=(0, 6))
+        self.ci_doc_banner_combo = ttk.Combobox(
+            banner_pair, textvariable=self.ci_doc_banner, values=("both", "readme", "agents", "off"),
+            state="readonly", width=10,
+        )
+        self.ci_doc_banner_combo.pack(side="left")
+        row0.add_button(banner_pair)
+        self.ci_pr_mirrors_check = ttk.Checkbutton(
+            row0,
+            text="PR mirror branches (pr<N>-ai-slices, auto-delete on close)",
+            variable=self.ci_pr_mirrors,
+        )
+        row0.add_button(self.ci_pr_mirrors_check)
+        row0.relayout()
+
+        self.ci_pin_upgrade_check = ttk.Checkbutton(
+            cfg,
+            text="Upgrade workflow pin to v4.0.74",
+            variable=self.ci_update_pin,
+        )
+        self.ci_pin_upgrade_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        self.ci_pin_upgrade_check.grid_remove()
+
+        ttk.Label(cfg, text="Ignore folders").grid(row=2, column=0, sticky="nw", padx=(0, 8), pady=2)
+        ignore_box = ttk.Frame(cfg)
+        ignore_box.grid(row=2, column=1, sticky="ew", pady=2)
+        ignore_box.columnconfigure(0, weight=1)
+        self.ci_ignore_widget = tk.Text(ignore_box, height=3, width=36, font=("Consolas", 9), undo=True)
+        self.ci_ignore_widget.insert("1.0", "docs\nbackups")
+        self.ci_ignore_widget.grid(row=0, column=0, sticky="ew")
+        self.ci_ignore_widget.bind("<KeyRelease>", self._on_ci_config_changed, add="+")
+        self.ci_ignore_widget.bind("<FocusOut>", self._on_ci_config_changed, add="+")
+        ignore_hint = ttk.Label(
+            ignore_box,
+            text="One pattern per line (no commas). Clear all lines for no exclusions; tests/ stays included unless listed.",
+            foreground="#555555",
+            wraplength=560,
+            justify="left",
+        )
+        ignore_hint.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        _bind_coalesced_wraplength(ignore_box, ignore_hint, min_wrap=220, pad=12)
+
+        # Collapsible Slice Budgets
+        budget_toggle_row = ttk.Frame(cfg)
+        budget_toggle_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        self.ci_budgets_toggle_btn = ttk.Button(
+            budget_toggle_row,
+            text="Show Slice Budgets (Omitted when default)",
+            command=self._toggle_ci_budgets,
+        )
+        self.ci_budgets_toggle_btn.pack(side="left")
+
+        self.ci_budgets_frame = ttk.Frame(cfg, padding=(4, 4))
+        self.ci_budgets_frame.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.ci_budgets_frame.columnconfigure(1, weight=1)
+        self.ci_budgets_frame.columnconfigure(3, weight=1)
+        ci_budget_specs = (
+            ("Max lines", self.ci_max_lines, 0, 0),
+            ("Max bytes (bytes)", self.ci_max_bytes, 0, 2),
+            ("Max est. tokens", self.ci_max_tokens, 1, 0),
+            ("Threshold lines", self.ci_threshold_lines, 1, 2),
+            ("Threshold bytes (bytes)", self.ci_threshold_bytes, 2, 0),
+            ("Max file size (MiB)", self.ci_max_file_mb, 2, 2),
+        )
+        for label, var, r, c in ci_budget_specs:
+            ttk.Label(self.ci_budgets_frame, text=label).grid(row=r, column=c, sticky="w", padx=(0, 6), pady=2)
+            ttk.Entry(self.ci_budgets_frame, textvariable=var, width=12).grid(
+                row=r, column=c + 1, sticky="w", padx=(0, 12), pady=2,
+            )
+        self.ci_budgets_frame.grid_remove()
+
+        util_row = WrappingButtonBar(cfg)
+        util_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.ci_util_bar = util_row
+        self.ci_preview_yaml_btn = util_row.add_button(
+            ttk.Button(util_row, text="Preview YAML", command=self._ci_preview_yaml)
+        )
+        self.ci_copy_cli_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy CLI --repo-mode Command", command=self._ci_copy_cli_command)
+        )
+        self.ci_copy_prompt_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy AI Prompt (ai-slices)", command=self._ci_copy_ai_prompt)
+        )
+        self.ci_copy_map_btn = util_row.add_button(
+            ttk.Button(util_row, text="Copy 00_MAP.md URL", command=self._ci_copy_map_url)
+        )
+        util_row.relayout()
+
+        # 4. Secret Warnings + Inline CI Preview + Post-Write Guidance
+        self.ci_secret_frame = tk.Frame(parent, bd=1, relief="solid", background="#FFF7E0", padx=8, pady=6)
+        self.ci_secret_frame.grid(row=5, column=0, sticky="ew", pady=(0, 5))
+        self.ci_secret_frame.columnconfigure(0, weight=1)
+        self.ci_secret_label = tk.Label(
+            self.ci_secret_frame, text="", background="#FFF7E0", foreground="#9D1C1C",
+            justify="left", anchor="w", wraplength=640, font=("Segoe UI", 9, "bold"),
+        )
+        self.ci_secret_label.grid(row=0, column=0, sticky="ew")
+        _bind_coalesced_wraplength(self.ci_secret_frame, self.ci_secret_label, min_wrap=220, pad=24)
+        secret_ctl = WrappingButtonBar(self.ci_secret_frame)
+        self.ci_secret_bar = secret_ctl
+        secret_ctl.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.ci_show_secrets_btn = secret_ctl.add_button(
+            ttk.Button(secret_ctl, text="Show paths", command=self._ci_show_secret_paths)
+        )
+        self.ci_secret_ack_check = secret_ctl.add_button(
+            ttk.Checkbutton(
+                secret_ctl,
+                text="I reviewed the flagged paths and confirm no secrets will be published",
+                variable=self.ci_secret_ack,
+                command=self._ci_secret_ack_toggled,
+            )
+        )
+        secret_ctl.relayout()
+        self.ci_secret_frame.grid_remove()
+
+        self.ci_preview_box = ttk.LabelFrame(parent, text="CI Slices Preview (Read-Only Dry Run)", padding=5)
+        self.ci_preview_box.grid(row=6, column=0, sticky="ew", pady=(0, 5))
+        self.ci_preview_box.columnconfigure(0, weight=1)
+        p_metrics = ttk.Frame(self.ci_preview_box)
+        p_metrics.grid(row=0, column=0, sticky="ew")
+        for col, (key, title) in enumerate((
+            ("selected", "Selected files"),
+            ("split", "Files requiring splits"),
+            ("parts", "Approx. parts"),
+            ("tokens", "Est. heuristic tokens"),
+        )):
+            p_metrics.columnconfigure(col, weight=1)
+            c = ttk.Frame(p_metrics)
+            c.grid(row=0, column=col, sticky="ew", padx=3)
+            ttk.Label(c, text=title).pack(anchor="w")
+            ttk.Label(c, textvariable=self.ci_preview_metrics[key], style="Metric.TLabel").pack(anchor="w")
+        self.ci_preview_note_label = ttk.Label(
+            self.ci_preview_box, textvariable=self.ci_preview_note, foreground="#555555",
+            wraplength=680, justify="left",
+        )
+        self.ci_preview_note_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        _bind_coalesced_wraplength(self.ci_preview_box, self.ci_preview_note_label, min_wrap=240, pad=24)
+        self.ci_preview_box.grid_remove()
+
+        self.ci_post_write_box = ttk.LabelFrame(parent, text="Next Steps (User-Controlled Git)", padding=5)
+        self.ci_post_write_box.grid(row=7, column=0, sticky="ew", pady=(0, 4))
+        self.ci_post_write_box.columnconfigure(0, weight=1)
+        self.ci_post_write_text = tk.StringVar(value="")
+        ttk.Label(
+            self.ci_post_write_box,
+            text="Saved locally only. Stage, commit, and push when ready:",
+            foreground="#1F4E79",
+        ).grid(row=0, column=0, sticky="w")
+        self.ci_post_write_cmd_label = ttk.Label(
+            self.ci_post_write_box, textvariable=self.ci_post_write_text,
+            font=("Consolas", 9), wraplength=660, justify="left",
+        )
+        self.ci_post_write_cmd_label.grid(row=1, column=0, sticky="ew", pady=3)
+        _bind_coalesced_wraplength(self.ci_post_write_box, self.ci_post_write_cmd_label, min_wrap=240, pad=24)
+        pw_btns = ttk.Frame(self.ci_post_write_box)
+        pw_btns.grid(row=2, column=0, sticky="w")
+        self.ci_copy_git_btn = ttk.Button(pw_btns, text="Copy Git Command", command=self._ci_copy_post_write_git)
+        self.ci_copy_git_btn.pack(side="left", padx=(0, 6))
+        self.ci_open_actions_btn = ttk.Button(
+            pw_btns, text="Open GitHub Actions", command=self._ci_open_actions_current,
+        )
+        self.ci_open_actions_btn.pack(side="left")
+        self.ci_post_write_box.grid_remove()
+
+        self._install_ci_traces()
+        self._load_recent_repos_async()
+
+    def _install_local_traces(self) -> None:
+        for var in (
+            self.profile_name, self.output_subfolder, self.output_subfolder_enabled,
+            self.include_subfolders, self.filter_extensions, self.extended_context,
+            self.group_multi_file_parts, self.create_gitignore, self.clean_to_recycle_bin,
+            self.strategy, self.target_parts, self.max_lines, self.max_bytes_kb,
+            self.max_tokens, self.threshold_lines, self.threshold_bytes_kb,
+            self.context_lines, self.max_file_mb, self.encoding, self.extensions,
+            self.ignore_patterns, self.include_sensitive, self.force,
+        ):
+            var.trace_add("write", self._on_local_var_edited)
+        self.source.trace_add("write", self._source_changed)
+        self.output.trace_add("write", self._output_changed)
+
+    def _install_ci_traces(self) -> None:
+        self.ci_repo_path.trace_add("write", self._on_ci_repo_path_edited)
+        for var in (
+            self.ci_explicit_branch, self.ci_doc_banner, self.ci_pr_mirrors,
+            self.ci_update_pin, self.ci_max_lines, self.ci_max_bytes,
+            self.ci_max_tokens, self.ci_threshold_lines, self.ci_threshold_bytes,
+            self.ci_max_file_mb,
+        ):
+            var.trace_add("write", self._on_ci_config_changed)
+
+    def _clear_ci_status_card(self, badge: str = "Not inspected") -> None:
+        for var in (
+            self.ci_slug_var, self.ci_branch_var, self.ci_workflow_var,
+            self.ci_git_sync_var, self.ci_pin_var, self.ci_pr_status_var,
+            self.ci_mirrors_var, self.ci_gitignore_var, self.ci_legacy_var,
+        ):
+            var.set("—")
+        self.ci_sync_badge.set(badge)
+        if hasattr(self, "ci_explicit_branch_row"):
+            self.ci_explicit_branch_row.grid_remove()
+
+    def _on_ci_repo_path_edited(self, *_args: Any) -> None:
+        if self._ci_suppress_dirty or self._closing:
+            return
+        if self._ci_cancel_event is not None and not self._ci_mutation_active:
+            self._ci_cancel_event.set()
+        if self._uninstall_refresh_cancel is not None:
+            self._uninstall_refresh_cancel.set()
+        self._ci_generation += 1
+        self._ci_repo = None
+        self._invalidate_ci_preview_and_secret_ack(preserve_warning=True)
+        if hasattr(self, "ci_partial_write_notice"):
+            self.ci_partial_write_notice.clear()
+        if hasattr(self, "ci_post_write_box"):
+            self.ci_post_write_box.grid_remove()
+        self._clear_ci_status_card("Not inspected — click Refresh")
+        self._refresh_ci_capabilities()
+
+    def _on_local_var_edited(self, *_args: Any) -> None:
+        if self.loading_profile or self.updating_output or not self.profile_ready or self.busy:
+            return
+        self.local_profile_dirty = True
+
+    def _switch_workspace(self, workspace: str) -> None:
+        if self.busy or self._ci_mutation_active or workspace == self.active_workspace:
+            return
+        self.active_workspace = workspace
+        if workspace == "local":
+            self.ci_scroll.grid_remove()
+            self.local_scroll.grid()
+            self.ci_actions_bar.grid_remove()
+            self.local_actions_bar.grid()
+            self.local_ws_button.configure(style="SegmentActive.TButton")
+            self.ci_ws_button.configure(style="Segment.TButton")
+            self.local_actions_bar.relayout()
+            self.local_scroll.bind_wheel_scope()
+        else:
+            self.local_scroll.grid_remove()
+            self.ci_scroll.grid()
+            self.local_actions_bar.grid_remove()
+            self.ci_actions_bar.grid()
+            self.local_ws_button.configure(style="Segment.TButton")
+            self.ci_ws_button.configure(style="SegmentActive.TButton")
+            self.ci_actions_bar.relayout()
+            self.ci_scroll.bind_wheel_scope()
+            if (
+                not self.ci_repo_path.get().strip()
+                and self._detected_git_root
+            ):
+                self.ci_repo_path.set(self._detected_git_root)
+                self._ci_refresh_repository(Path(self._detected_git_root), remember=False)
+            elif self._ci_repo is None and self.ci_repo_path.get().strip():
+                self._ci_refresh_repository(Path(self.ci_repo_path.get().strip()), remember=False)
+            self._refresh_ci_capabilities()
+        self._schedule_geometry_floor_update()
+
+    def _switch_to_ci_from_hint(self) -> None:
+        if self.busy or self._ci_mutation_active:
+            return
+        if self._detected_git_root:
+            self.ci_repo_path.set(self._detected_git_root)
+            self._switch_workspace("ci")
+            self._ci_refresh_repository(Path(self._detected_git_root), remember=True)
+        else:
+            self._switch_workspace("ci")
+
+    # ------------------------------------------------------------------
+    # Profile persistence (strictly isolated from CI and lossless on repo_*)
+    # ------------------------------------------------------------------
+
+    def _update_extensions_summary(self) -> None:
+        items = [p.strip() for p in self.extensions.get().split(",") if p.strip()]
+        if self._source_kind == "file":
+            self.extensions_summary.set(f"{len(items)} configured (folder only)")
+        elif not self.filter_extensions.get():
+            self.extensions_summary.set(f"{len(items)} configured (disabled: all text)")
+        else:
+            self.extensions_summary.set(f"{len(items)} extensions")
+
+    def _edit_extensions(self) -> None:
+        if self.busy:
+            return
+        dialog = ExtensionsDialog(self.root, self.extensions.get())
+        self.root.wait_window(dialog)
+        if dialog.result is not None and dialog.result != self.extensions.get():
+            self.extensions.set(dialog.result)
+            self._update_extensions_summary()
+
+    def _load_profile(self, index: int) -> None:
+        self.loading_profile = True
+        try:
+            profile = self.profiles[index]
+            self.active_profile = index
+            self.profile_name.set(profile["name"])
+            self.source.set(profile["source"])
+            self.output.set(profile["output"])
+            self.output_is_auto = bool(profile["output_is_auto"])
+            self.output_subfolder.set(profile["output_subfolder"])
+            self.output_subfolder_enabled.set(profile["output_subfolder_enabled"])
+            self.include_subfolders.set(profile["include_subfolders"])
+            self.filter_extensions.set(profile["filter_extensions"])
+            self.extended_context.set(profile["extended_context"])
+            self.group_multi_file_parts.set(profile["group_multi_file_parts"])
+            self.create_gitignore.set(profile["create_gitignore"])
+            self.clean_to_recycle_bin.set(profile.get("clean_to_recycle_bin") is not False)
+            self.strategy.set(profile["strategy"])
+            self.target_parts.set(str(profile["target_parts"]))
+            self.max_lines.set(str(profile["max_lines"]))
+            self.max_bytes_kb.set(str(profile["max_bytes_kb"]))
+            self.max_tokens.set(str(profile["max_tokens"]))
+            self.threshold_lines.set(str(profile["threshold_lines"]))
+            self.threshold_bytes_kb.set(str(profile["threshold_bytes_kb"]))
+            self.context_lines.set(str(profile["context_lines"]))
+            self.max_file_mb.set(str(profile["max_file_mb"]))
+            enc = str(profile["encoding"] or "auto")
+            if hasattr(self, "encoding_combo"):
+                values = list(DEFAULT_ENCODINGS)
+                if enc not in values:
+                    values.append(enc)
+                self.encoding_combo.configure(values=tuple(values))
+            self.encoding.set(enc)
+            extension_text = str(profile.get("extensions", "")).strip() or DEFAULT_EXTENSIONS_TEXT
+            self.extensions.set(extension_text)
+            self.ignore_patterns.set(profile["ignore_patterns"])
+            self.include_sensitive.set(profile["include_sensitive"])
+            self.force.set(profile["force"])
+            if self.source.get() and not self.output.get():
+                self._update_default_output()
+            elif self.output_is_auto and self.source.get():
+                self._update_default_output()
+        finally:
+            self.loading_profile = False
+        self.local_profile_dirty = False
+        self._update_extensions_summary()
+        self._update_strategy()
+        self._update_profile_buttons()
+        self._clear_metrics()
+        self._update_source_indicator()
+        self._apply_widget_states()
+        self._maybe_show_legacy_repo_notice(index)
+
+    def _maybe_show_legacy_repo_notice(self, index: int) -> None:
+        if not hasattr(self, "local_notice"):
+            return
+        raw_repo = self._slot_raw_repo[index] if index < len(self._slot_raw_repo) else {}
+        if raw_repo.get("repo_mode") is True and index not in self._legacy_repo_notice_shown:
+            self._legacy_repo_notice_shown.add(index)
+            self.local_notice.set(
+                "info",
+                "This profile has legacy Repository Mode settings. Local repository handoff generation has moved to the CLI "
+                "(Copy CLI --repo-mode Command in GitHub CI Mirror); your legacy settings remain preserved.",
+                action_text="Open GitHub CI Mirror",
+                action_cmd=lambda: self._switch_workspace("ci"),
+            )
+

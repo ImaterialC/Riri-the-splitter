@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Publish a Riri AI-slices handoff from a trusted reusable workflow."""
+
+from __future__ import annotations
+
+import base64
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, MutableMapping, Sequence
+from urllib.parse import urlsplit
+
+
+if sys.version_info < (3, 10):
+    raise RuntimeError("publish_ai_slices.py requires Python 3.10 or newer")
+
+
+TARGET_BRANCH = "ai-slices"
+HANDOFF_DIR = "ai-code-slices"
+ALLOWED_DOCS = frozenset({"README.md", "AGENTS.md"})
+REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+PR_NUMBER_RE = re.compile(r"^[1-9][0-9]{0,8}$")
+PR_BRANCH_RE = re.compile(r"^pr[1-9][0-9]{0,8}-ai-slices$")
+VALID_MODES = frozenset({"publish", "teardown"})
+VALID_BANNERS = frozenset({"both", "readme", "agents", "off"})
+CLI_FLAGS = [
+    "--repo-mode",
+    "--use-repo-root",
+    "--confirm-broad-run",
+    "--repo-handoff-dir=ai-code-slices",
+]
+MAX_IGNORE_PATTERNS = 128
+MAX_IGNORE_PATTERN_CHARS = 512
+INTEGER_BUDGETS = (
+    ("max_lines", "INPUT_MAX_LINES", 50, 50000, 600, "--max-lines"),
+    ("max_bytes", "INPUT_MAX_BYTES", 4096, 10485760, 65536, "--max-bytes"),
+    ("max_tokens", "INPUT_MAX_TOKENS", 500, 500000, 9000, "--max-tokens"),
+    ("threshold_lines", "INPUT_THRESHOLD_LINES", 1, 50000, 300, "--threshold-lines"),
+    ("threshold_bytes", "INPUT_THRESHOLD_BYTES", 1024, 10485760, 32768, "--threshold-bytes"),
+)
+MAX_FILE_MB_ENV = "INPUT_MAX_FILE_MB"
+MAX_FILE_MB_FLAG = "--max-file-mb"
+DEFAULT_MAX_FILE_MB = "128"
+INTEGER_RE = re.compile(r"^[1-9][0-9]*$")
+MAX_FILE_MB_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,9})?$")
+FORBIDDEN_RIRI_FLAGS = frozenset(
+    {
+        "--no-gitignore",
+        "--include-untracked",
+        "--include-sensitive",
+        "--full-integrity",
+        "--no-pack-manifest",
+        "--force",
+        "--on-collision",
+        "--manual-repo-root",
+        "--recover-orphans",
+        "--parts",
+        "--all-extensions",
+        "--extensions",
+        "--encoding",
+        "--context-lines",
+        "--no-recursive",
+        "--no-root-pointer",
+        "--map-hashes",
+        "--purge-existing",
+        "--confirm-existing",
+        "--check-integrity",
+        "--create-gitignore",
+        "--output",
+        "--extended-output",
+        "--group-parts",
+    }
+)
+TRAILERS_FORMAT = (
+    "%(trailers:only=true,unfold=true,separator=%x00,key_value_separator=%x1f)"
+)
+
+
+class PublisherError(RuntimeError):
+    """A fail-closed workflow refusal or failed Git/Riri operation."""
+
+
+def parse_pr_number(value: str, label: str = "PR number") -> int:
+    """Parse a positive, canonical PR number of at most nine digits."""
+    if not PR_NUMBER_RE.fullmatch(value):
+        raise PublisherError(f"{label} must match ^[1-9][0-9]{0,8}$.")
+    return int(value)
+
+
+def mirror_branch_for_pr(pr_number: int | None) -> str:
+    """Return the mirror ref for the default branch or one PR."""
+    if pr_number is None:
+        return TARGET_BRANCH
+    if isinstance(pr_number, bool) or not 1 <= pr_number <= 999_999_999:
+        raise PublisherError("PR number must be between 1 and 999999999.")
+    return f"pr{pr_number}-ai-slices"
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    mirror_sha: str
+    source_sha: str
+    tool_sha: str
+    action_taken: str
+    target_branch: str = TARGET_BRANCH
+
+
+@dataclass(frozen=True)
+class PublishConfig:
+    mode: str
+    banner: str
+    default_branch: str
+    source_sha: str
+    target_branch: str
+    pr_number: int | None
+    live_source_ref: str
+    checkout_branch: str
+    patterns: tuple[str, ...]
+    tool_sha: str
+    max_lines: int | None
+    max_bytes: int | None
+    max_tokens: int | None
+    threshold_lines: int | None
+    threshold_bytes: int | None
+    max_file_mb: str | None
+    resolved_max_lines: int
+    resolved_max_bytes: int
+    resolved_max_tokens: int
+    resolved_threshold_lines: int
+    resolved_threshold_bytes: int
+    resolved_max_file_mb: str
+
+
+def _decode(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def consume_token_and_scrub(environ: MutableMapping[str, str]) -> tuple[str, dict[str, str]]:
+    """Read the workflow token once and remove token/Git config variables."""
+    token = environ.get("GITHUB_TOKEN", "")
+    clean = dict(environ)
+    for key in tuple(clean):
+        if key in {"GITHUB_TOKEN", "GH_TOKEN"} or key.startswith("GIT_CONFIG_"):
+            clean.pop(key, None)
+            environ.pop(key, None)
+    return token, clean
+
+
+def _validate_server_url(server_url: str) -> str:
+    parsed = urlsplit(server_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in server_url)
+    ):
+        raise PublisherError("GITHUB_SERVER_URL must be an HTTP(S) origin URL.")
+    return server_url.rstrip("/")
+
+
+def remote_git_environment(
+    clean_env: Mapping[str, str], token: str, server_url: str
+) -> dict[str, str]:
+    """Build the transient per-process HTTP auth configuration for remote Git."""
+    env = dict(clean_env)
+    for key in tuple(env):
+        if key in {"GITHUB_TOKEN", "GH_TOKEN"} or key.startswith("GIT_CONFIG_"):
+            env.pop(key, None)
+    url = _validate_server_url(server_url)
+    basic = base64.b64encode(("x-access-token:" + token).encode("utf-8")).decode("ascii")
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": f"http.{url}/.extraheader",
+            "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": f"http.{url}/.extraheader",
+            "GIT_CONFIG_VALUE_1": f"AUTHORIZATION: basic {basic}",
+        }
+    )
+    return env
+
+
+def parse_ignore_patterns(raw: str, warn: Callable[[str], None] | None = None) -> list[str]:
+    """Validate newline-delimited Riri ignore patterns."""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    patterns: list[str] = []
+    for line_number, raw_line in enumerate(normalized.split("\n"), start=1):
+        if any(unicodedata.category(char) == "Cc" for char in raw_line):
+            raise PublisherError(f"ignore_patterns line {line_number} contains a control character.")
+        pattern = raw_line.strip()
+        if not pattern:
+            continue
+        if len(raw_line) > MAX_IGNORE_PATTERN_CHARS:
+            raise PublisherError(
+                f"ignore_patterns line {line_number} exceeds "
+                f"{MAX_IGNORE_PATTERN_CHARS} characters."
+            )
+        if pattern.startswith(("-", "!")):
+            raise PublisherError(
+                f"ignore_patterns line {line_number} may not begin with '-' or '!'."
+            )
+        if "," in pattern and warn is not None:
+            warn(
+                f"ignore_patterns line {line_number} contains a comma; patterns are newline-delimited, not comma-delimited."
+            )
+        patterns.append(pattern)
+        if len(patterns) > MAX_IGNORE_PATTERNS:
+            raise PublisherError(
+                f"ignore_patterns may contain at most {MAX_IGNORE_PATTERNS} nonblank patterns."
+            )
+    return patterns
+
+
+def config_hash(config: PublishConfig) -> str:
+    payload = {
+        "v": 2,
+        "handoff_dir": HANDOFF_DIR,
+        "target_branch": config.target_branch,
+        "default_branch": config.default_branch,
+        "inject_doc_banner": config.banner,
+        "ignore_patterns": sorted(set(config.patterns)),
+        "cli_flags": CLI_FLAGS,
+        "budgets": {
+            "max_lines": config.resolved_max_lines,
+            "max_bytes": config.resolved_max_bytes,
+            "max_tokens": config.resolved_max_tokens,
+            "threshold_lines": config.resolved_threshold_lines,
+            "threshold_bytes": config.resolved_threshold_bytes,
+            "max_file_mb": config.resolved_max_file_mb,
+        },
+    }
+    canonical = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _assert_safe_riri_argv(argv: Sequence[str]) -> None:
+    """Fail closed if the publisher ever constructs an unsafe Riri option."""
+    for argument in argv:
+        for flag in FORBIDDEN_RIRI_FLAGS:
+            if argument == flag or argument.startswith(flag + "="):
+                raise PublisherError(f"Publisher argv contains forbidden Riri flag {flag}.")
+
+
+class Publisher:
+    def __init__(
+        self,
+        env: Mapping[str, str],
+        token: str,
+        runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+        output: Callable[[str], None] = print,
+    ) -> None:
+        self.env = dict(env)
+        self.token = token
+        self.runner = runner
+        self.output = output
+        self.root = Path(self.env.get("GITHUB_WORKSPACE") or os.getcwd()).resolve()
+        self.server_url = _validate_server_url(self.env.get("GITHUB_SERVER_URL", "https://github.com"))
+        self.remote_env = remote_git_environment(self.env, self.token, self.server_url)
+
+    def _run(
+        self,
+        argv: Sequence[str],
+        *,
+        remote: bool = False,
+        cwd: Path | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = self.runner(
+            list(argv),
+            cwd=str(cwd or self.root),
+            env=dict(self.remote_env if remote else self.env),
+            capture_output=True,
+            text=False,
+            shell=False,
+        )
+        if check and result.returncode:
+            detail = _decode(result.stderr).strip() or _decode(result.stdout).strip()
+            if len(detail) > 1200:
+                detail = detail[-1200:]
+            raise PublisherError(
+                f"Command failed ({result.returncode}): {shlex.join(list(argv))}"
+                + (f"\n{detail}" if detail else "")
+            )
+        return result
+
+    def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+        return self._run(["git", *args], check=check)
+
+    def remote_git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+        return self._run(["git", *args], remote=True, check=check)
+
+    def _require_sha(self, value: str, label: str) -> str:
+        if not SHA_RE.fullmatch(value):
+            raise PublisherError(f"{label} must be a lowercase 40-character Git SHA.")
+        return value
+
+    def _validate_inputs(self) -> PublishConfig:
+        mode = self.env.get("INPUT_MODE", "publish")
+        if mode == "":
+            raise PublisherError(
+                'The mode input is empty; pass "mode: ${{ inputs.mode || \'publish\' }}".'
+            )
+        if mode not in VALID_MODES:
+            raise PublisherError("mode must be exactly 'publish' or 'teardown'.")
+        banner = self.env.get("INPUT_INJECT_DOC_BANNER", "both")
+        if banner not in VALID_BANNERS:
+            raise PublisherError("inject_doc_banner must be one of: both, readme, agents, off.")
+        default_branch = self.env.get("DEFAULT_BRANCH", "")
+        if (
+            not default_branch
+            or default_branch.startswith(("-", "refs/"))
+            or ":" in default_branch
+            or "*" in default_branch
+            or any(char.isspace() or unicodedata.category(char) == "Cc" for char in default_branch)
+        ):
+            raise PublisherError("The repository default branch is not a safe Git branch name.")
+        ref_check = self.git("check-ref-format", "--branch", default_branch, check=False)
+        if ref_check.returncode != 0 or _decode(ref_check.stdout).strip() != default_branch:
+            raise PublisherError("The repository default branch is not a valid Git branch name.")
+        event_name = self.env.get("GITHUB_EVENT_NAME", "")
+        ref = self.env.get("GITHUB_REF", "")
+        expected_ref = f"refs/heads/{default_branch}"
+        raw_input_pr = self.env.get("INPUT_PR_NUMBER", "")
+        if raw_input_pr:
+            input_pr_number = parse_pr_number(raw_input_pr, "INPUT_PR_NUMBER")
+        else:
+            input_pr_number = None
+
+        target_branch = TARGET_BRANCH
+        pr_number: int | None = None
+        live_source_ref = expected_ref
+        checkout_branch = default_branch
+        source_sha: str
+
+        if event_name == "push":
+            if ref != expected_ref:
+                raise PublisherError(
+                    f"Refusing non-default branch ref {ref!r}; expected {expected_ref!r}."
+                )
+            if mode != "publish":
+                raise PublisherError("mode: teardown is allowed only for workflow_dispatch.")
+            if input_pr_number is not None:
+                raise PublisherError("INPUT_PR_NUMBER is not allowed on push events.")
+            source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+        elif event_name == "workflow_dispatch":
+            if ref != expected_ref:
+                raise PublisherError(
+                    f"Refusing non-default branch ref {ref!r}; expected {expected_ref!r}."
+                )
+            if input_pr_number is None:
+                source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+            else:
+                if mode != "teardown":
+                    raise PublisherError(
+                        "workflow_dispatch with INPUT_PR_NUMBER is allowed only with mode: teardown."
+                    )
+                pr_number = input_pr_number
+                target_branch = mirror_branch_for_pr(pr_number)
+                live_source_ref = f"refs/pull/{pr_number}/head"
+                checkout_branch = f"riri-pr-source-{pr_number}"
+                source_sha = self._require_sha(self.env.get("GITHUB_SHA", ""), "github.sha")
+        elif event_name == "pull_request":
+            if input_pr_number is not None:
+                raise PublisherError("INPUT_PR_NUMBER must be empty for pull_request events.")
+            action = self.env.get("PR_ACTION", "")
+            if action not in {"opened", "synchronize", "reopened", "closed"}:
+                raise PublisherError(f"Refusing unsupported pull_request action: {action or '(empty)'}.")
+            repository = self.env.get("GITHUB_REPOSITORY", "")
+            head_repository = self.env.get("PR_HEAD_REPO", "")
+            if not REPOSITORY_RE.fullmatch(repository) or head_repository != repository:
+                raise PublisherError("Refusing pull_request from a fork or missing repository metadata.")
+            pr_number = parse_pr_number(self.env.get("PR_NUMBER", ""), "PR_NUMBER")
+            accepted_refs = {
+                f"refs/pull/{pr_number}/merge",
+                f"refs/pull/{pr_number}/head",
+            }
+            if ref not in accepted_refs:
+                raise PublisherError("GITHUB_REF does not match the validated pull request number.")
+            head_ref = self.env.get("PR_HEAD_REF", "")
+            if (
+                head_ref == TARGET_BRANCH
+                or PR_BRANCH_RE.fullmatch(head_ref)
+                or head_ref.endswith("-ai-slices")
+            ):
+                raise PublisherError("Refusing recursive PR mirror source branch.")
+            source_sha = self._require_sha(
+                self.env.get("PR_HEAD_SHA", ""), "pull_request.head.sha"
+            )
+            target_branch = mirror_branch_for_pr(pr_number)
+            live_source_ref = f"refs/pull/{pr_number}/head"
+            checkout_branch = f"riri-pr-source-{pr_number}"
+            if action == "closed":
+                mode = "teardown"
+            elif mode == "teardown":
+                raise PublisherError("pull_request teardown is allowed only for the closed action.")
+            else:
+                mode = "publish"
+        else:
+            raise PublisherError(f"Refusing unsupported event: {event_name or '(empty)'}.")
+
+        workflow_repo = self.env.get("WORKFLOW_REPOSITORY", "")
+        if not REPOSITORY_RE.fullmatch(workflow_repo):
+            raise PublisherError("job.workflow_repository is missing or malformed.")
+        tool_sha = self._require_sha(self.env.get("WORKFLOW_SHA", ""), "job.workflow_sha")
+        patterns = parse_ignore_patterns(self.env.get("INPUT_IGNORE_PATTERNS", "docs\nbackups"), self.output)
+        optional: dict[str, int | str | None] = {}
+        resolved: dict[str, int | str] = {}
+        for name, env_name, minimum, maximum, default, _flag in INTEGER_BUDGETS:
+            raw = self.env.get(env_name, "")
+            if raw == "":
+                optional[name] = None
+                resolved[f"resolved_{name}"] = default
+                continue
+            if raw != raw.strip() or not INTEGER_RE.fullmatch(raw):
+                raise PublisherError(f"{env_name} must be a strict positive decimal integer.")
+            if len(raw) > len(str(maximum)):
+                raise PublisherError(f"{env_name} must be between {minimum} and {maximum} inclusive.")
+            value = int(raw)
+            if not minimum <= value <= maximum:
+                raise PublisherError(f"{env_name} must be between {minimum} and {maximum} inclusive.")
+            optional[name] = value
+            resolved[f"resolved_{name}"] = value
+
+        raw_max_file_mb = self.env.get(MAX_FILE_MB_ENV, "")
+        if raw_max_file_mb == "":
+            max_file_mb = None
+            resolved_max_file_mb = DEFAULT_MAX_FILE_MB
+        else:
+            if raw_max_file_mb != raw_max_file_mb.strip() or not MAX_FILE_MB_RE.fullmatch(raw_max_file_mb):
+                raise PublisherError(
+                    f"{MAX_FILE_MB_ENV} must be a plain decimal with at most 9 fractional digits."
+                )
+            try:
+                decimal_value = Decimal(raw_max_file_mb)
+            except InvalidOperation as exc:
+                raise PublisherError(f"{MAX_FILE_MB_ENV} must be a valid decimal value.") from exc
+            if not Decimal("0") < decimal_value <= Decimal("256"):
+                raise PublisherError(f"{MAX_FILE_MB_ENV} must be greater than 0 and at most 256 MiB.")
+            if int(float(decimal_value) * 1024 * 1024) < 1 or int(decimal_value * 1024 * 1024) < 1:
+                raise PublisherError(f"{MAX_FILE_MB_ENV} is too small to preserve the file-size guard.")
+            canonical = format(decimal_value.normalize(), "f")
+            if "." in canonical:
+                canonical = canonical.rstrip("0").rstrip(".")
+            max_file_mb = canonical
+            resolved_max_file_mb = canonical
+
+        return PublishConfig(
+            mode=mode,
+            banner=banner,
+            default_branch=default_branch,
+            source_sha=source_sha,
+            target_branch=target_branch,
+            pr_number=pr_number,
+            live_source_ref=live_source_ref,
+            checkout_branch=checkout_branch,
+            patterns=tuple(patterns),
+            tool_sha=tool_sha,
+            max_lines=optional["max_lines"],
+            max_bytes=optional["max_bytes"],
+            max_tokens=optional["max_tokens"],
+            threshold_lines=optional["threshold_lines"],
+            threshold_bytes=optional["threshold_bytes"],
+            max_file_mb=max_file_mb,
+            resolved_max_lines=resolved["resolved_max_lines"],
+            resolved_max_bytes=resolved["resolved_max_bytes"],
+            resolved_max_tokens=resolved["resolved_max_tokens"],
+            resolved_threshold_lines=resolved["resolved_threshold_lines"],
+            resolved_threshold_bytes=resolved["resolved_threshold_bytes"],
+            resolved_max_file_mb=resolved_max_file_mb,
+        )
+
+    def _ls_remote(self, ref: str) -> str:
+        result = self.remote_git("ls-remote", "origin", ref)
+        lines = [line for line in _decode(result.stdout).splitlines() if line]
+        if not lines:
+            return ""
+        if len(lines) != 1:
+            raise PublisherError(f"Unexpected ls-remote response for {ref}.")
+        parts = lines[0].split("\t")
+        if len(parts) != 2 or parts[1] != ref or not SHA_RE.fullmatch(parts[0]):
+            raise PublisherError(f"Malformed ls-remote response for {ref}.")
+        return parts[0]
+

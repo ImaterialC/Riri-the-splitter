@@ -1,0 +1,407 @@
+def verify_repository_handoff(
+    handoff_root: Path | str,
+    *,
+    check_stale: bool = False,
+    engine_module: Any = None,
+    ledger_dir: Optional[Path] = None,
+) -> int:
+    """Two-layer independent verification for v1.x, v2.0 Full Integrity, and v2.0 AI-Only."""
+    folder = Path(handoff_root)
+    if engine_module is None:
+        from . import engine as engine_module
+    try:
+        repo_publish._assert_no_reparse_points(folder, require_exists=True)
+        has_marker = _safe_handoff_marker_state(folder)
+        if not has_marker:
+            # v2.0 AI-Only path: verify against external local ledger.
+            found = repo_ledger.find_ledger_for_handoff_path(folder, ledger_dir=ledger_dir)
+            if found is None:
+                print(
+                    f"[ERROR] No local ownership ledger or in-repo manifest found for '{folder.name}'. "
+                    "AI-Only handoffs verify only via the local ledger on the generating machine; "
+                    "regenerate with --full-integrity for portable cross-machine Verify/Join."
+                )
+                return 2
+            repo_root, handoff_rel, entry = found
+            if entry.get("pending_publish") is not None:
+                print("[ERROR] Interrupted publication requires recovery (--recover-orphans) before verification.")
+                return 2
+            insp = repo_ledger.inspect_handoff_against_ledger(
+                repo_root, handoff_rel, entry, include_pointer=True,
+            )
+            if insp.status != "owned_clean":
+                print(f"[ERROR] Local-ledger verification failed ({insp.status}): {_scrub_host_text(insp.message, repo_root)}")
+                return 1 if insp.status == "modified_or_extra" else 2
+            for doc_rel, doc_rec in sorted((entry.get("doc_injections") or {}).items()):
+                ok_doc, doc_err = repo_doc_banner.verify_injected_doc(repo_root, doc_rel, doc_rec)
+                if not ok_doc:
+                    print(f"[ERROR] Injected document verification failed: {_scrub_host_text(doc_err, repo_root)}")
+                    return 3
+            split_sources = list(entry.get("split_sources", []) or [])
+            mapped_sources = list(entry.get("mapped_sources", []) or [])
+            ledger_layout = int(entry.get("layout_version", 2))
+            if ledger_layout == 4:
+                return _verify_v2_2_layout(
+                    folder.resolve(strict=True),
+                    repo_root,
+                    split_sources,
+                    split_sources + mapped_sources,
+                    insp.owned_artifacts,
+                    pack_manifests_included=False,
+                    check_stale=check_stale,
+                    engine_module=engine_module,
+                    verification_label="Local-ledger verification passed (AI-Only v2.2; Layer A ledger + Layer B reconstruction).",
+                )
+            if ledger_layout == 3:
+                return _verify_v2_1_layout(
+                    folder.resolve(strict=True),
+                    repo_root,
+                    split_sources,
+                    split_sources + mapped_sources,
+                    insp.owned_artifacts,
+                    pack_manifests_included=False,
+                    check_stale=check_stale,
+                    engine_module=engine_module,
+                    verification_label="Local-ledger verification passed (AI-Only v2.1; Layer A ledger + Layer B reconstruction).",
+                )
+            return _verify_v2_layout(
+                folder.resolve(strict=True),
+                repo_root,
+                split_sources,
+                split_sources + mapped_sources,
+                insp.owned_artifacts,
+                pack_manifests_included=False,
+                check_stale=check_stale,
+                engine_module=engine_module,
+                verification_label="Local-ledger verification passed (AI-Only v2.0; Layer A ledger + Layer B numeric reconstruction).",
+            )
+
+        # In-repo marker exists: Layer A via repo_publish._inspect_folder.
+        inspection = repo_publish._inspect_folder(folder)
+        if inspection.status != "owned_clean":
+            print(f"[ERROR] Handoff ownership check: {inspection.status}: {_scrub_host_text(inspection.message)}")
+            return 1 if inspection.status == "modified_or_extra" else 2
+        manifest, root = _manifest_and_repository_root(folder)
+        owned_artifacts = inspection.owned_artifacts
+        if "pack_manifests_included" in manifest:
+            if not isinstance(manifest["pack_manifests_included"], bool):
+                print("[ERROR] Handoff manifest pack_manifests_included must be a boolean.")
+                return 2
+            pack_manifests_included = manifest["pack_manifests_included"]
+        else:
+            pack_manifests_included = True
+        files = manifest.get("files")
+        if not isinstance(files, list):
+            print("[ERROR] Handoff manifest files array is invalid.")
+            return 2
+
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") == 4:
+            found_fi_ledger = repo_ledger.find_ledger_for_handoff_path(folder, ledger_dir=ledger_dir)
+            if found_fi_ledger is not None:
+                fi_root, _fi_rel, fi_entry = found_fi_ledger
+                for doc_rel, doc_rec in sorted((fi_entry.get("doc_injections") or {}).items()):
+                    ok_doc, doc_err = repo_doc_banner.verify_injected_doc(fi_root, doc_rel, doc_rec)
+                    if not ok_doc:
+                        print(f"[ERROR] Injected document verification failed: {_scrub_host_text(doc_err, fi_root)}")
+                        return 3
+            split_records = [rec for rec in files if isinstance(rec, Mapping) and rec.get("split") is True]
+            mode_summary = "with per-pack manifests" if pack_manifests_included else "manifest-free packs via two-layer verification"
+            return _verify_v2_2_layout(
+                folder.resolve(strict=True),
+                root,
+                split_records,
+                files,
+                owned_artifacts,
+                pack_manifests_included=pack_manifests_included,
+                check_stale=check_stale,
+                engine_module=engine_module,
+                verification_label=f"Repository handoff v2.2 verified ({mode_summary}).",
+            )
+
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") == 3:
+            split_records = [rec for rec in files if isinstance(rec, Mapping) and rec.get("split") is True]
+            mode_summary = "with per-pack manifests" if pack_manifests_included else "manifest-free packs via two-layer verification"
+            return _verify_v2_1_layout(
+                folder.resolve(strict=True),
+                root,
+                split_records,
+                files,
+                owned_artifacts,
+                pack_manifests_included=pack_manifests_included,
+                check_stale=check_stale,
+                engine_module=engine_module,
+                verification_label=f"Repository handoff v2.1 verified ({mode_summary}).",
+            )
+
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") == 2:
+            split_records = [rec for rec in files if isinstance(rec, Mapping) and rec.get("split") is True]
+            mode_summary = "with per-pack manifests" if pack_manifests_included else "manifest-free packs via two-layer verification"
+            return _verify_v2_layout(
+                folder.resolve(strict=True),
+                root,
+                split_records,
+                files,
+                owned_artifacts,
+                pack_manifests_included=pack_manifests_included,
+                check_stale=check_stale,
+                engine_module=engine_module,
+                verification_label=f"Repository handoff v2.0 verified ({mode_summary}).",
+            )
+
+        # Legacy v1.0 / v1.1 path (packs/*_part, P01.., 0_INDEX_*, 3_SYMBOL_CATALOG.md).
+        if not pack_manifests_included:
+            stray_in_ledger = sorted(
+                rel for rel in owned_artifacts
+                if rel.startswith("packs/") and rel.split("/")[-1] == engine_module.SOURCE_MANIFEST
+            )
+            if stray_in_ledger:
+                print(
+                    "[ERROR] Foreign per-pack manifest(s) present while pack_manifests_included is false: "
+                    + ", ".join(stray_in_ledger)
+                )
+                return 1
+
+        # Layer B: Source reconstruction and pack layout verification.
+        expected_pack_dirs: set[str] = set()
+        failed = False
+        for record in files:
+            if not isinstance(record, Mapping):
+                print("[ERROR] Invalid handoff file record.")
+                return 2
+            if record.get("split") is not True:
+                continue
+            if "pack_manifest_included" in record:
+                if (
+                    not isinstance(record["pack_manifest_included"], bool)
+                    or record["pack_manifest_included"] is not pack_manifests_included
+                ):
+                    print("[ERROR] Split record pack_manifest_included disagrees with top-level pack_manifests_included.")
+                    return 2
+            pack_rel = _safe_rel(record.get("pack_rel_path"))
+            parts_segments = pack_rel.split("/")
+            if len(parts_segments) != 2 or parts_segments[0] != "packs" or not parts_segments[1].endswith("_part"):
+                print("[ERROR] Split pack path does not match the locked flat layout.")
+                return 2
+            if pack_rel in expected_pack_dirs:
+                print(f"[ERROR] Duplicate split pack path in manifest: {pack_rel}")
+                return 2
+            expected_pack_dirs.add(pack_rel)
+            pack_dir = folder.joinpath(*parts_segments)
+            repo_publish._assert_no_reparse_points(pack_dir, require_exists=True)
+            pack_dir_info = os.lstat(pack_dir)
+            if repo_publish._is_reparse(pack_dir, pack_dir_info) or not stat.S_ISDIR(pack_dir_info.st_mode):
+                print(f"[ERROR] Split pack directory is unsafe or missing: {pack_rel}")
+                return 2
+
+            # Enforce per-pack manifest presence/absence strictly in both directions.
+            pack_manifest_rel = f"{pack_rel}/{engine_module.SOURCE_MANIFEST}"
+            pack_manifest_path = pack_dir / engine_module.SOURCE_MANIFEST
+            if pack_manifests_included:
+                if pack_manifest_rel not in owned_artifacts or not os.path.lexists(pack_manifest_path):
+                    print(f"[FAIL] Missing required per-pack {engine_module.SOURCE_MANIFEST} in {pack_rel}.")
+                    failed = True
+                    continue
+            else:
+                if os.path.lexists(pack_manifest_path):
+                    print(f"[FAIL] Foreign {engine_module.SOURCE_MANIFEST} found in manifest-free pack {pack_rel}.")
+                    failed = True
+                    continue
+
+            index_rel = _safe_rel(record.get("index_rel_path"))
+            catalog_rel = _safe_rel(record.get("catalog_rel_path"))
+            if not index_rel.startswith(pack_rel + "/") or not catalog_rel.startswith(pack_rel + "/"):
+                print(f"[ERROR] Pack index or catalog path escapes {pack_rel}.")
+                return 2
+            if index_rel not in owned_artifacts or catalog_rel not in owned_artifacts:
+                print(f"[FAIL] Pack index or symbol catalog missing from owned_artifacts for {pack_rel}.")
+                failed = True
+                continue
+
+            source_sha = record.get("source_sha256_raw")
+            byte_size = record.get("byte_size")
+            if (
+                not isinstance(source_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", source_sha) is None
+                or isinstance(byte_size, bool)
+                or not isinstance(byte_size, int)
+                or byte_size < 0
+            ):
+                print(f"[ERROR] Invalid source digest or byte_size for split record {pack_rel}.")
+                return 2
+            part_entries = record.get("parts")
+            if not isinstance(part_entries, list) or not part_entries:
+                print(f"[ERROR] Split record {pack_rel} has no parts.")
+                return 2
+            if "part_count" in record and (
+                isinstance(record["part_count"], bool)
+                or record["part_count"] != len(part_entries)
+            ):
+                print(f"[FAIL] Split record part_count mismatch for {pack_rel}.")
+                failed = True
+                continue
+
+            expected_offset = 0
+            expected_pack_files: set[str] = {
+                index_rel.split("/", 2)[-1],
+                catalog_rel.split("/", 2)[-1],
+            }
+            if pack_manifests_included:
+                expected_pack_files.add(engine_module.SOURCE_MANIFEST)
+            reconstruction_digest = hashlib.sha256()
+            part_problem = False
+            for expected_num, part_item in enumerate(part_entries, 1):
+                if not isinstance(part_item, Mapping):
+                    print(f"[ERROR] Invalid part entry in {pack_rel}.")
+                    return 2
+                filename = engine_module._safe_manifest_filename(part_item.get("filename"))
+                if "number" in part_item:
+                    if isinstance(part_item["number"], bool) or part_item["number"] != expected_num:
+                        print(f"[FAIL] Out-of-order part number in {pack_rel}: expected {expected_num}, got {part_item['number']}.")
+                        part_problem = True
+                        break
+                num_match = _PART_NUM_RE.match(filename)
+                if num_match is None or int(num_match.group(1)) != expected_num:
+                    print(f"[FAIL] Part filename {filename} does not match expected numeric order {expected_num} in {pack_rel}.")
+                    part_problem = True
+                    break
+                rel_path = _safe_rel(part_item.get("rel_path"))
+                if rel_path != f"{pack_rel}/{filename}" or rel_path not in owned_artifacts:
+                    print(f"[FAIL] Part rel_path mismatch or missing from owned_artifacts: {rel_path}")
+                    part_problem = True
+                    break
+                start_byte = part_item.get("start_byte")
+                end_byte = part_item.get("end_byte")
+                part_sha = part_item.get("sha256")
+                if (
+                    isinstance(start_byte, bool) or not isinstance(start_byte, int)
+                    or isinstance(end_byte, bool) or not isinstance(end_byte, int)
+                    or start_byte != expected_offset
+                    or end_byte <= start_byte
+                ):
+                    print(f"[FAIL] Non-contiguous or invalid byte range for {rel_path}: [{start_byte}, {end_byte}), expected start {expected_offset}.")
+                    part_problem = True
+                    break
+                if not isinstance(part_sha, str) or re.fullmatch(r"[0-9a-f]{64}", part_sha) is None:
+                    print(f"[ERROR] Invalid part SHA-256 for {rel_path}.")
+                    return 2
+                expected_part_size = end_byte - start_byte
+                expected_offset = end_byte
+                expected_pack_files.add(filename)
+                try:
+                    _stream_part_into_digest(
+                        pack_dir / filename,
+                        reconstruction_digest,
+                        part_sha,
+                        expected_part_size,
+                    )
+                except ValueError as exc:
+                    print(f"[FAIL] {_scrub_host_text(exc)}")
+                    part_problem = True
+                    break
+            if part_problem:
+                failed = True
+                continue
+            if expected_offset != byte_size:
+                print(f"[FAIL] Sum of part bytes ({expected_offset}) != byte_size ({byte_size}) for {pack_rel}.")
+                failed = True
+                continue
+            if reconstruction_digest.hexdigest() != source_sha:
+                print(f"[FAIL] Reconstructed raw SHA-256 differs from source_sha256_raw for {pack_rel}.")
+                failed = True
+                continue
+            actual_pack_files = {entry.name for entry in pack_dir.iterdir()}
+            if actual_pack_files != expected_pack_files:
+                print(f"[FAIL] On-disk files in {pack_rel} differ from manifest expectations.")
+                failed = True
+                continue
+
+            # When pack_manifests_included == True, ALSO run native per-pack verify AND cross-check!
+            if pack_manifests_included:
+                code = engine_module.cmd_verify(
+                    type("VerifyArgs", (), {"part_dir": str(pack_dir), "check_stale": False})()
+                )
+                if code == 2:
+                    return 2
+                if code != 0:
+                    failed = True
+                    continue
+                pack_manifest = engine_module.load_part_manifest(pack_dir)
+                divergence = _cross_check_pack_manifest(pack_manifest, record, pack_rel)
+                if divergence:
+                    for problem in divergence:
+                        print(f"[FAIL] {problem}")
+                    failed = True
+
+        # Verify exact on-disk pack directory set equals manifest split set.
+        packs_root = folder / "packs"
+        actual_pack_dirs: set[str] = set()
+        if os.path.lexists(packs_root):
+            repo_publish._assert_no_reparse_points(packs_root, require_exists=True)
+            packs_info = os.lstat(packs_root)
+            if repo_publish._is_reparse(packs_root, packs_info) or not stat.S_ISDIR(packs_info.st_mode):
+                print("[ERROR] Handoff packs path is not a safe directory.")
+                return 2
+            for child in packs_root.iterdir():
+                child_info = os.lstat(child)
+                if repo_publish._is_reparse(child, child_info) or not stat.S_ISDIR(child_info.st_mode):
+                    print(f"[FAIL] Unexpected non-directory entry under packs/: {child.name}")
+                    failed = True
+                    continue
+                actual_pack_dirs.add(f"packs/{child.name}")
+        if actual_pack_dirs != expected_pack_dirs:
+            print(
+                "[FAIL] On-disk pack directories do not match manifest split files: "
+                f"extra={sorted(actual_pack_dirs - expected_pack_dirs)}, "
+                f"missing={sorted(expected_pack_dirs - actual_pack_dirs)}"
+            )
+            failed = True
+
+        if check_stale:
+            for record in files:
+                canonical = _safe_rel(record.get("canonical_path"))
+                source = root.joinpath(*canonical.split("/"))
+                try:
+                    repo_publish._assert_no_reparse_points(source)
+                except repo_publish.PublishSafetyError as exc:
+                    print(f"[ERROR] Unsafe source path during stale verification: {_scrub_host_text(exc)}")
+                    return 2
+                except repo_publish.PublishError as exc:
+                    print(f"[ERROR] Cannot safely inspect source during stale verification: {_scrub_host_text(exc)}")
+                    return 2
+                if not source.exists():
+                    print(f"[STALE] missing_from_worktree: {canonical}")
+                    failed = True
+                    continue
+                omitted = record.get("hashes_omitted_reason")
+                if omitted:
+                    print(f"[SKIP] unhashed_skipped: {canonical} ({_scrub_host_text(omitted)})")
+                    continue
+                try:
+                    raw_hash, lf_hash, _size, lf_applicable = hash_source_dual(
+                        source, encoding=str(record.get("encoding", "auto"))
+                    )
+                except repo_publish.SourceDriftError:
+                    print(f"[STALE] modified_or_unsafe: {canonical}")
+                    failed = True
+                    continue
+                if raw_hash == record.get("source_sha256_raw"):
+                    print(f"[FRESH] raw: {canonical}")
+                elif record.get("lf_hash_applicable") is True and lf_applicable and lf_hash == record.get("source_sha256_lf"):
+                    print(f"[FRESH] lf_normalized: {canonical}; detected_eol={record.get('detected_eol', 'unknown')}")
+                else:
+                    print(f"[STALE] modified: {canonical}")
+                    failed = True
+        if failed:
+            print("[FAIL] Repository handoff verification found modified or missing content.")
+            return 1
+        mode_summary = "with per-pack manifests" if pack_manifests_included else "manifest-free packs via two-layer verification"
+        print(f"[OK] Repository handoff marker, manifest, owned artifacts, and split packs verified ({mode_summary}).")
+        return 0
+    except (repo_publish.PublishError, repo_ledger.LedgerError) as exc:
+        print(f"[ERROR] {_scrub_host_text(exc)}")
+        return getattr(exc, "exit_code", 2)
+    except (OSError, ValueError, TypeError, UnicodeError, RuntimeError) as exc:
+        print(f"[ERROR] Repository handoff verification failed safely: {_scrub_host_text(exc)}")
+        return 2
+
+

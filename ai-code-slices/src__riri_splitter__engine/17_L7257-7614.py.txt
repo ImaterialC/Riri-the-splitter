@@ -1,0 +1,358 @@
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="riri",
+        description="Riri Splitter: split large source files into structure-aware parts for AI-assisted development.",
+        epilog="Example: riri split .\\Project --max-lines 600 --max-bytes 65536 --max-tokens 9000",
+    )
+    parser.add_argument("--version", action="version", version=f"Riri Splitter {TOOL_VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("split", help="Split one source file or scan a directory; recursive scanning is enabled by default")
+    sp.add_argument("target", help="File or directory to process")
+    sp.add_argument("-o", "--output", help="Output folder (default: part beside the source)")
+    sp.add_argument("--max-lines", type=_positive_int, default=DEFAULT_MAX_LINES, help=f"Normal line target per part (default {DEFAULT_MAX_LINES}); Maximum budgets may keep complete structural spans up to +{SEMANTIC_LINE_OVERSHOOT_PERCENT}%% lines when byte/token limits fit; Exact parts stays strict")
+    sp.add_argument("--parts", dest="target_parts", type=_at_least_two, default=None, help="Create exactly this many parts per eligible source file; all budgets still apply")
+    sp.add_argument("--max-bytes", type=_positive_int, default=DEFAULT_MAX_BYTES, help=f"Maximum encoded bytes per part (default {DEFAULT_MAX_BYTES})")
+    sp.add_argument("--max-tokens", type=_positive_int, default=DEFAULT_MAX_TOKENS, help=f"Approximate token budget per part (default {DEFAULT_MAX_TOKENS}; heuristic only)")
+    sp.add_argument("--threshold-lines", type=_non_negative_int, default=DEFAULT_THRESHOLD_LINES)
+    sp.add_argument("--threshold-bytes", type=_non_negative_int, default=DEFAULT_THRESHOLD_BYTES)
+    sp.add_argument("--context-lines", type=_non_negative_int, default=DEFAULT_CONTEXT_LINES, help="Read-only neighboring source excerpt in each context sidecar")
+    sp.add_argument("--compact-output", action="store_true", help="Write ordered source parts and their 0_INDEX_<source>.md; omit V4 context sidecars and JSON manifest")
+    sp.add_argument("--no-subpart", action="store_true", help="Place per-source *_part folders directly under the output root instead of grouping multi-file scans under subpart/")
+    sp.add_argument("--create-gitignore", action="store_true", help="Create a .gitignore for generated *_part/ folders (and legacy *.parts/); never overwrite an existing file")
+    sp.add_argument("--repo-mode", action="store_true", default=False, help="Enable the fail-closed Repository Mode scope preflight")
+    sp.add_argument("--repo-handoff-dir", default=None, help="Repository-relative handoff directory (Repository Mode only)")
+    sp.add_argument("--include-untracked", action="store_true", default=False, help="Allow untracked inputs in Repository Mode")
+    sp.add_argument("--no-gitignore", action="store_true", default=False, help="Bypass source .gitignore rules in Repository Mode (requires --include-untracked)")
+    sp.add_argument("--no-pack-manifest", action="store_true", default=False, help="Omit per-pack 1_MANIFEST.json files in Full Integrity Repository Mode")
+    sp.add_argument("--full-integrity", action="store_true", default=False, help="Opt in to in-repo JSON integrity manifests (handoff-manifest.json, markers, optional per-pack 1_MANIFEST.json) in Repository Mode")
+    sp.add_argument("--no-root-pointer", action="store_true", default=False, help="Skip writing the root AI_CODE_SLICES.md pointer file in Repository Mode")
+    sp.add_argument("--map-hashes", action="store_true", default=False, help="Include informational 64-hex SHA-256 digests in MAP.md (display only)")
+    sp.add_argument("--on-collision", choices=("fail", "sibling"), default=None, help="Collision policy for unowned existing handoff/pointer paths in Repository Mode (default: fail)")
+    sp.add_argument("--use-repo-root", action="store_true", default=False, help="Explicitly promote a nested selection to the Git repository root")
+    sp.add_argument("--manual-repo-root", action="store_true", default=False, help="Explicitly allow a non-Git directory as the Repository Mode project root")
+    sp.add_argument("--confirm-broad-run", action="store_true", default=False, help="Confirm a Repository Mode run above the broad-run safety thresholds")
+    sp.add_argument("--recover-orphans", action="store_true", default=False, help="Recover recognized interrupted Repository Mode publication directories")
+    sp.add_argument(
+        "--inject-doc-banner",
+        choices=("off", "readme", "agents", "both"),
+        default=None,
+        help="Opt-in Repository Mode self-verifying banner injection into existing root README.md and/or AGENTS.md (default: off)",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Confirm opt-in --inject-doc-banner mutations in Repository Mode (does not bypass other safety gates)",
+    )
+    sp.add_argument("--max-file-mb", type=_non_negative_finite_float, default=DEFAULT_MAX_FILE_MB, help=f"Skip files larger than this many MiB before loading them (default {DEFAULT_MAX_FILE_MB}; 0 disables the guard)")
+    sp.add_argument("--encoding", default="auto", help="auto, utf-8, cp932, cp1252, etc. Auto only guesses BOM/UTF-8 safely")
+    sp.add_argument("--extensions", default=",".join(sorted(SUPPORTED_EXTENSIONS)), help="Comma-separated extensions for directory scans")
+    sp.add_argument("--all-extensions", action="store_true", help="Include every non-binary file regardless of its extension")
+    sp.add_argument("--no-recursive", action="store_true", help="Scan only the selected folder's top level; do not enter subfolders")
+    sp.add_argument("--ignore", action="append", help="Glob to ignore; may be repeated")
+    sp.add_argument("--include-sensitive", action="store_true", help="Allow files with sensitive filenames (output may duplicate secrets)")
+    sp.add_argument("--force", action="store_true", help="Refresh an existing tool-owned output directory; a backup is kept until new output is published")
+    existing_action = sp.add_mutually_exclusive_group()
+    existing_action.add_argument("--confirm-existing", action="store_true", help="Read-only preflight; return exit code 3 when existing Riri output folders need a GUI decision")
+    existing_action.add_argument("--purge-existing", action="store_true", help="Replace manifest-matched Riri outputs; old folders remain staged until every replacement succeeds")
+    existing_action.add_argument("--check-integrity", action="store_true", help="Check whether existing split parts reconstruct byte-for-byte to the selected source; do not split")
+    sp.add_argument("--dry-run", action="store_true", help="List candidates without writing output")
+    sp.set_defaults(func=cmd_split)
+
+    vp = sub.add_parser("verify", help="Verify part hashes and byte-exact reconstruction")
+    vp.add_argument("part_dir")
+    vp.add_argument("--check-stale", action="store_true", help="Also compare Repository Mode sources with the published hash snapshot")
+    vp.set_defaults(func=cmd_verify)
+
+    jp = sub.add_parser("join", help="Reconstruct original source from numbered part files")
+    jp.add_argument("part_dir")
+    jp.add_argument("-o", "--output", required=True)
+    jp.add_argument("--allow-modified", action="store_true", help="Allow intentionally edited part files to be joined")
+    jp.add_argument("--overwrite", action="store_true")
+    jp.set_defaults(func=cmd_join)
+
+    cp = sub.add_parser("clean", help="Remove only manifest-verified generated part directories")
+    cp.add_argument("output_root")
+    cp.add_argument("--yes", action="store_true", help="Do not prompt for confirmation")
+    cp.add_argument("--delete-modified", action="store_true", help="Also delete modified files/extras and preserved refresh backups in owned part directories")
+    delete_mode = cp.add_mutually_exclusive_group()
+    delete_mode.add_argument("--recycle-bin", action="store_true", help="Move eligible items to OS Recycle Bin/Trash; fail closed if unavailable")
+    delete_mode.add_argument("--permanent-delete", action="store_true", help="Explicitly request permanent deletion (the CLI default)")
+    cp.add_argument("--dry-run", action="store_true", help="Emit a structured CleanPlan without removing anything")
+    cp.add_argument("--output-base", default=None, help="Authorize removal of the direct-child Use subfolder only when it is 100%% Riri-owned")
+    cp.set_defaults(func=cmd_clean)
+    return parser
+
+
+def _browse_path(kind: str, initial_dir: Optional[Path] = None) -> Optional[Path]:
+    """Open a native Windows-friendly path picker; return None on cancel/unavailable."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        start = str(initial_dir) if initial_dir and initial_dir.exists() else str(Path.home())
+        if kind == "file":
+            chosen = filedialog.askopenfilename(
+                title="Choose source file", initialdir=start,
+                filetypes=[("Supported source and text files", "*.py *.pyi *.js *.ts *.tsx *.jsx *.go *.rs *.java *.cs *.cpp *.c *.h *.hpp *.php *.sql *.json *.yaml *.yml *.toml *.md *.txt *.html *.css *.sh *.ps1"), ("All files", "*.*")]
+            )
+        else:
+            chosen = filedialog.askdirectory(title="Choose folder", initialdir=start, mustexist=True)
+        root.destroy()
+        return Path(chosen).expanduser().absolute() if chosen else None
+    except Exception:
+        return None
+
+
+def _choose_source(preselected: Optional[Path]) -> Optional[Path]:
+    if preselected is not None:
+        print(f"[SOURCE] Drag-and-drop / supplied path: {preselected}")
+        answer = input("Press Enter to use it, or type B to browse/change path: ").strip().strip('"')
+        if not answer:
+            candidate = preselected.expanduser().absolute()
+        elif answer.lower() in {"b", "browse"}:
+            candidate = None
+        else:
+            candidate = Path(answer).expanduser().absolute()
+        if candidate is not None:
+            if candidate.exists():
+                return candidate
+            print(f"[ERROR] Path does not exist: {candidate}")
+            return None
+
+    while True:
+        print("\nChoose source:")
+        print("  [1] Browse a folder (scan recursively)")
+        print("  [2] Browse a single source file")
+        print("  [3] Enter source path manually")
+        print("  [Q] Quit")
+        choice = input("Source choice [1]: ").strip().lower() or "1"
+        if choice in {"q", "quit", "exit"}:
+            return None
+        if choice == "1":
+            candidate = _browse_path("folder")
+        elif choice == "2":
+            candidate = _browse_path("file")
+        elif choice == "3":
+            raw = input("Source file or folder path: ").strip().strip('"')
+            candidate = Path(raw).expanduser().absolute() if raw else None
+        else:
+            print("[WARN] Choose 1, 2, 3, or Q.")
+            continue
+        if candidate is None:
+            print("[INFO] Picker cancelled or unavailable. Try manual path entry.")
+            continue
+        if candidate.exists() and (candidate.is_file() or candidate.is_dir()):
+            return candidate
+        print(f"[ERROR] Source does not exist: {candidate}")
+
+
+def _choose_output(source: Path) -> Optional[Path]:
+    default = source.parent
+    while True:
+        print("\nChoose output parent folder:")
+        print("  Riri creates a separate *_part folder for each split source; original files are never changed.")
+        print(f"  Default: {default}")
+        raw = input("Output path [Enter = default, B = browse, Q = cancel]: ").strip().strip('"')
+        if raw.lower() in {"q", "quit", "cancel"}:
+            return None
+        if raw.lower() in {"b", "browse"}:
+            selected = _browse_path("folder", default)
+            if selected is None:
+                print("[INFO] Browse cancelled/unavailable.")
+                continue
+            output = selected
+        elif raw:
+            output = Path(raw).expanduser().absolute()
+        else:
+            output = default.absolute()
+        if output.exists() and not output.is_dir():
+            print("[ERROR] Output path exists but is not a directory.")
+            continue
+        return output
+
+
+def _ask_int(label: str, default: int, minimum: int = 1) -> int:
+    raw = input(f"{label} [{default}]: ").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        if value >= minimum:
+            return value
+    except ValueError:
+        pass
+    print(f"[WARN] Invalid value; using {default}.")
+    return default
+
+
+def interactive_wizard(preselected: Optional[Path] = None, pause_at_end: bool = False) -> int:
+    """Friendly interactive workflow for double-click and Explorer drag-and-drop."""
+    print("\n" + "=" * 72)
+    print(f"  RIRI SPLITTER {TOOL_VERSION} — INTERACTIVE WORKFLOW")
+    print("=" * 72)
+    print("  Source selection  |  Output selection  |  Split / Dry-run / Clean")
+    print("  Original source files are read-only; generated results go to output.")
+
+    source = _choose_source(preselected)
+    if source is None:
+        print("[CANCEL] No source selected.")
+        return 0
+    output = _choose_output(source)
+    if output is None:
+        print("[CANCEL] No output folder selected.")
+        return 0
+
+    while True:
+        print("\n" + "-" * 72)
+        print(f"SOURCE : {source}")
+        print(f"OUTPUT : {output}")
+        print("\nSelect action:")
+        print("  [1] Split source / scan folder")
+        print("  [2] Dry-run preview (no output files written)")
+        print("  [3] Clean generated split results in the selected output folder")
+        print("  [4] Change source and output")
+        print("  [Q] Exit")
+        action = input("Action [1]: ").strip().lower() or "1"
+        if action in {"q", "quit", "exit"}:
+            print("[EXIT] Nothing else to do.")
+            return 0
+        if action == "4":
+            source = _choose_source(None)
+            if source is None:
+                return 0
+            output = _choose_output(source)
+            if output is None:
+                return 0
+            continue
+        if action == "3":
+            parser = build_parser()
+            args = parser.parse_args(["clean", str(output)])
+            result = cmd_clean(args)
+            if result == 0:
+                again = input("Return to menu? [Y/n]: ").strip().lower()
+                if again in {"n", "no"}:
+                    return 0
+                continue
+            print("[CLEAN] Clean was not completed. Check the output folder and ownership marker.")
+            continue
+        if action not in {"1", "2"}:
+            print("[WARN] Choose 1, 2, 3, 4, or Q.")
+            continue
+
+        dry_run = action == "2"
+        print("\nSplit strategy:")
+        print("  [1] Maximum budget per part (recommended)")
+        print("  [2] Exact number of parts per eligible file (v2 workflow)")
+        strategy = input("Strategy [1]: ").strip() or "1"
+        target_parts = None
+        if strategy == "2":
+            target_parts = _ask_int("Exact number of parts", 4, 2)
+        elif strategy != "1":
+            print("[WARN] Unknown strategy; using maximum-budget mode.")
+        print("\nSplit budgets (all limits remain enforced):")
+        max_lines = _ask_int("Maximum lines per part", DEFAULT_MAX_LINES, 1)
+        max_bytes = _ask_int("Maximum bytes per part", DEFAULT_MAX_BYTES, 1)
+        max_tokens = _ask_int("Estimated tokens per part", DEFAULT_MAX_TOKENS, 1)
+        threshold_lines = _ask_int("Minimum lines before splitting", DEFAULT_THRESHOLD_LINES, 0)
+        threshold_bytes = _ask_int("Minimum bytes before splitting", DEFAULT_THRESHOLD_BYTES, 0)
+        context_lines = DEFAULT_CONTEXT_LINES
+        max_file_mb = DEFAULT_MAX_FILE_MB
+        force = False
+        advanced = input("Advanced options (force refresh / context size / file-size guard)? [y/N]: ").strip().lower()
+        if advanced in {"y", "yes"}:
+            context_lines = _ask_int("Context lines around each part", DEFAULT_CONTEXT_LINES, 0)
+            raw_mb = input(f"Maximum input file size in MiB [0 disables, default {DEFAULT_MAX_FILE_MB}]: ").strip()
+            if raw_mb:
+                try:
+                    max_file_mb = max(0.0, float(raw_mb))
+                except ValueError:
+                    print("[WARN] Invalid value; using default.")
+            force = input("Force refresh tool-owned output? [y/N]: ").strip().lower() in {"y", "yes"}
+
+        print("\n[REVIEW]")
+        print(f"  Source          : {source}")
+        print(f"  Output          : {output}")
+        print(f"  Action          : {'DRY RUN' if dry_run else 'SPLIT'}")
+        print(f"  Split strategy  : {'exactly ' + str(target_parts) + ' parts/file' if target_parts else 'maximum budgets'}")
+        print(f"  Part budgets    : {max_lines} lines / {max_bytes} bytes / ~{max_tokens} tokens")
+        print(f"  Split threshold : {threshold_lines} lines / {threshold_bytes} bytes")
+        if input("Proceed? [Y/n]: ").strip().lower() in {"n", "no"}:
+            print("[CANCEL] No changes made.")
+            continue
+
+        cmd = ["split", str(source), "--output", str(output),
+               "--max-lines", str(max_lines), "--max-bytes", str(max_bytes),
+               "--max-tokens", str(max_tokens), "--threshold-lines", str(threshold_lines),
+               "--threshold-bytes", str(threshold_bytes), "--context-lines", str(context_lines),
+               "--max-file-mb", str(max_file_mb)]
+        if target_parts is not None:
+            cmd.extend(["--parts", str(target_parts)])
+        if dry_run:
+            cmd.append("--dry-run")
+        if force:
+            cmd.append("--force")
+        parser = build_parser()
+        args = parser.parse_args(cmd)
+        args.extensions = {("." + x.strip().lstrip("." )).lower() for x in args.extensions.split(",") if x.strip()}
+        result = cmd_split(args)
+        print("\n[WORKFLOW COMPLETE]")
+        if result == 0:
+            print("[OK] Workflow finished without reported errors.")
+        else:
+            print(f"[WARN] Workflow returned exit code {result}.")
+        again = input("Return to menu? [Y/n]: ").strip().lower()
+        if again in {"n", "no"}:
+            return result
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    if sys.version_info < (3, 10):
+        print("[ERROR] Python 3.10 or newer is required.")
+        return 2
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args or raw_args == ["--interactive"]:
+        return interactive_wizard()
+
+    # Windows Explorer passes a dropped file/folder as the first positional
+    # argument. Recognize an existing path and open the same guided workflow,
+    # instead of making users type the `split` subcommand.
+    commands = {"split", "verify", "join", "clean"}
+    first = raw_args[0].strip('"') if raw_args else ""
+    if first and first not in commands and not first.startswith("-"):
+        candidate = Path(first).expanduser()
+        if candidate.exists():
+            result = interactive_wizard(candidate.resolve(), pause_at_end=True)
+            try:
+                input("\nPress Enter to close this window...")
+            except EOFError:
+                pass
+            return result
+
+    parser = build_parser()
+    args = parser.parse_args(raw_args)
+    if getattr(args, "command", None) == "split":
+        if args.max_lines < 1 or args.max_bytes < 1 or args.max_tokens < 1:
+            parser.error("--max-lines, --max-bytes, and --max-tokens must be positive")
+        if args.dry_run and (args.purge_existing or args.check_integrity):
+            parser.error("--dry-run cannot be combined with --purge-existing or --check-integrity")
+        if args.target_parts is not None and args.target_parts < 2:
+            parser.error("--parts must be at least 2")
+        if args.threshold_lines < 0 or args.threshold_bytes < 0 or args.context_lines < 0 or args.max_file_mb < 0:
+            parser.error("thresholds, context lines, and --max-file-mb cannot be negative")
+        args.extensions = {("." + x.strip().lstrip("." )).lower() for x in args.extensions.split(",") if x.strip()}
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n[INTERRUPTED] No source files were modified.")
+        raise SystemExit(130)

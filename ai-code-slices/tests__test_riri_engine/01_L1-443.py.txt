@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+from unittest import mock
+from unittest.mock import patch
+from pathlib import Path
+
+from riri_splitter import engine as riri_engine
+
+
+class EngineWorkflowTests(unittest.TestCase):
+    @staticmethod
+    def _source_index_file(part_dir: Path) -> Path:
+        candidates = sorted(part_dir.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else part_dir / "INDEX.md"
+
+    @staticmethod
+    def _project_index_file(root: Path) -> Path:
+        candidates = sorted(root.glob("0_INDEX_*.md"))
+        return candidates[0] if candidates else root / "INDEX.md"
+
+    @staticmethod
+    def _write_crlf(path: Path, content: str) -> None:
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        path.write_bytes(normalized.replace("\n", "\r\n").encode("utf-8"))
+
+    def test_txt_analysis_materializes_physical_lines_only_once(self) -> None:
+        text = "paragraph\n\n" * 250 + "final paragraph\n"
+        with patch.object(
+            riri_engine, "physical_lines", wraps=riri_engine.physical_lines
+        ) as line_builder:
+            analysis = riri_engine.analyse_source(text, Path("notes.txt"))
+        self.assertIsNotNone(analysis)
+        self.assertEqual(line_builder.call_count, 1)
+
+    def test_giant_single_line_atomization_bounds_token_probe_slices(self) -> None:
+        text = "x" * 5000
+        original_token_counter = riri_engine.rough_tokens
+        probed_lengths: list[int] = []
+
+        def tracked_token_counter(value: str) -> int:
+            probed_lengths.append(len(value))
+            return original_token_counter(value)
+
+        with patch.object(riri_engine, "rough_tokens", side_effect=tracked_token_counter):
+            atoms = riri_engine.make_atoms(
+                text, "utf-8", b"", max_bytes=128, max_tokens=9000,
+            )
+
+        self.assertTrue(probed_lengths)
+        self.assertLessEqual(max(probed_lengths), 128)
+        self.assertEqual(b"".join(atom.data for atom in atoms), text.encode("utf-8"))
+
+    def test_max_budget_partition_stops_at_safe_transition_limit(self) -> None:
+        source_text = "value_1 = 1\nvalue_2 = 2\nvalue_3 = 3\n"
+        analysis = riri_engine.analyse_source(source_text, Path("sample.py"))
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 4096, 9000)
+        with patch.object(riri_engine, "MAX_BUDGET_DP_TRANSITIONS", 1):
+            with self.assertRaisesRegex(RuntimeError, "safe work limit"):
+                riri_engine.make_partition(
+                    atoms, analysis, max_lines=1, max_bytes=4096, max_tokens=9000,
+                )
+
+    def test_single_over_budget_atom_is_a_lossless_diagnostic_part(self) -> None:
+        text = "def large_unit():\n    return 'payload'\n"
+        data = text.encode("utf-8")
+        token_count = riri_engine.rough_tokens(text)
+        analysis = riri_engine.analyse_python(text)
+        for reason, limits in (
+            ("bytes", (10, len(data) - 1, 100)),
+            ("tokens", (10, len(data) + 1, token_count - 1)),
+            ("lines", (1, len(data) + 1, token_count + 1)),
+        ):
+            with self.subTest(reason=reason):
+                atom = riri_engine.Atom(
+                    text, data, 1, 2, 1, 1, 0, len(data), token_count,
+                )
+                diagnostics: list[str] = []
+                ranges = riri_engine.make_partition(
+                    [atom], analysis, *limits, progress=diagnostics.append,
+                )
+                self.assertEqual([(start, end) for start, end, _before, _after in ranges], [(0, 1)])
+                self.assertEqual(b"".join(atom.data for atom in [atom]), data)
+                self.assertEqual(ranges[0][2:], ("over_budget_single_atom", "over_budget_single_atom"))
+                self.assertTrue(any("indivisible atom(s) exceed" in item for item in diagnostics))
+
+    def test_split_round_trips_single_unicode_atom_above_byte_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "symbol.txt"
+            output = base / "generated"
+            source_bytes = "😀".encode("utf-8")
+            source.write_bytes(source_bytes)
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "1", "--max-bytes", "1", "--max-tokens", "100",
+                    "--threshold-lines", "0", "--threshold-bytes", "0", "--compact-output",
+                ])
+
+            self.assertEqual(code, 0, log.getvalue())
+            part_dir = output / "symbol_part"
+            source_parts = sorted(part_dir.glob("P*.txt"))
+            self.assertEqual(len(source_parts), 1)
+            self.assertEqual(source_parts[0].read_bytes(), source_bytes)
+            self.assertIn("indivisible source atom above a configured part budget", log.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+    def test_twelve_thousand_atom_partition_is_bounded_and_lossless(self) -> None:
+        count = 12_000
+        atoms = [
+            riri_engine.Atom(
+                "x\n", b"x\n", index + 1, index + 1, 1, 2,
+                index * 2, (index + 1) * 2, 1,
+            )
+            for index in range(count)
+        ]
+        analysis = riri_engine.Analysis("text", "ok", "", {}, [], [], [], [], [])
+        started = time.perf_counter()
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=40, max_bytes=512, max_tokens=256,
+        )
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 5.0, f"bounded 12k-atom partition took {elapsed:.2f}s")
+        self.assertGreater(len(ranges), 1)
+        self.assertEqual(ranges[0][0], 0)
+        self.assertEqual(ranges[-1][1], count)
+        self.assertTrue(all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])))
+        self.assertEqual(
+            b"".join(atom.data for start, end, _before, _after in ranges for atom in atoms[start:end]),
+            b"x\n" * count,
+        )
+
+    def test_scan_skips_casefolded_default_ignored_directory_names(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Node_Modules").mkdir()
+            (root / "__PYCACHE__").mkdir()
+            (root / "src").mkdir()
+            (root / "Node_Modules" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "__PYCACHE__" / "ignored.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "src" / "kept.py").write_text("x = 3\n", encoding="utf-8")
+
+            files, _report = riri_engine.scan_source_files(
+                root, None, extensions={".py"}, filter_extensions=True,
+            )
+            self.assertEqual({path.relative_to(root).as_posix() for path in files}, {"src/kept.py"})
+
+    def test_writable_rmtree_uses_version_compatible_callback_without_deprecation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "tree"
+            target.mkdir()
+            (target / "file.txt").write_text("remove", encoding="utf-8")
+            original_rmtree = shutil.rmtree
+            calls: list[dict[str, object]] = []
+
+            def capture_rmtree(path, **kwargs):
+                calls.append(kwargs)
+                return original_rmtree(path, **kwargs)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                with mock.patch.object(riri_engine.shutil, "rmtree", side_effect=capture_rmtree):
+                    riri_engine._rmtree_writable(target)
+
+            self.assertFalse(target.exists())
+            callback_name = "onexc" if sys.version_info >= (3, 12) else "onerror"
+            self.assertIn(callback_name, calls[0])
+            self.assertFalse([item for item in caught if issubclass(item.category, DeprecationWarning)])
+
+    def test_collect_targets_reports_incremental_scan_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            (source / "top.py").write_text("value = 1\n", encoding="utf-8")
+            (nested / "child.py").write_text("value = 2\n", encoding="utf-8")
+            args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--extensions", ".py",
+            ])
+            args.extensions = {".py"}
+            messages: list[str] = []
+            files, input_root = riri_engine.collect_targets(
+                source, base / "output", args, progress=messages.append,
+            )
+            self.assertEqual(
+                {path.relative_to(source).as_posix() for path in files},
+                {"top.py", "nested/child.py"},
+            )
+            self.assertEqual(input_root, source)
+            self.assertTrue(any("Visited 1 directories" in item for item in messages))
+            self.assertTrue(any("Complete:" in item for item in messages))
+
+    def test_split_help_formats_literal_semantic_overshoot_percent(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as raised:
+                riri_engine.build_parser().parse_args(["split", "--help"])
+
+        self.assertEqual(raised.exception.code, 0)
+        rendered_help = " ".join(output.getvalue().split())
+        self.assertIn(
+            f"+{riri_engine.SEMANTIC_LINE_OVERSHOOT_PERCENT}% lines",
+            rendered_help,
+        )
+
+    def test_max_budget_keeps_complete_structural_function_within_ten_percent(self) -> None:
+        large_function_lines = 632
+        trailing_function_lines = 60
+        source_text = (
+            "def on_replace_all():\n"
+            + "    value = 1\n" * (large_function_lines - 1)
+            + "def trailing_work():\n"
+            + "    value = 2\n" * (trailing_function_lines - 1)
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=9000,
+        )
+        projected = [
+            (atoms[start].line_start, atoms[end - 1].line_end)
+            for start, end, _before, _after in ranges
+        ]
+        self.assertIn((1, large_function_lines), projected)
+        self.assertTrue(all(end - start + 1 <= 660 for start, end in projected))
+
+    def test_exact_parts_keep_the_configured_line_limit_strict(self) -> None:
+        source_text = (
+            "def on_replace_all():\n"
+            + "    value = 1\n" * 631
+            + "def trailing_work():\n"
+            + "    value = 2\n" * 59
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 9000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=9000,
+            target_parts=2,
+        )
+        line_counts = [
+            atoms[end - 1].line_end - atoms[start].line_start + 1
+            for start, end, _before, _after in ranges
+        ]
+        self.assertEqual(len(ranges), 2)
+        self.assertTrue(all(count <= 600 for count in line_counts))
+
+    def test_semantic_line_tolerance_never_relaxes_token_budget(self) -> None:
+        source_text = (
+            "def on_replace_all():\n"
+            + "    value = 12345678901234567890\n" * 631
+            + "def trailing_work():\n"
+            + "    value = 2\n" * 59
+        )
+        analysis = riri_engine.analyse_python(source_text)
+        atoms = riri_engine.make_atoms(source_text, "utf-8", b"", 64 * 1024, 1000)
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=600, max_bytes=64 * 1024, max_tokens=1000,
+        )
+        self.assertGreater(len(ranges), 1)
+        for start, end, _before, _after in ranges:
+            self.assertLessEqual(sum(atom.token_estimate for atom in atoms[start:end]), 1000)
+
+    def test_count_aware_part_filename_width(self) -> None:
+        source = Path("module.py")
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 9, 1, 60),
+            "P1L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 10, 10, 541, 600),
+            "P10L541-600_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 10, 1, 60),
+            "P01L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 100, 100, 5941, 6000),
+            "P100L5941-6000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 100, 1, 60),
+            "P001L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1000, 1000, 59941, 60000),
+            "P1000L59941-60000_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_source_filename(source, 1, 1000, 1, 60),
+            "P0001L1-60_module.py",
+        )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_misora.py"),
+            "P01L1-397_misora.md",
+        )
+        self.assertEqual(
+            riri_engine._part_context_filename("P01L1-397_notes.md"),
+            "P01L1-397_notes.md.context.md",
+        )
+
+    def test_large_default_budget_partition_uses_bounded_candidate_planner(self) -> None:
+        line_count = 26_543
+        source_text = "value = 1\n" * line_count
+        lines = riri_engine.physical_lines(source_text)
+        atoms = riri_engine.make_atoms(
+            source_text, "utf-8", b"", max_bytes=64 * 1024, max_tokens=20_000,
+            lines=lines,
+        )
+        analysis = riri_engine.analyse_source(source_text, Path("large.txt"))
+        progress: list[str] = []
+
+        ranges = riri_engine.make_partition(
+            atoms, analysis, max_lines=1_400, max_bytes=64 * 1024,
+            max_tokens=20_000, progress=progress.append,
+        )
+
+        self.assertGreater(len(ranges), 1)
+        self.assertTrue(any("Large-source planner enabled" in item for item in progress))
+        completion = next(item for item in progress if "bounded planner complete" in item)
+        transitions = int(completion.split(": ", 1)[1].split(" ", 1)[0].replace(",", ""))
+        self.assertLessEqual(
+            transitions,
+            line_count * riri_engine.MAX_BUDGET_DP_CANDIDATES_PER_END,
+        )
+        reconstructed = b"".join(
+            b"".join(atom.data for atom in atoms[start:end])
+            for start, end, _before, _after in ranges
+        )
+        self.assertEqual(reconstructed, source_text.encode("utf-8"))
+        for start, end, _before, _after in ranges:
+            part_atoms = atoms[start:end]
+            self.assertLessEqual(
+                part_atoms[-1].line_end - part_atoms[0].line_start + 1,
+                1_400 + (1_400 * riri_engine.SEMANTIC_LINE_OVERSHOOT_PERCENT // 100),
+            )
+            self.assertLessEqual(sum(len(atom.data) for atom in part_atoms), 64 * 1024)
+            self.assertLessEqual(sum(atom.token_estimate for atom in part_atoms), 20_000)
+
+    def test_split_preserves_foreign_existing_part_folder_and_uses_free_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "module.py"
+            output = base / "generated"
+            output.mkdir()
+            foreign = output / "module_part"
+            foreign.mkdir()
+            sentinel = foreign / "notes.txt"
+            sentinel.write_text("user-owned content", encoding="utf-8")
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+
+            code = riri_engine.main([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ])
+
+            self.assertEqual(code, 0)
+            generated = output / "module_2_part"
+            self.assertTrue(generated.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "user-owned content")
+            self.assertEqual(list(foreign.iterdir()), [sentinel])
+            self.assertTrue(self._source_index_file(generated).is_file())
+            self.assertEqual(riri_engine.main(["verify", str(generated)]), 0)
+
+    def test_split_creates_canonical_output_after_previous_folder_was_renamed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "misora.py"
+            output = base / "Misora-Reference"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(24)),
+                encoding="utf-8",
+            )
+            args = [
+                "split", str(source), "--output", str(output),
+                "--max-lines", "6", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--compact-output",
+            ]
+            self.assertEqual(riri_engine.main(args), 0)
+            canonical_folder = output / "misora_part"
+            renamed_folder = output / "misora_part2"
+            canonical_folder.rename(renamed_folder)
+
+            integrity_log = io.StringIO()
+            with contextlib.redirect_stdout(integrity_log):
+                self.assertEqual(riri_engine.main(args + ["--check-integrity"]), 0)
+            self.assertIn("PASS: misora.py", integrity_log.getvalue())
+            self.assertIn(renamed_folder.name, integrity_log.getvalue())
+
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 0)
+
+            self.assertTrue(renamed_folder.is_dir())
+            self.assertTrue(canonical_folder.is_dir())
+            self.assertIn("[PRESERVED]", log.getvalue())
+            self.assertIn(str(renamed_folder), log.getvalue())
+            self.assertNotIn("[CONFIRM]", log.getvalue())
+            self.assertEqual(riri_engine.main(["verify", str(canonical_folder)]), 0)
+
+            confirm_log = io.StringIO()
+            with contextlib.redirect_stdout(confirm_log):
+                self.assertEqual(riri_engine.main(args + ["--confirm-existing"]), 3)
+            confirmation_marker = "[CONFIRM] Existing Riri output: "
+            confirmation_line = next(
+                line for line in confirm_log.getvalue().splitlines()
+                if confirmation_marker in line
+            )
+            confirmation = json.loads(confirmation_line.split(confirmation_marker, 1)[1])
+            self.assertEqual(
+                [Path(item).name for item in confirmation["paths"]],
+                [canonical_folder.name],
+            )
+
+            purge_log = io.StringIO()
+            with contextlib.redirect_stdout(purge_log):
+                self.assertEqual(riri_engine.main(args + ["--purge-existing"]), 0)
+            self.assertTrue(renamed_folder.is_dir())
+            self.assertTrue(canonical_folder.is_dir())
+

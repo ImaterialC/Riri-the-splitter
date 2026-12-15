@@ -1,0 +1,509 @@
+def _render_context(part: Part, analysis: Analysis, symbols: list[Symbol], imports: list[str],
+                    atoms: list[Atom], context_lines: int, source_lines: list[str],
+                    source_rel: str, source_sha: str) -> str:
+    """Render a concise part note; shared hints live in the source-level AI guide."""
+    declaration_kinds = {"class", "function", "async_function"}
+    related = [
+        symbol for symbol in _symbols_for_part(symbols, part.start_line, part.end_line)
+        if symbol.kind in declaration_kinds
+    ]
+    lines = [
+        f"# Part context — {source_rel}", "",
+        f"- Source SHA-256: `{source_sha}`",
+        f"- Part: `{part.number}` — lines `{part.start_line}:{part.start_col}` to `{part.end_line}:{part.end_col}`",
+        f"- Parser: `{analysis.parser}`; source status: `{analysis.parse_status}`",
+        f"- Boundary: `{part.cut_before}` → `{part.cut_after}`",
+        f"- Standalone syntax: `{part.standalone_syntax}`",
+        f"- Approx. tokens: `{part.est_tokens}` (heuristic only)",
+        "", "## Enclosing scope",
+    ]
+    lines.extend([f"- `{scope}`" for scope in part.enclosing_scopes] or ["- Top-level / no known enclosing scope"])
+    lines.extend(["", "## Declarations overlapping this part"])
+    if related:
+        for symbol in related:
+            signature = " ".join(symbol.signature.split())
+            if len(signature) > 220:
+                signature = signature[:217] + "..."
+            lines.append(f"- **{symbol.qualified_name}** ({symbol.kind}, L{symbol.start_line}–L{symbol.end_line})")
+            if signature:
+                lines.append(f"  - Signature: `{signature}`")
+            if symbol.calls:
+                values = symbol.calls[:12]
+                suffix = f" (+{len(symbol.calls) - len(values)} more)" if len(symbol.calls) > len(values) else ""
+                lines.append("  - Calls: " + ", ".join(f"`{value}`" for value in values) + suffix)
+            if symbol.called_by:
+                values = symbol.called_by[:12]
+                suffix = f" (+{len(symbol.called_by) - len(values)} more)" if len(symbol.called_by) > len(values) else ""
+                lines.append("  - Called by: " + ", ".join(f"`{value}`" for value in values) + suffix)
+    else:
+        lines.append("- No declaration starts in this fragment; use the enclosing scope and source-index symbol map.")
+    declarations = [symbol for symbol in symbols if symbol.kind in declaration_kinds]
+    before = [symbol for symbol in declarations if symbol.end_line < part.start_line]
+    after = [symbol for symbol in declarations if symbol.start_line > part.end_line]
+    lines.extend([
+        "", "## Nearby declarations",
+        "- Previous: " + (f"`{before[-1].qualified_name}` (L{before[-1].start_line}–L{before[-1].end_line})" if before else "none"),
+        "- Next: " + (f"`{after[0].qualified_name}` (L{after[0].start_line}–L{after[0].end_line})" if after else "none"),
+        "",
+        "Imports and constructor attributes are listed once in the source-level AI guide. "
+        "Do not load every context note or the machine-oriented manifest for routine navigation.",
+    ])
+    if context_lines > 0:
+        prev_start = max(1, part.start_line - context_lines)
+        prev_end = max(0, part.start_line - 1)
+        next_start = min(len(source_lines) + 1, part.end_line + 1)
+        next_end = min(len(source_lines), part.end_line + context_lines)
+        if prev_end >= prev_start:
+            lines.extend(["", f"### Before — source lines {prev_start}–{prev_end}", "```text"])
+            lines.extend(line.rstrip("\r\n") for line in source_lines[prev_start - 1:prev_end])
+            lines.append("```")
+        if next_end >= next_start:
+            lines.extend(["", f"### After — source lines {next_start}–{next_end}", "```text"])
+            lines.extend(line.rstrip("\r\n") for line in source_lines[next_start - 1:next_end])
+            lines.append("```")
+        # A single physical line can be split by byte limits. Include bounded
+        # character context for that case, where line overlap cannot help.
+        char_window = max(160, context_lines * 16)
+        if 1 <= part.start_line <= len(source_lines) and part.start_col > 1:
+            original = source_lines[part.start_line - 1].rstrip("\r\n")
+            prefix = original[max(0, part.start_col - 1 - char_window):part.start_col - 1]
+            if prefix:
+                lines.extend(["", f"### Same-line prefix — L{part.start_line}", "```text", prefix, "```"])
+        if 1 <= part.end_line <= len(source_lines):
+            original = source_lines[part.end_line - 1].rstrip("\r\n")
+            offset = max(0, part.end_col - 1)
+            suffix = original[offset:offset + char_window]
+            if suffix:
+                lines.extend(["", f"### Same-line suffix — L{part.end_line}", "```text", suffix, "```"])
+    if analysis.warnings:
+        lines.extend(["", "## Parser and safety warnings"])
+        lines.extend([f"- {warning}" for warning in analysis.warnings])
+    lines.extend([
+        "", "## Editing rule",
+        "This is a source fragment, not necessarily a standalone Python module. "
+        "Edit only the numbered source part; context excerpts are read-only. Use Verify/Join to validate reconstruction.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+
+def _read_text_limited(path: Path, max_bytes: int = MAX_MANIFEST_BYTES) -> str:
+    """Read bounded UTF-8 metadata without trusting a prior stat() result."""
+    with path.open("rb") as handle:
+        payload = handle.read(max_bytes + 1)
+    if len(payload) > max_bytes:
+        raise RuntimeError(f"{path.name} exceeds the {max_bytes // (1024 * 1024)} MiB safety limit.")
+    # Generated metadata and Markdown may use platform-specific line endings.
+    # Treat CRLF and CR as universal newlines so legacy packs verify cross-platform.
+    return payload.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _load_json(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        obj = json.loads(_read_text_limited(path))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        return None
+
+
+def _is_root_owned(root: Path) -> bool:
+    marker = _load_json(root / ROOT_MARKER)
+    return bool(
+        marker
+        and marker.get("tool_id") == TOOL_ID
+        and type(marker.get("marker_version")) is int
+        and marker.get("marker_version") in {1, 2}
+    )
+
+
+
+def _record_owned_root_artifact(root: Path, artifact_path: Path) -> None:
+    """Persist raw-byte ownership for one exact file created by Riri at output root."""
+    if artifact_path.parent != root or artifact_path.is_symlink() or _is_junction(artifact_path):
+        return
+    try:
+        info = os.lstat(artifact_path)
+        if repo_publish._is_reparse(artifact_path, info) or not stat.S_ISREG(info.st_mode):
+            return
+        digest = sha256_file(artifact_path)
+    except OSError:
+        return
+    marker_path = root / ROOT_MARKER
+    marker = _load_json(marker_path)
+    if (
+        not marker
+        or marker.get("tool_id") != TOOL_ID
+        or type(marker.get("marker_version")) is not int
+        or marker.get("marker_version") not in {1, 2}
+    ):
+        return
+    owned = marker.get("owned_root_artifacts")
+    if not isinstance(owned, dict):
+        owned = {}
+    owned[artifact_path.name] = {"sha256": digest, "byte_size": info.st_size}
+    marker["marker_version"] = 2
+    marker["owned_root_artifacts"] = owned
+    _atomic_write(marker_path, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
+
+
+def _write_optional_gitignore(root: Path) -> None:
+    """Create a small optional Git ignore rule without overwriting user policy."""
+    path = root / ".gitignore"
+    content = (
+        "# Generated by Riri Splitter. Optional Git ignore policy.\n"
+        "*_part/\n"
+        "# Legacy Riri output folders\n"
+        "*.parts/\n"
+    )
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        _record_owned_root_artifact(root, path)
+        _emit(f"Created optional ignore rules: {path}", "OUTPUT")
+    except FileExistsError:
+        _emit(f"Existing .gitignore preserved (not overwritten): {path}", "OUTPUT")
+    except OSError as exc:
+        _emit(f"Could not create optional .gitignore: {path} ({exc})", "WARN")
+
+
+def _ensure_output_root(root: Path) -> None:
+    """Prepare the exact output directory selected by the user.
+
+    Existing files are allowed and are never claimed as Riri output. Riri
+    writes only into source-specific *_part directories; those destinations
+    must be new or verifiably Riri-owned. Clean likewise removes only verified
+    Riri-owned part directories. A conflicting ownership-marker filename is
+    never overwritten.
+    """
+    # Reject links in every existing component, not only the final directory.
+    _assert_no_reparse_points_in_path(root, "output root")
+    # Keep the lexical path so a selected symlink/junction is not silently followed.
+    if root.is_symlink() or _is_junction(root):
+        raise RuntimeError(f"Refusing a symbolic-link/junction output root: {root}")
+    if root.exists() and not root.is_dir():
+        raise RuntimeError(f"Output path exists and is not a directory: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    marker_path = root / ROOT_MARKER
+    if marker_path.exists() and not _is_root_owned(root):
+        raise RuntimeError(f"Refusing to overwrite an unrecognized output ownership marker: {marker_path}")
+    if not _is_root_owned(root):
+        marker = {
+            "tool_id": TOOL_ID,
+            "marker_version": 2,
+            "tool_version": TOOL_VERSION,
+            "created_at": utc_now(),
+            "owned_root_artifacts": {},
+        }
+        _atomic_write(marker_path, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
+
+
+def _rmtree_writable(path: Path) -> None:
+    if sys.version_info >= (3, 12):
+        def repair_and_retry(func, name, exc):
+            try:
+                os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+                func(name)
+            except OSError:
+                raise exc
+
+        shutil.rmtree(path, onexc=repair_and_retry)
+    else:
+        def repair_and_retry(func, name, exc_info):
+            try:
+                os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+                func(name)
+            except OSError:
+                raise exc_info[1]
+
+        shutil.rmtree(path, onerror=repair_and_retry)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_new(path: Path, data: bytes) -> None:
+    """Create a new file without replacing an existing user file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _owned_part_dir(path: Path) -> bool:
+    if not path.is_dir() or path.is_symlink() or _is_junction(path):
+        return False
+    try:
+        manifest = load_part_manifest(path)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return bool(manifest and manifest.get("tool_id") == TOOL_ID and manifest.get("manifest_version") == 1)
+
+
+def _part_index_filename(part_dir: Path, manifest: dict[str, Any]) -> str:
+    """Resolve a new or legacy index file without trusting a path from metadata."""
+    declared = manifest.get("index_filename")
+    if isinstance(declared, str) and declared and Path(declared).name == declared:
+        if (part_dir / declared).is_file():
+            return declared
+    for candidate in (INDEX_MD, LEGACY_INDEX_MD):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return INDEX_MD
+
+
+def _part_manifest_filename(part_dir: Path) -> str:
+    for candidate in (SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return SOURCE_MANIFEST
+
+
+def _part_readme_filename(part_dir: Path) -> str:
+    for candidate in (README_AI, LEGACY_README_AI):
+        if (part_dir / candidate).is_file():
+            return candidate
+    return README_AI
+
+
+def _expected_part_artifacts(part_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """Enumerate every generated artifact owned by this pack for its explicit format."""
+    index_format = manifest.get("index_format")
+    extended = manifest.get("extended_output", True) is True
+    index_filename = _safe_manifest_filename(_part_index_filename(part_dir, manifest))
+    manifest_filename: str | None = None
+    catalog_filename: str | None = None
+    readme_filename: str | None = None
+    compact_filename: str | None = None
+    expected = {index_filename}
+
+    if manifest.get("layout_version") in {3, 4}:
+        catalog_filename = None
+        manifest_filename = SOURCE_MANIFEST
+        expected.add(manifest_filename)
+    elif manifest.get("layout_version") == 2:
+        catalog_filename = "s.md"
+        manifest_filename = SOURCE_MANIFEST
+        expected.update({manifest_filename, catalog_filename})
+    elif index_format == 3:
+        manifest_filename = SOURCE_MANIFEST
+        catalog_filename = SYMBOL_CATALOG
+        expected.update({manifest_filename, catalog_filename})
+        if extended:
+            readme_filename = README_AI
+            expected.add(readme_filename)
+    elif index_format == 2:
+        if extended:
+            manifest_filename = _part_manifest_filename(part_dir)
+            readme_filename = _part_readme_filename(part_dir)
+            expected.update({manifest_filename, readme_filename})
+        else:
+            for candidate in (SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST):
+                candidate_path = part_dir / candidate
+                if candidate_path.is_file() or candidate_path.is_symlink() or _is_junction(candidate_path):
+                    manifest_filename = candidate
+                    expected.add(candidate)
+                    break
+            compact_path = part_dir / COMPACT_METADATA
+            if compact_path.exists() or compact_path.is_symlink() or _is_junction(compact_path):
+                compact_filename = COMPACT_METADATA
+                expected.add(compact_filename)
+    else:
+        if not manifest.get("_legacy_embedded_metadata"):
+            manifest_filename = _part_manifest_filename(part_dir)
+            expected.add(manifest_filename)
+        if extended:
+            readme_filename = _part_readme_filename(part_dir)
+            expected.add(readme_filename)
+        else:
+            compact_path = part_dir / COMPACT_METADATA
+            if compact_path.exists() or compact_path.is_symlink() or _is_junction(compact_path):
+                compact_filename = COMPACT_METADATA
+                expected.add(compact_filename)
+
+    part_filenames: list[str] = []
+    context_filenames: list[str] = []
+    for item in manifest.get("parts", []):
+        filename = _safe_manifest_filename(item.get("filename"))
+        part_filenames.append(filename)
+        expected.add(filename)
+        if extended:
+            context_name = _safe_manifest_filename(item.get("context_filename"))
+            context_filenames.append(context_name)
+            expected.add(context_name)
+
+    return {
+        "index_format": index_format,
+        "layout_version": manifest.get("layout_version"),
+        "extended_output": extended,
+        "index_filename": index_filename,
+        "manifest_filename": manifest_filename,
+        "catalog_filename": catalog_filename,
+        "readme_filename": readme_filename,
+        "compact_filename": compact_filename,
+        "part_filenames": part_filenames,
+        "context_filenames": context_filenames,
+        "expected_files": expected,
+    }
+
+
+def _safe_generated_file(path: Path) -> bool:
+    """Check a generated file without following a link or junction."""
+    try:
+        return not path.is_symlink() and not _is_junction(path) and path.is_file()
+    except OSError:
+        return False
+
+
+def _read_generated_text(part_dir: Path, filename: str, purpose: str) -> str:
+    name = _safe_manifest_filename(filename)
+    path = part_dir / name
+    if path.is_symlink() or _is_junction(path) or not path.is_file():
+        raise RuntimeError(f"Missing or unsafe {purpose}: {name}")
+    return _read_text_limited(path)
+
+
+def _owned_directory_has_manual_changes(dest: Path) -> tuple[bool, list[str]]:
+    if _contains_reparse_point(dest):
+        return True, ["contains a symbolic link or junction"]
+    try:
+        manifest = load_part_manifest(dest)
+        artifacts = _expected_part_artifacts(dest, manifest)
+    except (OSError, ValueError, RuntimeError):
+        return True, ["missing or invalid ownership metadata or required artifacts"]
+
+    changed: list[str] = []
+    for item in manifest.get("parts", []):
+        try:
+            fname = _safe_manifest_filename(item.get("filename"))
+            fp = dest / fname
+            if not _safe_generated_file(fp) or sha256_file(fp) != item.get("sha256"):
+                changed.append(fname)
+            if artifacts["extended_output"]:
+                cname = _safe_manifest_filename(item.get("context_filename"))
+                cp = dest / cname
+                if not _safe_generated_file(cp) or sha256_file(cp) != item.get("context_sha256"):
+                    changed.append(cname)
+        except (RuntimeError, OSError):
+            return True, ["unsafe manifest path or unreadable generated file"]
+
+    try:
+        index_name = artifacts["index_filename"]
+        if manifest.get("layout_version") == 4:
+            expected_index_text = render_v2_2_source_index(manifest)
+            expected_catalog_text = ""
+        elif manifest.get("layout_version") == 3:
+            expected_index_text = render_v2_1_source_index(manifest)
+            expected_catalog_text = ""
+        elif manifest.get("layout_version") == 2:
+            expected_index_text = render_v2_source_index(manifest)
+            expected_catalog_text = render_v2_symbol_catalog(manifest)
+        else:
+            expected_index_text = (
+                render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest)
+            )
+            expected_catalog_text = render_symbol_catalog(manifest)
+        if _read_generated_text(dest, index_name, "source index") != expected_index_text:
+            changed.append(index_name)
+        catalog_name = artifacts["catalog_filename"]
+        if catalog_name:
+            if _read_generated_text(dest, catalog_name, "symbol catalog") != expected_catalog_text:
+                changed.append(catalog_name)
+        manifest_name = artifacts["manifest_filename"]
+        if manifest_name and not _safe_generated_file(dest / manifest_name):
+            changed.append(manifest_name)
+        readme_name = artifacts["readme_filename"]
+        if readme_name and _read_generated_text(dest, readme_name, "AI guide") != render_ai_readme(manifest):
+            changed.append(readme_name)
+        compact_name = artifacts["compact_filename"]
+        if compact_name and _read_generated_text(dest, compact_name, "compact integrity metadata") != _serialize_compact_metadata(manifest):
+            changed.append(compact_name)
+    except (OSError, UnicodeError, RuntimeError):
+        changed.append("generated-index-catalog-or-manifest-missing")
+
+    try:
+        actual = {p.name for p in dest.iterdir()}
+    except OSError:
+        return True, ["could not enumerate generated directory"]
+    expected = artifacts["expected_files"]
+    changed.extend(f"extra:{name}" for name in sorted(actual - expected))
+    changed.extend(f"missing:{name}" for name in sorted(expected - actual))
+    return bool(changed), changed
+
+def _replace_owned_directory(stage: Path, dest: Path, force: bool) -> None:
+    backup: Optional[Path] = None
+    if dest.exists():
+        if not dest.is_dir() or not _owned_part_dir(dest):
+            raise RuntimeError(f"Refusing to replace directory not verifiably owned by this tool: {dest}")
+        if not force:
+            raise RuntimeError(f"Output already exists: {dest}. Use --force to refresh an owned output directory.")
+        backup = dest.with_name(dest.name + f".backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
+        os.replace(dest, backup)
+    try:
+        os.replace(stage, dest)
+    except Exception:
+        if backup and backup.exists() and not dest.exists():
+            os.replace(backup, dest)
+        raise
+    if backup:
+        changed, details = _owned_directory_has_manual_changes(backup)
+        if changed:
+            _emit(f"Previous output had manual edits/extra files and was preserved: {backup}", "BACKUP")
+            for detail in details[:10]:
+                _emit(detail, "BACKUP")
+        else:
+            try:
+                _rmtree_writable(backup)
+            except OSError as exc:
+                _emit(f"New output is ready, but owned backup could not be removed: {backup} ({exc})", "WARN")
+
+
+def _source_part_dir_name(
+    source: Path,
+    disambiguate: bool = False,
+    sequence: int = 1,
+) -> str:
+    """Return a readable, extension-free directory name for one source file."""
+    stem = source.stem.replace(".", "_").strip("._") or "source"
+    if disambiguate:
+        extension = _safe_filename(source.suffix.lstrip(".").replace(".", "_") or "noext", 16)
+        identity = sha256_bytes(source.name.encode("utf-8"))[:12]
+        suffix = f"_{extension}_{identity}"
+        stem = f"{_safe_filename(stem, max(1, 88 - len(suffix)))}{suffix}"
+    else:
+        stem = _safe_filename(stem, 88)
+    if sequence > 1:
+        # Keep any duplicate-source hash intact; the extra sequence remains
+        # comfortably within ordinary filesystem component limits.
+        stem = f"{stem}_{sequence}"
+    return f"{stem}_part"
+
+
+_V2_EXT_RE = re.compile(r"^\.[A-Za-z0-9_+-]{1,16}$")
+
+

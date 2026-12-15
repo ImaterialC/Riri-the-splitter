@@ -1,0 +1,581 @@
+Verify and Join must reject:
+- Duplicate part numbers.
+- Missing part numbers.
+- Invalid names.
+- Incorrect ordering.
+- Unexpected files.
+
+X17 — CROSS-MACHINE HONESTY
+
+AI-Only mode must never claim portable full-integrity verification without the necessary evidence.
+
+Machine B must not acquire Machine A's ownership merely by cloning the Git repository.
+
+X18 — THREAD ISOLATION
+
+All filesystem work, including local ledger operations, must remain outside Tk's main thread.
+
+X19 — METADATA PRIVACY
+
+Do not disclose:
+- Host usernames.
+- Hostnames.
+- Absolute machine-specific paths.
+- Sensitive local filesystem details.
+
+Preserve the existing sensitive-file handling and explicit opt-in behavior.
+
+X20 — EXPLICIT MODE CONTRACT
+
+AI-Only and Full Integrity must have unambiguous, separately tested behavior.
+
+X21 — SOURCE OF TRUTH
+
+Canonical repository files always remain the source of truth.
+
+Handoff artifacts are derived navigation material.
+
+X22 — SAFE RECOVERY
+
+Recovery must never delete ambiguous user content to make publication succeed.
+
+X23 — NO AUTOMATIC GIT MUTATIONS
+
+Do not automatically:
+- Stage files.
+- Commit.
+- Push.
+- Modify Git configuration.
+- Modify AGENTS.md.
+- Modify README.md.
+
+X24 — CLEAN DEFAULT
+
+Recycle Bin/Trash is the default.
+
+Permanent deletion requires explicit authorization.
+
+============================================================
+6. MANDATORY TEST MATRIX BEFORE [FINAL BRIEF]
+============================================================
+
+T01 — NEW DEFAULT LAYOUT
+
+Generate a real repository handoff.
+
+Assert:
+- ai-audit/ exists.
+- No packs/ directory.
+- No hexadecimal source-ID suffixes.
+- No zero-padded numeric directories.
+- No dot-prefixed generated part filenames.
+- README.md exists.
+- MAP.md exists.
+- Every split source has its own numeric directory.
+- Every numeric directory contains i.md and s.md.
+- Part names preserve the usable original extension.
+
+T02 — NUMERIC ORDERING
+
+Use 1, 2, 10, 99, 100, 101 parts.
+
+Verify numerical ordering in all operations.
+
+T03 — NUMERIC ID DETERMINISM
+
+Generate identical inventories twice.
+
+Assert identical mappings.
+
+Add and remove files.
+
+Document and test the chosen ordinal-stability behavior.
+
+T04 — GIT DIFF CHURN
+
+Use a realistic repository with dozens of split files.
+
+Add an early-sorting source file.
+
+Measure changed, renamed and unaffected artifacts.
+
+Record the consequences of regeneration-local ordinals.
+
+T05 — BYTE-EXACT RECONSTRUCTION
+
+Test:
+- UTF-8.
+- UTF-8 BOM.
+- UTF-16.
+- UTF-32.
+- CRLF.
+- LF.
+- Lone CR.
+- Large files.
+- Chunk-boundary CRLF.
+- Files without final newlines.
+
+Assert exact byte equality after concatenation.
+
+T06 — NO METADATA JSON IN AI-ONLY OUTPUT
+
+Assert absence of:
+- handoff-manifest.json.
+- exclusions.json.
+- .riri-handoff-marker.json.
+- 1_MANIFEST.json.
+
+Do not reject legitimate source slices whose original extension is .json.
+
+T07 — FULL INTEGRITY MODE
+
+Generate Full Integrity output.
+
+Assert portable Verify and Join.
+
+Confirm the intended manifest and marker schema.
+
+T08 — LEGACY COMPATIBILITY
+
+Test v1.0, v1.1 with per-pack manifests and v1.1 without per-pack manifests.
+
+Existing Verify and Clean behavior must remain intact.
+
+T09 — LEDGER CREATION
+
+Assert correct repository identity, paths, sizes and SHA-256 digests.
+
+T10 — LEDGER LOSS
+
+Delete the local ledger.
+
+Clean must refuse and delete nothing.
+
+T11 — LEDGER CORRUPTION
+
+Test malformed JSON, duplicate keys, invalid schemas, invalid hashes, traversal paths and oversized records.
+
+Clean must refuse.
+
+T12 — TREE MODIFICATION
+
+Modify one file inside ai-audit/.
+
+Clean must refuse and delete nothing.
+
+T13 — FOREIGN FILE
+
+Insert an unrelated file into ai-audit/.
+
+Clean must refuse and delete nothing.
+
+T14 — ROOT POINTER MODIFICATION
+
+Modify AI_AUDIT.md.
+
+Clean must refuse the complete operation.
+
+T15 — ROOT POINTER OWNERSHIP
+
+Generate, verify and Clean an unmodified pointer.
+
+Assert correct removal.
+
+T16 — CLONE ON MACHINE B
+
+Generate on A, commit, clone on B.
+
+Assert:
+- AI discovery works.
+- No local ownership is inferred.
+- Clean refuses.
+- AI-Only limitations are correctly explained.
+- Full Integrity output remains portable.
+
+T17 — REPOSITORY RELOCATION
+
+Move the original repository.
+
+Verify stale-ledger detection.
+
+T18 — SAME-PATH REPOSITORY REPLACEMENT
+
+Remove a repository and clone a different repository at the same path.
+
+Ensure old ledger ownership does not automatically transfer.
+
+T19 — SYMLINK/JUNCTION ATTACKS
+
+Replace handoff root, pointer, intermediate folders and files with symlinks, junctions or reparse points.
+
+No external traversal or deletion.
+
+T20 — HARDLINK/FIFO/SPECIAL FILES
+
+Inject hardlinks, FIFOs and other unexpected filesystem objects.
+
+Clean refuses.
+
+T21 — COLLISION — ai-audit/
+
+Create an unrelated ai-audit/ directory.
+
+Generation refuses without modification.
+
+T22 — COLLISION — AI_AUDIT.md
+
+Create an unrelated AI_AUDIT.md.
+
+Generation refuses without modification.
+
+T23 — CASE-INSENSITIVE COLLISION
+
+Test ai-audit versus AI-AUDIT and equivalent pointer-name variants.
+
+T24 — WINDOWS PORTABILITY
+
+Test reserved device names, invalid extensions, trailing dots/spaces, deep paths and the existing Windows path-length safety budget.
+
+T25 — TOCTOU RACES
+
+Inject changes:
+- Between lstat and open.
+- During hashing.
+- After inventory.
+- Before publication.
+- Before Clean.
+- Between final Clean validation and quarantine.
+
+No foreign file may be overwritten or deleted.
+
+T26 — CRASH CONSISTENCY
+
+Terminate generation after every publication/ledger state transition.
+
+Verify recovery behavior.
+
+T27 — MULTI-PROCESS SAFETY
+
+Run simultaneous generation and Clean operations against one repository.
+
+Only one valid transaction may proceed at a time.
+
+T28 — NO SELF-INGESTION
+
+Run repeated generation with:
+- Include untracked.
+- .gitignore bypass.
+- Existing previous handoffs.
+- Existing AI_AUDIT.md.
+
+No generated Riri artifact may become an ordinary source input.
+
+T29 — MARKDOWN FUZZING
+
+Use filenames/symbols containing:
+- Underscores.
+- Backticks.
+- Pipes.
+- HTML delimiters.
+- Newlines.
+- Bidi characters.
+- Control characters.
+- Unicode normalization variants.
+
+Assert correct rendering and searchable visible identifiers.
+
+T30 — AI DISCOVERABILITY
+
+Repeat the real-world blind AI evaluation.
+
+Give auditors only repository access and the normal audit assignment.
+
+No prior explanation of ai-audit/ or Riri.
+
+Measure:
+- Whether AI_AUDIT.md is discovered.
+- Whether README.md is opened.
+- Whether MAP.md is opened.
+- Whether relevant i.md is located.
+- Whether s.md successfully routes to the target implementation.
+- Whether unnecessary metadata files are loaded.
+
+The success criterion should be substantially better than the reported 0/7 discovery baseline.
+
+T31 — BPE TOKEN COMPARISON
+
+Use Kyouka-Asset-Explorer-Beta and at least one substantially different repository.
+
+Compare v1.1 and v2 using the same tokenizer.
+
+Measure both total output token count and tokens needed for actual audit tasks.
+
+T32 — GUI RESPONSIVENESS
+
+Inject slow scans, hashing, ledger operations and Git probes.
+
+Assert Tk remains responsive and no expensive filesystem work executes on the event-loop thread.
+
+T33 — ROOT POINTER TRANSACTION
+
+Inject failures between handoff publication and root-pointer publication.
+
+Assert there is no ambiguous half-owned output.
+
+T34 — CLEAN DEFAULT
+
+Verify Recycle Bin/Trash behavior.
+
+Verify permanent deletion requires explicit selection.
+
+T35 — CLI AND GUI PARITY
+
+Assert identical behavior for:
+- Default AI-Only.
+- Full Integrity.
+- Root pointer.
+- No root pointer.
+- Collision refusal.
+- Clean.
+- Verify.
+- Legacy handoff routing.
+
+============================================================
+7. IMPLEMENTATION PRIORITY
+============================================================
+
+P0 — BLOCKING ARCHITECTURE
+
+1. Define AI-Only and Full Integrity contracts.
+2. Design and test external ledger schema.
+3. Design transactional publication and recovery.
+4. Implement fail-closed collision behavior.
+5. Preserve legacy validation.
+6. Implement ownership-safe Clean.
+7. Maintain non-blocking execution.
+
+P1 — CORE V2 ENVELOPE
+
+1. Change default path to ai-audit/.
+2. Eliminate packs/.
+3. Implement numeric source-folder allocation.
+4. Implement i.md.
+5. Implement s.md.
+6. Implement README.md.
+7. Implement MAP.md.
+8. Remove generated metadata JSON in AI-Only mode.
+9. Implement integer-based part ordering.
+10. Update Verify/Join/GUI routing.
+
+P2 — DISCOVERABILITY
+
+1. Generate AI_AUDIT.md by default.
+2. Add explicit pointer disable option.
+3. Track pointer ownership in the local ledger.
+4. Exclude generated output from future inventory.
+5. Remove reliance on clipboard-only manual instructions as the primary discovery mechanism.
+
+P3 — VALIDATION
+
+1. Cross-platform tests.
+2. Collision and race tests.
+3. Crash recovery tests.
+4. Clone/relocation tests.
+5. Blind AI discovery evaluation.
+6. Real tokenizer comparison.
+7. Real Windows desktop responsiveness validation.
+
+============================================================
+8. FINAL ARCHITECTURAL RECOMMENDATIONS
+============================================================
+
+I would lock the following decisions into [FINAL BRIEF]:
+
+DEFAULT HANDOFF PATH:
+ai-audit/
+
+LAYOUT:
+Flat numeric directories, no packs/.
+
+PART FILES:
+1.ext, 2.ext, 3.ext.
+
+NAVIGATION:
+i.md and s.md.
+
+TOP LEVEL:
+README.md and MAP.md.
+
+DEFAULT GENERATION PROFILE:
+AI-Only.
+
+LOCAL CLEAN OWNERSHIP:
+External local ledger.
+
+PORTABLE INTEGRITY:
+Explicit Full Integrity mode.
+
+ROOT DISCOVERABILITY:
+AI_AUDIT.md enabled by default.
+
+COLLISION POLICY:
+Option A, fail closed.
+
+SIBLING ALLOCATION:
+Not implemented by default.
+
+CLEAN:
+Recycle Bin/Trash default, fail closed.
+
+THREADING:
+All scans, Git operations, hashing, ledger operations and deletion preflight outside the Tk main thread.
+
+LEGACY:
+Existing v1.0/v1.1 Verify and Clean remain supported.
+
+MOST IMPORTANT IMPLEMENTATION WARNING:
+
+Do not implement the numeric layout first and postpone the external ledger.
+
+The external ledger, transactional publisher, Clean validator and collision policy are the security foundation of AI-Only mode.
+
+They should be designed together.
+
+Otherwise, v2 could successfully eliminate unnecessary JSON from Git while accidentally weakening the strongest safety feature of v1.1: its ability to refuse deletion when ownership cannot be established.
+
+FINAL VERDICT:
+
+AGREE WITH CONDITIONS.
+
+The proposed v2.0 direction is justified.
+
+It directly addresses:
+- Excessive generated path complexity.
+- Unnecessary folder nesting.
+- Verbose AI-facing documentation.
+- Unnecessary in-repository metadata.
+- Poor default discoverability.
+- Manual repository instruction updates.
+
+The numeric layout is appropriate, provided its instability across regenerated inventories is documented.
+
+The local ledger is appropriate, provided its transaction, identity, portability and Clean semantics are rigorously implemented.
+
+The root pointer should be enabled by default.
+
+Collision safety must take precedence over convenience.
+
+I would approve the architecture for [FINAL BRIEF] after the P0 decisions and security invariants above are incorporated.
+
+I would NOT yet approve implementation as a release-ready specification without the ledger crash-recovery protocol, Machine A/Machine B contract, and no-overwrite race guarantees being explicitly defined.
+
+============================================================
+9. SOURCE REFERENCES — VERIFIED BASELINE
+============================================================
+
+All references below point to the inspected commit:
+b582c28b333e722c7c852fda6f1d92f2ff96d5e9
+
+Repository:
+https://github.com/ImaterialC/Riri-the-splitter
+
+1. Current default handoff path and stable numeric-ID alternative:
+src/riri_splitter/repo_scope.py
+- DEFAULT_HANDOFF_REL
+- make_stable_source_id()
+- resolve_handoff_root()
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_scope.py
+
+2. Existing AI README and reading-order contract:
+src/riri_splitter/repo_handoff.py
+- render_readme_for_ai_audit()
+- Lines 59–132
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_handoff.py#L59
+
+3. Current repository overview:
+src/riri_splitter/repo_handoff.py
+- _overview()
+- Lines 712–881
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_handoff.py#L712
+
+4. Current packs/ generation and mandatory JSON creation:
+src/riri_splitter/repo_handoff.py
+- _build_stage()
+- Lines 974–1195
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_handoff.py#L974
+
+5. Current repository Verify:
+src/riri_splitter/repo_handoff.py
+- verify_repository_handoff()
+- Lines 1434 onward
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_handoff.py#L1434
+
+6. Current repository Clean:
+src/riri_splitter/repo_handoff.py
+- plan_repository_handoff_clean()
+- clean_repository_handoff()
+- Lines 1735 onward
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_handoff.py#L1735
+
+7. Existing path safety and cross-process locking:
+src/riri_splitter/repo_publish.py
+- _root_and_destination()
+- _canonical_root_key()
+- _publish_lock()
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_publish.py
+
+8. Existing publication and replacement logic:
+src/riri_splitter/repo_publish.py
+- publish_handoff()
+- Lines 1224–1396
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_publish.py#L1224
+
+9. Existing marker/manifest-based inventory ownership recognition:
+src/riri_splitter/repo_inventory.py
+- _safe_json()
+- _valid_handoff_marker()
+- _valid_handoff_manifest()
+- _directory_ownership_reason()
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/repo_inventory.py
+
+10. Existing GUI command construction:
+src/riri_splitter/gui.py
+- build_repo_engine_args()
+- Lines 50 onward
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/gui.py#L50
+
+11. Existing clipboard-only discovery helpers:
+src/riri_splitter/gui.py
+- build_agents_md_pointer_snippet()
+- build_ai_audit_prompt_snippet()
+- _copy_agents_pointer()
+- _copy_ai_audit_prompt()
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/gui.py#L403
+
+12. Existing worker/subprocess boundary:
+src/riri_splitter/gui.py
+- _run_engine()
+- Lines 2492 onward
+https://github.com/ImaterialC/Riri-the-splitter/blob/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/src/riri_splitter/gui.py#L2492
+
+13. Existing Repository Mode tests:
+tests/test_repo_handoff.py
+tests/test_repo_publish.py
+tests/test_repo_scope.py
+tests/test_repo_cli_profiles.py
+
+https://github.com/ImaterialC/Riri-the-splitter/tree/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/tests
+
+14. Existing contributor navigation policy:
+docs/ai/AGENTS.md
+docs/ai/WISHLIST.md
+
+https://github.com/ImaterialC/Riri-the-splitter/tree/b582c28b333e722c7c852fda6f1d92f2ff96d5e9/docs/ai
+
+============================================================
+OWNER DECISION FOR THE NEXT REVISION
+============================================================
+
+For [FINAL BRIEF], should the default be:
+
+AI-Only (lean repository, local-ledger Clean), or Full Integrity (portable Verify/Join by default)?

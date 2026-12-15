@@ -1,0 +1,282 @@
+def _validate_part_manifest(manifest: Any, part_dir: Path) -> dict[str, Any]:
+    if not isinstance(manifest, dict) or manifest.get("tool_id") != TOOL_ID or manifest.get("manifest_version") != 1:
+        raise RuntimeError(f"Not a valid {TOOL_ID} part directory: {part_dir}")
+    if manifest.get("index_filename") is not None:
+        _safe_manifest_filename(manifest.get("index_filename"))
+    if manifest.get("index_format") not in (None, 2, 3):
+        raise RuntimeError("Part metadata has an unsupported index format version.")
+    if not isinstance(manifest.get("source_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["source_sha256"]):
+        raise RuntimeError("Part metadata has an invalid source SHA-256.")
+    source_bytes = manifest.get("source_bytes")
+    if isinstance(source_bytes, bool) or not isinstance(source_bytes, int) or source_bytes < 0:
+        raise RuntimeError("Part metadata has an invalid source byte count.")
+    if source_bytes > MAX_RECONSTRUCTION_BYTES:
+        raise RuntimeError(
+            f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+        )
+    if not isinstance(manifest.get("reconstruction_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", manifest["reconstruction_sha256"]):
+        raise RuntimeError("Part metadata has an invalid reconstruction SHA-256.")
+    if manifest.get("reconstruction_verified") is not True:
+        raise RuntimeError("Part metadata does not declare a verified reconstruction.")
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts or len(parts) > 100000:
+        raise RuntimeError("Part metadata has an invalid or excessive part list.")
+    extended = manifest.get("extended_output", True) is True
+    if not extended and manifest.get("extended_output") is not False:
+        raise RuntimeError("Part metadata has an invalid output-mode flag.")
+    declared_part_bytes = 0
+    for expected_number, item in enumerate(parts, 1):
+        if not isinstance(item, dict) or item.get("number") != expected_number:
+            raise RuntimeError("Part metadata contains an invalid part entry or sequence.")
+        filename = _safe_manifest_filename(item.get("filename"))
+        raw_bytes = item.get("raw_bytes")
+        if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or raw_bytes < 1:
+            raise RuntimeError(f"Part {expected_number} has an invalid byte count.")
+        declared_part_bytes += raw_bytes
+        if declared_part_bytes > MAX_RECONSTRUCTION_BYTES:
+            raise RuntimeError(
+                f"Reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB safety limit."
+            )
+        if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
+            raise RuntimeError(f"Part {expected_number} has an invalid SHA-256.")
+        if extended:
+            _safe_manifest_filename(item.get("context_filename"))
+            if not isinstance(item.get("context_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["context_sha256"]):
+                raise RuntimeError(f"Part {expected_number} has an invalid context SHA-256.")
+        elif item.get("context_filename") != "" or item.get("context_sha256") != "":
+            raise RuntimeError(f"Compact part {expected_number} unexpectedly references context files.")
+    if declared_part_bytes != source_bytes:
+        raise RuntimeError("Part byte counts do not match the manifest source byte count.")
+    return manifest
+
+
+def load_part_manifest(part_dir: Path) -> dict[str, Any]:
+    if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
+        raise FileNotFoundError(f"Part directory not found or is a reparse point: {part_dir}")
+
+    modern_path = part_dir / SOURCE_MANIFEST
+    legacy_path = part_dir / LEGACY_SOURCE_MANIFEST
+    for candidate in (modern_path, legacy_path):
+        if candidate.is_symlink() or _is_junction(candidate):
+            raise RuntimeError(f"Refusing reparse-point manifest: {candidate}")
+        if candidate.exists() and not candidate.is_file():
+            raise RuntimeError(f"Manifest path is not a regular file: {candidate}")
+
+    manifest_path = modern_path if modern_path.is_file() else (legacy_path if legacy_path.is_file() else None)
+    if manifest_path is not None:
+        try:
+            if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+                raise RuntimeError(f"{manifest_path.name} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+        except OSError as exc:
+            raise RuntimeError(f"Could not inspect {manifest_path.name}: {exc}") from exc
+        manifest = _load_json(manifest_path)
+        if not manifest:
+            raise RuntimeError(f"Invalid or oversized {manifest_path.name}: {manifest_path}")
+    else:
+        compact_path = part_dir / COMPACT_METADATA
+        if compact_path.is_symlink() or _is_junction(compact_path):
+            raise RuntimeError("Compact integrity metadata must not be a symbolic link or junction.")
+        if compact_path.exists() and not compact_path.is_file():
+            raise RuntimeError(f"Compact integrity metadata is not a regular file: {compact_path}")
+        if compact_path.is_file():
+            try:
+                metadata_text = _read_text_limited(compact_path)
+                manifest = json.loads(metadata_text)
+            except (OSError, UnicodeError, ValueError, TypeError, RuntimeError) as exc:
+                raise RuntimeError(f"Missing, oversized, or invalid compact integrity metadata: {compact_path}") from exc
+            if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
+                raise RuntimeError("Compact integrity metadata has an invalid output-mode flag.")
+            if manifest.get("index_format") != 2:
+                manifest["_legacy_embedded_metadata"] = True
+        else:
+            # A v3 marker/catalog means the external manifest is mandatory.
+            catalog_path = part_dir / SYMBOL_CATALOG
+            if catalog_path.is_symlink() or _is_junction(catalog_path):
+                raise RuntimeError(f"Refusing reparse-point symbol catalog: {catalog_path}")
+            if catalog_path.exists() and not catalog_path.is_file():
+                raise RuntimeError(f"Symbol catalog is not a regular file: {catalog_path}")
+            index_candidates = sorted(part_dir.glob("0_INDEX_*.md"))
+            index_candidates.extend([part_dir / INDEX_MD, part_dir / LEGACY_INDEX_MD])
+            index_path = None
+            index_text = ""
+            pattern = re.escape(COMPACT_MANIFEST_START) + r"\s*(\{.*?\})\s*" + re.escape(COMPACT_MANIFEST_END)
+            for candidate in index_candidates:
+                if candidate.is_symlink() or _is_junction(candidate) or not candidate.is_file():
+                    continue
+                try:
+                    candidate_text = _read_text_limited(candidate)
+                except (OSError, UnicodeError, RuntimeError):
+                    continue
+                if INDEX_FORMAT_3_MARKER in candidate_text:
+                    raise RuntimeError(f"Missing required {SOURCE_MANIFEST} for index format 3 pack: {part_dir}")
+                if re.search(pattern, candidate_text, flags=re.DOTALL):
+                    index_path, index_text = candidate, candidate_text
+                    break
+            if catalog_path.exists():
+                raise RuntimeError(f"Missing required {SOURCE_MANIFEST} for symbol-catalog pack: {part_dir}")
+            if index_path is None:
+                raise RuntimeError(f"Missing compact index metadata in {part_dir}")
+            try:
+                if index_path.is_symlink() or _is_junction(index_path):
+                    raise RuntimeError(f"Compact index {index_path.name} must not be a symbolic link or junction.")
+                index_size = index_path.stat().st_size
+                if index_size > MAX_MANIFEST_BYTES:
+                    raise RuntimeError(f"{index_path.name} exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB safety limit.")
+            except OSError as exc:
+                raise RuntimeError(f"Missing or unreadable compact index metadata: {index_path}") from exc
+            match = re.search(pattern, index_text, flags=re.DOTALL)
+            if not match:
+                raise RuntimeError(f"Not a valid {TOOL_ID} compact index: {part_dir}")
+            metadata_text = match.group(1)
+            if len(metadata_text.encode("utf-8")) > 16 * 1024 * 1024:
+                raise RuntimeError("Embedded compact metadata exceeds the 16 MiB safety limit.")
+            try:
+                manifest = json.loads(metadata_text)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError("Compact index contains invalid embedded metadata.") from exc
+            if not isinstance(manifest, dict) or manifest.get("extended_output") is not False:
+                raise RuntimeError("Compact index metadata has an invalid output-mode flag.")
+            manifest["_legacy_embedded_metadata"] = True
+
+    validated = _validate_part_manifest(manifest, part_dir)
+    if validated.get("index_format") == 3:
+        if validated.get("layout_version") in {3, 4}:
+            expected_catalog = None
+        else:
+            expected_catalog = "s.md" if validated.get("layout_version") == 2 else SYMBOL_CATALOG
+        if expected_catalog is not None:
+            catalog_path = part_dir / expected_catalog
+            if catalog_path.is_symlink() or _is_junction(catalog_path) or not catalog_path.is_file():
+                raise RuntimeError(f"Missing or unsafe {expected_catalog}: {catalog_path}")
+        manifest_path = part_dir / SOURCE_MANIFEST
+        if manifest_path.is_symlink() or _is_junction(manifest_path) or not manifest_path.is_file():
+            raise RuntimeError(f"Missing or unsafe {SOURCE_MANIFEST}: {manifest_path}")
+    return validated
+
+def _safe_manifest_filename(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or "\x00" in value
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or Path(value).name != value
+        or "/" in value
+        or "\\" in value
+    ):
+        raise RuntimeError(f"Unsafe filename in manifest: {value!r}")
+    return value
+
+
+def _assert_no_reparse_points_in_path(path: Path, description: str) -> None:
+    """Reject symlinks and junctions in every component of a selected path."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    current = Path(absolute.anchor)
+    if current.is_symlink() and not is_verified_macos_root_symlink(current):
+        raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+    if _is_junction(current):
+        raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+    for component in absolute.parts[1:]:
+        current = current / component
+        if current.is_symlink() and not is_verified_macos_root_symlink(current):
+            raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+        if _is_junction(current):
+            raise RuntimeError(f"Refusing a symbolic-link/junction in {description}: {current}")
+
+
+
+def _detect_manifest_free_repo_pack(part_dir: Path) -> Optional[tuple[Path, str]]:
+    """Classify a Repository Mode pack missing 1_MANIFEST.json as 'ai_only', 'omitted', or 'missing_required'."""
+    if not part_dir.is_dir() or part_dir.is_symlink() or _is_junction(part_dir):
+        return None
+    for candidate_name in (SOURCE_MANIFEST, LEGACY_SOURCE_MANIFEST, COMPACT_METADATA):
+        if os.path.lexists(part_dir / candidate_name):
+            return None
+
+    is_v1_pack = part_dir.parent.name.casefold() == "packs" and part_dir.name.casefold().endswith("_part")
+    is_v2_pack = (
+        part_dir.name.isdigit()
+        and int(part_dir.name) >= 1
+        and str(int(part_dir.name)) == part_dir.name
+        and (os.path.lexists(part_dir / "i.md") or os.path.lexists(part_dir / "s.md"))
+    )
+    is_v2_1_pack = (
+        re.fullmatch(r"[0-9]{2,}_[A-Za-z0-9._-]+", part_dir.name) is not None
+        and int(part_dir.name.split("_", 1)[0]) >= 1
+        and os.path.lexists(part_dir / "index.md")
+    )
+    is_v2_2_pack = (
+        bool(part_dir.name)
+        and not part_dir.name.startswith(".")
+        and os.path.lexists(part_dir / "index.md")
+    )
+    if not (is_v1_pack or is_v2_pack or is_v2_1_pack or is_v2_2_pack):
+        return None
+
+    handoff_root = part_dir.parent.parent if is_v1_pack else part_dir.parent
+    marker_path = handoff_root / repo_inventory.HANDOFF_MARKER_FILENAME
+    manifest_path = handoff_root / repo_inventory.HANDOFF_MANIFEST_FILENAME
+    try:
+        marker_ok = (
+            os.path.lexists(marker_path)
+            and not repo_publish._is_reparse(marker_path)
+            and stat.S_ISREG(os.lstat(marker_path).st_mode)
+        )
+        manifest_ok = (
+            os.path.lexists(manifest_path)
+            and not repo_publish._is_reparse(manifest_path)
+            and stat.S_ISREG(os.lstat(manifest_path).st_mode)
+        )
+    except OSError:
+        return None
+
+    if is_v1_pack:
+        if not (marker_ok or manifest_ok):
+            return None
+        has_pack_nav = (
+            os.path.lexists(part_dir / SYMBOL_CATALOG)
+            or any(part_dir.glob("0_INDEX_*.md"))
+        )
+        if not has_pack_nav:
+            return None
+        if manifest_ok:
+            try:
+                raw_manifest = repo_publish._read_raw_bounded(
+                    manifest_path,
+                    repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+                )
+                parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+                if parent_manifest.get("pack_manifests_included") is False:
+                    return handoff_root, "omitted"
+            except (OSError, repo_publish.PublishError):
+                pass
+        return handoff_root, "missing_required"
+
+    # v2.0 numeric split folder <handoff>/<id>/
+    found_ledger = repo_ledger.find_ledger_for_handoff_path(handoff_root)
+    if found_ledger is not None:
+        entry = found_ledger[2]
+        if not entry.get("full_integrity"):
+            return handoff_root, "ai_only"
+        if entry.get("pack_manifests_included") is False:
+            return handoff_root, "omitted"
+        return handoff_root, "missing_required"
+    if manifest_ok:
+        try:
+            raw_manifest = repo_publish._read_raw_bounded(
+                manifest_path,
+                repo_publish.MAX_HANDOFF_MANIFEST_BYTES,
+            )
+            parent_manifest = repo_publish._json_object(raw_manifest, "Handoff manifest")
+            if parent_manifest.get("pack_manifests_included") is False:
+                return handoff_root, "omitted"
+            return handoff_root, "missing_required"
+        except (OSError, repo_publish.PublishError):
+            return handoff_root, "missing_required"
+    if marker_ok:
+        return handoff_root, "missing_required"
+    if repo_inventory._is_v2_handoff_sentinel_dir(handoff_root):
+        return handoff_root, "ai_only"
+    return None
+
+

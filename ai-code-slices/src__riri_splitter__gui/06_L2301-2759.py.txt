@@ -1,0 +1,459 @@
+    def _refresh_mirrors(self) -> None:
+        if self._refreshing or self._closed or self.repo.root is None:
+            return
+        self._refreshing = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+        self.refresh_button.configure(state="disabled")
+        self.remove_button.configure(state="disabled")
+        self.step1_notice.clear()
+        self.mirror_status_var.set("Checking remote mirror branches on origin...")
+
+        def done(mirrors: Optional[tuple[str, ...]], error: str) -> None:
+            if self._closed or seq != self._refresh_seq:
+                return
+            self._refreshing = False
+            try:
+                self.refresh_button.configure(state="normal")
+                self._render_mirrors(mirrors, error)
+            except tk.TclError:
+                pass
+
+        self._refresh_mirrors_cb(self.repo.root, done)
+
+    def _confirm_remove(self) -> None:
+        if self._closed:
+            return
+        if self._refreshing:
+            self.step1_notice.set("warning", "Wait for mirror verification to finish before removing the local workflow.")
+            return
+        if self.repo.mirrors != ():
+            self.step1_notice.set("warning", "Verify that all remote mirrors are absent before removing the local workflow.")
+            return
+        repo_snapshot = self.repo
+        self._closed = True
+        _release_modal_dialog(self)
+        self.destroy()
+        self._apply_uninstall_cb(repo_snapshot)
+
+    def _close_sheet(self) -> None:
+        self._closed = True
+        if self._on_close_cb is not None:
+            try:
+                self._on_close_cb()
+            except Exception:
+                pass
+        _release_modal_dialog(self)
+        self.destroy()
+
+
+class RiriDashboard:
+    def __init__(
+        self,
+        root: tk.Tk,
+        startup_paths: list[str] | None = None,
+        startup_started: float | None = None,
+        startup_message: str | None = None,
+    ) -> None:
+        self.root = root
+        self._icon_photo = getattr(root, "_riri_icon_photo", None)
+        if self._icon_photo is None:
+            try:
+                self._icon_photo = tk.PhotoImage(file=str(APP_DIR.parents[1] / "Riri.png"))
+                root.iconphoto(True, self._icon_photo)
+                root._riri_icon_photo = self._icon_photo  # type: ignore[attr-defined]
+            except (OSError, tk.TclError):
+                self._icon_photo = None
+        self.root.title(f"Riri Splitter {VERSION}")
+        self.startup_paths = list(startup_paths or [])
+        self.startup_started = startup_started
+        self.startup_message = (
+            startup_message.strip()
+            if isinstance(startup_message, str) and startup_message.strip()
+            else ""
+        )
+        for child in self.root.winfo_children():
+            child.destroy()
+
+        # Profile & Local Split state
+        self.store: dict[str, Any] = {}
+        self.profile_store_writable = True
+        self.profile_store_error = ""
+        self.profiles: list[dict[str, Any]] = []
+        self._slot_raw_repo: list[dict[str, Any]] = [{} for _ in range(PROFILE_COUNT)]
+        self.active_profile = 0
+        self.profile_ready = False
+        self.default_preset_active = False
+        self.local_profile_dirty = False
+        self._legacy_repo_notice_shown: set[int] = set()
+        self.loading_profile = False
+        self.updating_output = False
+        self.output_is_auto = True
+
+        # Async & process coordination
+        self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.history = SessionLog()
+        self._history_error_reported = False
+        self._log_exporting = False
+        self._closing = False
+        self.startup_complete = False
+        self._after_ids: set[str] = set()
+        self._source_probe_token = 0
+        self._source_probe_after: str | None = None
+        self._drain_after_id: str | None = None
+        self._drop_after_id: str | None = None
+        self._geometry_after_id: str | None = None
+        self._last_minsize: tuple[int, int] | None = None
+        self._ui_scale: float = 1.0
+        self._work_area: tuple[int, int] | None = None
+        self._source_kind = "missing"
+        self._pending_drop_raw: str | None = None
+        self._detected_git_root = ""
+        self._run_counter = 0
+        self._operation_counter = 0
+        self._active_operation_id: int | None = None
+        self._active_run_context: tuple[int, str, int, str] | None = None
+        self._process_lock = threading.Lock()
+        self._active_process: Any = None
+        self._active_process_run_id: int | None = None
+        self._tracked_processes: dict[int, Any] = {}
+        self._cancelled_runs: set[int] = set()
+        self._active_cancel_events: set[threading.Event] = set()
+        self.busy = False
+        self.last_generated_folder: Path | None = None
+        self.pending_split_args: list[str] | None = None
+        self.pending_existing_outputs: dict[str, Any] | None = None
+        self.pending_clean: dict[str, Any] | None = None
+        self.drop_target: WindowsFileDropTarget | None = None
+
+        # Active workspace & CI state (strictly isolated from Local Split profiles)
+        self.active_workspace = "local"
+        self._ci_generation = 0
+        self._ci_repo: Optional["Repository"] = None
+        self._ci_recent_repos: tuple[str, ...] = ()
+        self._ci_cancel_event: Optional[threading.Event] = None
+        self._uninstall_refresh_cancel: Optional[threading.Event] = None
+        self._ci_mutation_active = False
+        self._ci_loaded_ignore_text = ""
+        self._ci_loaded_ignore_tuple: tuple[str, ...] = ()
+        self._ci_preview_binding: Optional[tuple[int, str, str]] = None
+        self._ci_secret_warnings: list[dict[str, Any]] = []
+        self._ci_secret_ack_binding: Optional[tuple[int, str, str, str]] = None
+        self._ci_secret_stale_obligation = False
+        self._ci_secret_repo_root = ""
+        self._ci_suppress_dirty = False
+
+        # Tk variables: Local Split
+        self.status = tk.StringVar(value=self.startup_message or "Preparing workspace…")
+        self.profile_name = tk.StringVar()
+        self.source = tk.StringVar()
+        self.output = tk.StringVar()
+        self.output_subfolder = tk.StringVar(value="part")
+        self.output_subfolder_enabled = tk.BooleanVar(value=True)
+        self.include_subfolders = tk.BooleanVar(value=True)
+        self.filter_extensions = tk.BooleanVar(value=True)
+        self.extended_context = tk.BooleanVar(value=False)
+        self.group_multi_file_parts = tk.BooleanVar(value=True)
+        self.create_gitignore = tk.BooleanVar(value=False)
+        self.clean_to_recycle_bin = tk.BooleanVar(value=True)
+        self.strategy = tk.StringVar(value="max_budget")
+        self.target_parts = tk.StringVar(value="4")
+        self.max_lines = tk.StringVar(value="600")
+        self.max_bytes_kb = tk.StringVar(value="64")
+        self.max_tokens = tk.StringVar(value="9000")
+        self.threshold_lines = tk.StringVar(value="300")
+        self.threshold_bytes_kb = tk.StringVar(value="32")
+        self.context_lines = tk.StringVar(value="0")
+        self.max_file_mb = tk.StringVar(value="128")
+        self.encoding = tk.StringVar(value="auto")
+        self.extensions = tk.StringVar(value=DEFAULT_EXTENSIONS_TEXT)
+        self.extensions_summary = tk.StringVar(value="")
+        self.ignore_patterns = tk.StringVar()
+        self.include_sensitive = tk.BooleanVar(value=False)
+        self.force = tk.BooleanVar(value=False)
+        self.metrics = {
+            "files": tk.StringVar(value="—"),
+            "split": tk.StringVar(value="—"),
+            "parts": tk.StringVar(value="—"),
+            "tokens": tk.StringVar(value="—"),
+            "output": tk.StringVar(value="—"),
+            "time": tk.StringVar(value="—"),
+        }
+        self.estimate_note = tk.StringVar(value="Run Preview for approximate file, part, size, and token projections.")
+
+        # Tk variables: GitHub CI Mirror (isolated ci_* only)
+        self.ci_repo_path = tk.StringVar(value="")
+        self.ci_mru_choice = tk.StringVar(value="")
+        self.ci_explicit_branch = tk.StringVar(value="")
+        self.ci_doc_banner = tk.StringVar(value="both")
+        self.ci_pr_mirrors = tk.BooleanVar(value=True)
+        self.ci_update_pin = tk.BooleanVar(value=False)
+        self.ci_budgets_expanded = tk.BooleanVar(value=False)
+        self.ci_max_lines = tk.StringVar(value="600")
+        self.ci_max_bytes = tk.StringVar(value="65536")
+        self.ci_max_tokens = tk.StringVar(value="9000")
+        self.ci_threshold_lines = tk.StringVar(value="300")
+        self.ci_threshold_bytes = tk.StringVar(value="32768")
+        self.ci_max_file_mb = tk.StringVar(value="128")
+        self.ci_secret_ack = tk.BooleanVar(value=False)
+        self.ci_sync_badge = tk.StringVar(value="Not inspected")
+        self.ci_slug_var = tk.StringVar(value="—")
+        self.ci_branch_var = tk.StringVar(value="—")
+        self.ci_workflow_var = tk.StringVar(value="—")
+        self.ci_git_sync_var = tk.StringVar(value="—")
+        self.ci_pin_var = tk.StringVar(value="—")
+        self.ci_pr_status_var = tk.StringVar(value="—")
+        self.ci_mirrors_var = tk.StringVar(value="—")
+        self.ci_gitignore_var = tk.StringVar(value="—")
+        self.ci_legacy_var = tk.StringVar(value="—")
+        self.ci_preview_metrics = {
+            "selected": tk.StringVar(value="—"),
+            "split": tk.StringVar(value="—"),
+            "parts": tk.StringVar(value="—"),
+            "tokens": tk.StringVar(value="—"),
+        }
+        self.ci_preview_note = tk.StringVar(value="")
+
+        # Widget refs
+        self.profile_buttons: list[ttk.Button] = []
+        self.default_preset_button: ttk.Button | None = None
+        self.cancel_button: ttk.Button | None = None
+        self.ci_cancel_button: ttk.Button | None = None
+        self.open_generated_button: ttk.Button | None = None
+        self.profile_save_button: ttk.Button | None = None
+        self.profile_name_entry: ttk.Entry | None = None
+        self.source_browse_button: ttk.Button | None = None
+        self.source_folder_browse_button: ttk.Button | None = None
+        self.estimate_tree: ttk.Treeview | None = None
+        self.log_drawer: LogDrawer | None = None
+        self.save_log_button: ttk.Button | None = None
+        self.log: scrolledtext.ScrolledText | None = None
+        self.ci_ignore_widget: tk.Text | None = None
+        self.tooltips: list[ToolTip] = []
+        self.toast = StatusToast(self.root, self.status)
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._build()
+
+    def _startup_root_exists(self) -> bool:
+        if self._closing:
+            return False
+        try:
+            return bool(self.root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _schedule_after(self, delay_ms: int, callback: Callable[..., Any], *args: Any) -> Optional[str]:
+        if not self._startup_root_exists():
+            return None
+        holder: dict[str, Optional[str]] = {"id": None}
+
+        def _invoke() -> None:
+            aid = holder["id"]
+            if aid is not None:
+                self._after_ids.discard(aid)
+            if not self._startup_root_exists():
+                return
+            callback(*args)
+
+        try:
+            aid = self.root.after(delay_ms, _invoke)
+        except tk.TclError:
+            return None
+        holder["id"] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def _schedule_after_idle(self, callback: Callable[..., Any], *args: Any) -> Optional[str]:
+        if not self._startup_root_exists():
+            return None
+        holder: dict[str, Optional[str]] = {"id": None}
+
+        def _invoke() -> None:
+            aid = holder["id"]
+            if aid is not None:
+                self._after_ids.discard(aid)
+            if not self._startup_root_exists():
+                return
+            callback(*args)
+
+        try:
+            aid = self.root.after_idle(_invoke)
+        except tk.TclError:
+            return None
+        holder["id"] = aid
+        self._after_ids.add(aid)
+        return aid
+
+    def _cancel_after(self, after_id: Optional[str]) -> None:
+        if after_id is None:
+            return
+        self._after_ids.discard(after_id)
+        try:
+            self.root.after_cancel(after_id)
+        except tk.TclError:
+            pass
+
+    def _next_operation_id(self) -> int:
+        self._operation_counter += 1
+        return self._operation_counter
+
+    def _register_cancel_event(self, event: threading.Event) -> threading.Event:
+        self._active_cancel_events.add(event)
+        return event
+
+    def _discard_cancel_event(self, event: Optional[threading.Event]) -> None:
+        if event is not None:
+            self._active_cancel_events.discard(event)
+
+    def _release_busy(self, operation_id: Optional[int]) -> bool:
+        if operation_id is not None and getattr(self, "_active_operation_id", None) not in (None, operation_id):
+            return False
+        self._active_operation_id = None
+        self._set_busy(False)
+        return True
+
+    def _schedule_geometry_floor_update(self) -> None:
+        if not getattr(self, "startup_complete", False) or not self._startup_root_exists():
+            return
+        if self._geometry_after_id is not None:
+            return
+        self._geometry_after_id = self._schedule_after_idle(self._run_scheduled_geometry_floor_update)
+
+    def _run_scheduled_geometry_floor_update(self) -> None:
+        self._geometry_after_id = None
+        self._apply_responsive_window_geometry(initial=False)
+
+    def _tip(self, widget: tk.Widget, message: str) -> tk.Widget:
+        self.tooltips.append(ToolTip(widget, message))
+        return widget
+
+    def _build(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Metric.TLabel", font=("Segoe UI", 10, "bold"))
+        style.configure("TButton", padding=(6, 3))
+        style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"), padding=(8, 3))
+        style.configure("SegmentActive.TButton", font=("Segoe UI", 9, "bold"), padding=(10, 4))
+        style.configure("Segment.TButton", padding=(10, 4))
+        style.configure("Profile.TButton", font=("Segoe UI", 8, "bold"), padding=(5, 2))
+        style.configure("ProfileActive.TButton", font=("Segoe UI", 8, "bold"), padding=(5, 2))
+
+        outer = ttk.Frame(self.root, padding=6)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(1, weight=1)
+        self._outer = outer
+
+        # Top workspace switcher bar
+        top = ttk.Frame(outer)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        top.columnconfigure(1, weight=1)
+        switcher = ttk.Frame(top)
+        switcher.grid(row=0, column=0, sticky="w")
+        self.local_ws_button = ttk.Button(
+            switcher,
+            text="Local Split",
+            command=lambda: self._switch_workspace("local"),
+            style="SegmentActive.TButton",
+        )
+        self.local_ws_button.pack(side="left", padx=(0, 4))
+        self.ci_ws_button = ttk.Button(
+            switcher,
+            text="GitHub CI Mirror",
+            command=lambda: self._switch_workspace("ci"),
+            style="Segment.TButton",
+        )
+        self.ci_ws_button.pack(side="left")
+        ttk.Label(top, text=f"v{VERSION}", foreground="#666666").grid(row=0, column=2, sticky="e")
+
+        # Workspace container (swapped cleanly via grid / grid_remove)
+        self.workspace_host = ttk.Frame(outer)
+        self.workspace_host.grid(row=1, column=0, sticky="nsew")
+        self.workspace_host.columnconfigure(0, weight=1)
+        self.workspace_host.rowconfigure(0, weight=1)
+
+        self.local_scroll = ScrollableFrame(self.workspace_host, initial_height=160)
+        self.local_scroll.grid(row=0, column=0, sticky="nsew")
+        self.local_workspace = self.local_scroll.inner
+        self.local_workspace.columnconfigure(0, weight=1)
+
+        self.ci_scroll = ScrollableFrame(self.workspace_host, initial_height=160)
+        self.ci_scroll.grid(row=0, column=0, sticky="nsew")
+        self.ci_workspace = self.ci_scroll.inner
+        self.ci_workspace.columnconfigure(0, weight=1)
+        self.ci_scroll.grid_remove()
+
+        self.startup_placeholder = ttk.Label(
+            self.local_workspace,
+            text=self.startup_message or "Preparing workspace…",
+            anchor="center",
+            justify="center",
+            font=("Segoe UI", 12),
+        )
+        self.startup_placeholder.grid(row=0, column=0, sticky="nsew", pady=40)
+
+        # Bottom dock: independent per-workspace action bars + status + LogDrawer
+        self.bottom_dock = ttk.Frame(outer, relief="groove", borderwidth=1, padding=(6, 5))
+        self.bottom_dock.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        self.bottom_dock.columnconfigure(0, weight=1)
+
+        self.local_actions_bar = WrappingButtonBar(
+            self.bottom_dock, on_layout_change=self._schedule_geometry_floor_update,
+        )
+        self.local_actions_bar.grid(row=0, column=0, sticky="ew")
+        self._build_local_actions(self.local_actions_bar)
+
+        self.ci_actions_bar = WrappingButtonBar(
+            self.bottom_dock, on_layout_change=self._schedule_geometry_floor_update,
+        )
+        self.ci_actions_bar.grid(row=0, column=0, sticky="ew")
+        self._build_ci_actions(self.ci_actions_bar)
+        self.ci_actions_bar.grid_remove()
+
+        ttk.Separator(self.bottom_dock, orient="horizontal").grid(row=1, column=0, sticky="ew", pady=4)
+        status_row = ttk.Frame(self.bottom_dock)
+        status_row.grid(row=2, column=0, sticky="ew")
+        ttk.Label(status_row, textvariable=self.status, anchor="w").pack(side="left", fill="x", expand=True)
+
+        self.log_drawer = LogDrawer(
+            self.bottom_dock,
+            self._save_log,
+            on_toggle=lambda _expanded: self._schedule_geometry_floor_update(),
+        )
+        self.log_drawer.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        self.save_log_button = self.log_drawer.save_log_button
+        self.log = self.log_drawer.text
+
+        self._set_action_buttons_enabled(False)
+        self._schedule_after(10, self._build_local_basics)
+
+    def _build_local_actions(self, bar: WrappingButtonBar) -> None:
+        self.local_action_buttons: list[ttk.Button] = []
+        specs = [
+            ("Preview", self._estimate, True, "Estimate files, part counts, size, and heuristic tokens without writing files."),
+            ("Split Now", self._split, True, "Scan and generate source parts. Preserves unrelated or modified folders."),
+            ("Verify...", self._verify, False, "Verify SHA-256 digests, metadata, and byte-exact reconstruction."),
+            ("Join...", self._join, False, "Reconstruct a source file from its numbered parts."),
+            ("Clean...", self._clean, False, "Preview and clean only verified Riri-owned output directories."),
+            ("Open Output", self._open_generated_folder, False, "Open the generated result folder from the last Split Now."),
+            ("Cancel", self._cancel_active_operation, False, "Cancel the active operation."),
+        ]
+        for label, cb, primary, tip in specs:
+            btn = ttk.Button(
+                bar, text=label, command=cb,
+                style="Primary.TButton" if primary else "TButton",
+            )
+            bar.add_button(btn)
+            self.local_action_buttons.append(btn)
+            if label == "Open Output":
+                self.open_generated_button = btn
+                btn.configure(state="disabled")
+            elif label == "Cancel":
+                self.cancel_button = btn
+                btn.configure(state="disabled")
+            self._tip(btn, tip)
+

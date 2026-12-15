@@ -1,0 +1,499 @@
+    def _capture_profile(self) -> dict[str, Any]:
+        raw_repo = (
+            dict(self._slot_raw_repo[self.active_profile])
+            if 0 <= self.active_profile < len(self._slot_raw_repo)
+            else {}
+        )
+        captured: dict[str, Any] = {
+            "name": self.profile_name.get().strip() or f"Project {self.active_profile + 1}",
+            "source": normalize_path_text(self.source.get()),
+            "output": normalize_path_text(self.output.get()),
+            "output_is_auto": bool(self.output_is_auto),
+            "output_subfolder": self.output_subfolder.get().strip(),
+            "output_subfolder_enabled": bool(self.output_subfolder_enabled.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
+            "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
+            "clean_to_recycle_bin": bool(self.clean_to_recycle_bin.get()),
+            "strategy": self.strategy.get() or "max_budget",
+            "target_parts": self.target_parts.get(),
+            "max_lines": self.max_lines.get(),
+            "max_bytes_kb": self.max_bytes_kb.get(),
+            "max_tokens": self.max_tokens.get(),
+            "threshold_lines": self.threshold_lines.get(),
+            "threshold_bytes_kb": self.threshold_bytes_kb.get(),
+            "context_lines": self.context_lines.get(),
+            "max_file_mb": self.max_file_mb.get(),
+            "encoding": self.encoding.get().strip() or "auto",
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
+            "ignore_patterns": self.ignore_patterns.get().strip(),
+            "include_sensitive": bool(self.include_sensitive.get()),
+            "force": bool(self.force.get()),
+        }
+        captured.update(raw_repo)
+        return captured
+
+    def _update_profile_buttons(self) -> None:
+        labels_changed = False
+        for index, button in enumerate(self.profile_buttons):
+            name = str(self.profiles[index].get("name", f"Project {index + 1}"))
+            active = " *" if index == self.active_profile and not self.default_preset_active else ""
+            text = f"{index + 1} · {name[:10]}{active}"
+            style = (
+                "ProfileActive.TButton"
+                if (index == self.active_profile and not self.default_preset_active)
+                else "Profile.TButton"
+            )
+            if str(button.cget("text")) != text or str(button.cget("style")) != style:
+                labels_changed = True
+            button.configure(text=text, style=style)
+        if labels_changed and hasattr(self, "profile_preset_bar"):
+            self.profile_preset_bar.relayout()
+
+    def _save_profile(self) -> None:
+        if getattr(self, "busy", False):
+            return
+        if not self.profile_store_writable:
+            msg = self.profile_store_error + " Restore or repair the profile file before saving."
+            if hasattr(self, "local_notice"):
+                self.local_notice.set("error", msg)
+            self.status.set("Profile store is protected.")
+            return
+        captured = self._capture_profile()
+        updated_profiles = list(self.profiles)
+        updated_profiles[self.active_profile] = captured
+        store = {"active_profile": self.active_profile, "profiles": updated_profiles}
+        try:
+            path = save_store(store, preserve_legacy_repo=True)
+        except OSError as exc:
+            if hasattr(self, "local_notice"):
+                self.local_notice.set("error", f"Could not save profile: {exc}")
+            self.status.set("Profile save failed.")
+            return
+        reloaded = load_store(path, preserve_legacy_repo=True)
+        self.profiles = reloaded["profiles"] if reloaded.get("_store_writable", True) else updated_profiles
+        self._slot_raw_repo = [extract_raw_repo_fields(slot) for slot in self.profiles]
+        self.store = {"active_profile": self.active_profile, "profiles": self.profiles}
+        self.default_preset_active = False
+        self.local_profile_dirty = False
+        self._update_profile_buttons()
+        self.status.set(f"Saved {self.profiles[self.active_profile]['name']} to {path}.")
+        self._log(f"[PROFILE] Saved slot {self.active_profile + 1}: {path}")
+
+    def _apply_default_preset(self) -> None:
+        """Apply built-in Local Split baseline transiently without overwriting saved slots."""
+        if getattr(self, "busy", False):
+            return
+        profile_name = self.profile_name.get().strip() or f"Project {self.active_profile + 1}"
+        default_profile = make_default_preset(source=self.source.get(), name=profile_name)
+        saved_profile = self.profiles[self.active_profile]
+        self.profiles[self.active_profile] = default_profile
+        try:
+            self._load_profile(self.active_profile)
+        finally:
+            self.profiles[self.active_profile] = saved_profile
+        self.default_preset_active = True
+        self.local_profile_dirty = False
+        self._update_profile_buttons()
+        self.status.set("Defaults applied for this session. Use Save to store them in the active profile.")
+        self._log(f"[PROFILE] Applied Reset to Defaults on slot {self.active_profile + 1}; saved profile unchanged.")
+
+    def _switch_profile(self, index: int) -> None:
+        if getattr(self, "busy", False):
+            return
+        if index == self.active_profile:
+            if self.default_preset_active:
+                self.default_preset_active = False
+                self._load_profile(index)
+                self.status.set(f"Restored saved {self.profiles[index]['name']} settings.")
+                self._log(f"[PROFILE] Restored saved slot {index + 1}; discarded unsaved defaults.")
+            return
+        dirty = self.local_profile_dirty and not self.default_preset_active
+        if dirty:
+            self.profiles[self.active_profile] = self._capture_profile()
+        elif self.default_preset_active:
+            self._log(f"[PROFILE] Discarded unsaved Reset to Defaults from slot {self.active_profile + 1}.")
+        self.default_preset_active = False
+        self._load_profile(index)
+        self.store = {"active_profile": index, "profiles": self.profiles}
+        if self.profile_store_writable:
+            try:
+                save_store(self.store, preserve_legacy_repo=True)
+            except OSError as exc:
+                self._log(f"[WARN] Could not persist active profile selection: {exc}")
+                if dirty:
+                    self.local_profile_dirty = True
+        self.status.set(f"Loaded {self.profiles[index]['name']}.")
+
+    # ------------------------------------------------------------------
+    # Local Split source probing & operations
+    # ------------------------------------------------------------------
+
+    def _source_changed(self, *_args: Any) -> None:
+        raw = self.source.get().strip().strip('"')
+        self._detected_git_root = ""
+        self.last_generated_folder = None
+        if self.open_generated_button is not None:
+            self.open_generated_button.configure(state="disabled")
+        if self._pending_drop_raw is not None and raw != self._pending_drop_raw:
+            self._pending_drop_raw = None
+        if not self.loading_profile and self.profile_ready and not self.busy:
+            self.local_profile_dirty = True
+        self._schedule_source_probe()
+        if not self.loading_profile and self.output_is_auto:
+            self._update_default_output()
+
+    def _schedule_source_probe(self) -> None:
+        self._source_probe_token += 1
+        token = self._source_probe_token
+        raw = self.source.get().strip().strip('"')
+        self._cancel_after(self._source_probe_after)
+        self._source_probe_after = None
+        if not raw:
+            self._source_kind = "missing"
+            self._update_source_indicator()
+            self._update_extensions_summary()
+            self._apply_widget_states()
+            if hasattr(self, "git_hint_notice"):
+                self.git_hint_notice.clear()
+            return
+        self._source_kind = "checking"
+        self._update_source_indicator()
+        self._apply_widget_states()
+        self._source_probe_after = self._schedule_after(180, self._start_source_probe, raw, token)
+
+    def _start_source_probe(self, raw: str, token: int) -> None:
+        self._source_probe_after = None
+        if self._closing:
+            return
+
+        def worker() -> None:
+            try:
+                kind = source_kind(raw)
+            except OSError:
+                kind = "missing"
+            git_root = ""
+            if kind == "folder":
+                try:
+                    from .repo_scope import detect_repository_root
+
+                    det = detect_repository_root(Path(raw).expanduser())
+                    if det.status == "detected" and det.repository_root is not None:
+                        git_root = str(det.repository_root)
+                except Exception:
+                    git_root = ""
+            self.messages.put(("source_probe_done", (token, raw, kind, git_root)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _normalize_path_field(self, variable: tk.StringVar) -> None:
+        if getattr(self, "busy", False):
+            return
+        raw = variable.get()
+        normalized = normalize_path_text(raw)
+        if raw != normalized:
+            variable.set(normalized)
+
+    def _apply_widget_states(self) -> None:
+        states = compute_local_widget_states(
+            source_kind=self._source_kind,
+            filter_extensions=bool(self.filter_extensions.get()),
+            subfolder_enabled=bool(self.output_subfolder_enabled.get()),
+            strategy=self.strategy.get(),
+            busy=bool(self.busy),
+            engine_active=self._engine_process_active(),
+            mutating=bool(self._ci_mutation_active),
+        )
+        widgets = {
+            "source_entry": getattr(self, "source_entry", None),
+            "source_browse_button": self.source_browse_button,
+            "source_folder_browse_button": self.source_folder_browse_button,
+            "output_entry": getattr(self, "output_entry", None),
+            "output_browse": getattr(self, "output_browse", None),
+            "output_open_button": getattr(self, "output_open_button", None),
+            "output_subfolder_check": getattr(self, "output_subfolder_check", None),
+            "output_subfolder_entry": getattr(self, "output_subfolder_entry", None),
+            "include_subfolders_check": getattr(self, "include_subfolders_check", None),
+            "filter_extensions_check": getattr(self, "filter_extensions_check", None),
+            "extensions_edit_button": getattr(self, "extensions_edit_button", None),
+            "encoding_combo": getattr(self, "encoding_combo", None),
+            "ignore_entry": getattr(self, "ignore_entry", None),
+            "max_file_entry": getattr(self, "max_file_entry", None),
+            "include_sensitive_check": getattr(self, "include_sensitive_check", None),
+            "force_check": getattr(self, "force_check", None),
+            "extended_context_check": getattr(self, "extended_context_check", None),
+            "group_parts_check": getattr(self, "group_parts_check", None),
+            "create_gitignore_check": getattr(self, "create_gitignore_check", None),
+            "clean_to_recycle_bin_check": getattr(self, "clean_to_recycle_bin_check", None),
+            "parts_entry": getattr(self, "parts_entry", None),
+            "parts_label": getattr(self, "parts_label", None),
+            "profile_save_button": self.profile_save_button,
+            "profile_name_entry": self.profile_name_entry,
+            "reset_defaults_button": self.default_preset_button,
+            "cancel_button": self.cancel_button,
+        }
+        for name, widget in widgets.items():
+            if widget is not None:
+                try:
+                    widget.configure(state=states[name])
+                except tk.TclError:
+                    pass
+        for button in self.profile_buttons:
+            try:
+                button.configure(state=states["profile_buttons"])
+            except tk.TclError:
+                pass
+        for button in (getattr(self, "local_ws_button", None), getattr(self, "ci_ws_button", None)):
+            if button is not None:
+                try:
+                    button.configure(state=states["workspace_switcher"])
+                except tk.TclError:
+                    pass
+        for button in getattr(self, "local_action_buttons", []):
+            if button in {self.open_generated_button, self.cancel_button}:
+                continue
+            try:
+                button.configure(state=states["local_actions"])
+            except tk.TclError:
+                pass
+        if self.open_generated_button is not None and not self.busy:
+            try:
+                self.open_generated_button.configure(
+                    state="normal" if self.last_generated_folder is not None else "disabled"
+                )
+            except tk.TclError:
+                pass
+
+    def _source_options_changed(self) -> None:
+        self._update_extensions_summary()
+        self._apply_widget_states()
+        self._clear_metrics()
+
+    def _update_source_indicator(self) -> None:
+        raw = self.source.get().strip().strip('"')
+        if not raw:
+            color, label = "#8A8F98", "NO SOURCE"
+        elif self._source_kind == "checking":
+            color, label = "#9A8B45", "CHECKING"
+        elif self._source_kind == "file":
+            color, label = "#28A45B", "FILE · 1"
+        elif self._source_kind == "folder":
+            color, label = "#2788D8", "FOLDER · 1"
+        else:
+            color, label = "#D9534F", "NOT FOUND"
+        try:
+            self.source_lamp.itemconfigure(self.source_lamp_dot, fill=color)
+        except tk.TclError:
+            pass
+        self.source_mode.set(label)
+
+    def _handle_drop(self, items: list[str]) -> None:
+        if getattr(self, "busy", False) or getattr(self, "_ci_mutation_active", False):
+            return
+        try:
+            source = single_drop_path(items)
+        except ValueError as exc:
+            self.status.set("Drag-and-drop was not accepted.")
+            if hasattr(self, "local_notice"):
+                self.local_notice.set("warning", str(exc))
+            return
+        raw = normalize_path_text(source)
+        if self.active_workspace == "ci":
+            self.ci_repo_path.set(raw)
+            self._ci_refresh_repository(Path(raw), remember=True)
+            return
+        self.output_is_auto = True
+        self._pending_drop_raw = raw
+        self.source.set(raw)
+        self._clear_metrics()
+        self.status.set("Checking dropped source path in the background...")
+        self._update_profile_buttons()
+
+    def _output_changed(self, *_args: Any) -> None:
+        if not self.loading_profile and not self.updating_output:
+            self.output_is_auto = False
+            if self.profile_ready and not self.busy:
+                self.local_profile_dirty = True
+
+    def _browse_file(self) -> None:
+        if getattr(self, "busy", False):
+            return
+        chosen = filedialog.askopenfilename(title="Choose a source file")
+        if chosen:
+            self.source.set(normalize_path_text(chosen))
+            self.output_is_auto = True
+            self._update_default_output()
+
+    def _browse_folder(self) -> None:
+        if getattr(self, "busy", False):
+            return
+        chosen = filedialog.askdirectory(title="Choose a source folder", mustexist=True)
+        if chosen:
+            self.source.set(normalize_path_text(chosen))
+            self.output_is_auto = True
+            self._update_default_output()
+
+    def _browse_output(self) -> None:
+        if self.busy:
+            return
+        chosen = filedialog.askdirectory(title="Choose an output folder", mustexist=False)
+        if chosen:
+            self.output.set(normalize_path_text(chosen))
+            self.output_is_auto = False
+
+    def _open_output_folder(self) -> None:
+        try:
+            base_text = normalize_path_text(self.output.get())
+            if not base_text:
+                raise ValueError("Choose an output folder first.")
+            base = Path(base_text).expanduser()
+            selected = resolve_output_path(
+                base,
+                bool(self.output_subfolder_enabled.get()),
+                self.output_subfolder.get(),
+            )
+        except ValueError as exc:
+            self.local_notice.set("error", str(exc))
+            return
+
+        self.status.set("Checking output folder in the background...")
+
+        def worker() -> None:
+            try:
+                if selected.is_dir():
+                    folder = selected
+                elif base.is_dir():
+                    folder = base
+                else:
+                    folder = base.parent
+                if not folder.is_dir():
+                    raise ValueError(f"No existing folder is available to open: {folder}")
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except (OSError, ValueError) as exc:
+                self.messages.put(("open_folder_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_generated_folder(self) -> None:
+        folder = self.last_generated_folder
+        if folder is None:
+            self.local_notice.set("info", "Run Split Now or Clean first.")
+            return
+        self.status.set("Opening generated result folder...")
+
+        def worker() -> None:
+            try:
+                if not folder.is_dir():
+                    raise ValueError(f"The generated folder no longer exists: {folder}")
+                if sys.platform == "win32":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                self.messages.put(("open_folder_done", str(folder)))
+            except (OSError, ValueError) as exc:
+                self.messages.put(("open_folder_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_default_output(self) -> None:
+        raw = self.source.get().strip().strip('"')
+        if not raw:
+            return
+        path = Path(normalize_path_text(raw)).expanduser()
+        base = path.parent
+        self.updating_output = True
+        self.output.set(normalize_path_text(base))
+        self.updating_output = False
+
+    def _update_strategy(self) -> None:
+        state = "normal" if self.strategy.get() == "exact_parts" else "disabled"
+        try:
+            self.parts_label.configure(state=state)
+            self.parts_entry.configure(state=state)
+        except tk.TclError:
+            pass
+
+    def _clear_metrics(self) -> None:
+        for value in self.metrics.values():
+            value.set("—")
+        self.estimate_note.set("Run Preview for approximate file, part, size, and token projections.")
+        if self.estimate_tree is not None:
+            for item in self.estimate_tree.get_children(""):
+                self.estimate_tree.delete(item)
+
+    def _read_settings(self) -> dict[str, Any]:
+        source_text = normalize_path_text(self.source.get())
+        output_text = normalize_path_text(self.output.get())
+        if not source_text:
+            raise ValueError("Choose a source file or folder.")
+        if self._source_kind == "checking":
+            raise ValueError("Riri is still checking the source path. Please try again in a moment.")
+        if self._source_kind not in {"file", "folder"}:
+            raise ValueError(f"Source path is not an existing file or folder: {source_text}")
+        source = Path(source_text).expanduser()
+        if not output_text:
+            raise ValueError("Choose an output folder.")
+        output_base = Path(output_text).expanduser()
+        output = resolve_output_path(
+            output_base,
+            bool(self.output_subfolder_enabled.get()),
+            self.output_subfolder.get(),
+        )
+
+        def integer(label: str, raw: str, minimum: int) -> int:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{label} must be a whole number.") from None
+            if value < minimum:
+                raise ValueError(f"{label} must be at least {minimum}.")
+            return value
+
+        try:
+            max_mb = float(self.max_file_mb.get())
+        except (TypeError, ValueError):
+            raise ValueError("Maximum source file size must be a number.") from None
+        if not math.isfinite(max_mb) or max_mb < 0:
+            raise ValueError("Maximum source file size must be a finite, non-negative number.")
+        if 0 < max_mb < 0.01:
+            raise ValueError("Maximum source file size must be 0 or at least 0.01 MiB.")
+
+        strategy = self.strategy.get()
+        if strategy not in {"max_budget", "exact_parts"}:
+            raise ValueError("Choose a valid split strategy.")
+        return {
+            "source": source,
+            "source_kind": self._source_kind,
+            "output": output,
+            "output_base": output_base,
+            "strategy": strategy,
+            "target_parts": integer("Exact part count", self.target_parts.get(), 2),
+            "max_lines": integer("Maximum lines per part", self.max_lines.get(), 1),
+            "max_bytes": integer("Maximum part size (KiB)", self.max_bytes_kb.get(), 1) * 1024,
+            "max_tokens": integer("Maximum estimated tokens", self.max_tokens.get(), 1),
+            "threshold_lines": integer("Split threshold (lines)", self.threshold_lines.get(), 0),
+            "threshold_bytes": integer("Split threshold (KiB)", self.threshold_bytes_kb.get(), 0) * 1024,
+            "context_lines": integer("Context lines", self.context_lines.get(), 0),
+            "max_file_mb": max_mb,
+            "encoding": self.encoding.get().strip() or "auto",
+            "extensions": self.extensions.get().strip() or DEFAULT_EXTENSIONS_TEXT,
+            "ignore_patterns": self.ignore_patterns.get().strip(),
+            "include_sensitive": bool(self.include_sensitive.get()),
+            "force": bool(self.force.get()),
+            "include_subfolders": bool(self.include_subfolders.get()),
+            "filter_extensions": bool(self.filter_extensions.get()),
+            "extended_context": bool(self.extended_context.get()),
+            "group_multi_file_parts": bool(self.group_multi_file_parts.get()),
+            "create_gitignore": bool(self.create_gitignore.get()),
+        }
+

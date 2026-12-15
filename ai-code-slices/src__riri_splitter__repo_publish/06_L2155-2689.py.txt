@@ -1,0 +1,535 @@
+def publish_v2_handoff(
+    repository_root: Path,
+    requested_handoff_rel: str,
+    run_id: str,
+    build_stage: Callable[[Path, str, str, Optional[str]], dict[str, Any]],
+    *,
+    emit_root_pointer: bool = True,
+    render_pointer: Optional[Callable[[str], bytes]] = None,
+    on_collision: str = "fail",
+    full_integrity: bool = False,
+    source_snapshots: Sequence[HashSnapshot | StatSnapshot] = (),
+    lock_dir: Optional[Path] = None,
+    ledger_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+    fault_hook: Optional[Callable[[str], None]] = None,
+    doc_banner_mode: str = "off",
+    doc_context: Optional[dict[str, Any]] = None,
+) -> PublishResult:
+    """Two-phase transactional publish for v2.0 Repository Mode (AI-Only or Full Integrity)."""
+    _validate_run_id(run_id)
+    root = Path(os.path.realpath(os.fspath(repository_root)))
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        root_info = os.lstat(root)
+        if _is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
+            raise PublishSafetyError("repository_root changed or became unsafe.")
+
+        orphan_state = inspect_v2_orphans_for_repo(root, ledger_dir=ledger_dir)
+        if orphan_state.status == "orphans_pending_recovery":
+            raise OrphansPendingRecovery()
+
+        resolved = resolve_v2_target(
+            root,
+            requested_handoff_rel,
+            emit_root_pointer=emit_root_pointer,
+            on_collision=on_collision,
+            full_integrity=full_integrity,
+            ledger_dir=ledger_dir,
+        )
+        allocated_rel = resolved.allocated_handoff_rel
+        allocated_ptr = resolved.allocated_pointer_rel
+        effective_emit_root_pointer = bool(emit_root_pointer)
+
+        with repo_ledger.ledger_lock(root, allocated_rel, ledger_dir=ledger_dir, timeout=lock_timeout):
+            reserved_dir_path: Optional[Path] = None
+            reserved_ptr_path: Optional[Path] = None
+            if resolved.needs_dir_alloc:
+                allocated_rel, reserved_dir_path = _atomic_reserve_sibling_dir(root, resolved.requested_handoff_rel, allocated_rel)
+            if resolved.needs_ptr_alloc and allocated_ptr is not None:
+                allocated_ptr, reserved_ptr_path = _atomic_reserve_sibling_pointer(root, allocated_ptr)
+
+            destination = root.joinpath(*allocated_rel.split("/"))
+            stage_dir = root / f"{_STAGE_PREFIX}{run_id}"
+            prev_dir = root / f"{_PREV_PREFIX}{run_id}"
+            if os.path.lexists(stage_dir) or os.path.lexists(prev_dir):
+                raise PublishSafetyError("Run-specific stage or previous-generation path already exists.")
+
+            created_parents: list[Path] = []
+            stage_created = False
+            preserve_stage = False
+            stage_reserved = False
+            crash_after_directory_swap = False
+            created_new_backups: list[str] = []
+            try:
+                previous_entry = resolved.existing_entry
+                doc_plans, doc_warnings, missing_prev_backups = _prepare_doc_mutations(
+                    root, allocated_rel, doc_banner_mode, previous_entry,
+                )
+                planned_injected_docs = tuple(p.rel_path for p in doc_plans if p.action == "inject")
+                planned_stripped_docs = tuple(p.rel_path for p in doc_plans if p.action == "strip")
+                new_ptr_record: Optional[dict[str, Any]] = None
+                if planned_injected_docs:
+                    effective_emit_root_pointer = False
+                    if reserved_ptr_path is not None:
+                        _assert_no_reparse_points(reserved_ptr_path, require_exists=True)
+                        reserved_info = os.lstat(reserved_ptr_path)
+                        if _is_reparse(reserved_ptr_path, reserved_info) or not stat.S_ISREG(reserved_info.st_mode) or reserved_info.st_size != 0:
+                            raise PublishSafetyError("Reserved root pointer changed before doc-banner suppression.")
+                        os.unlink(reserved_ptr_path)
+                        reserved_ptr_path = None
+                    allocated_ptr = None
+                    new_ptr_record = None
+                if doc_context is not None:
+                    doc_context["injected_docs"] = planned_injected_docs
+                    doc_context["stripped_docs"] = planned_stripped_docs
+                    doc_context["doc_warnings"] = tuple(doc_warnings)
+
+                repo_ledger.save_stage_reservation(
+                    root, stage_dir.name, run_id, ledger_dir=ledger_dir,
+                )
+                stage_reserved = True
+                os.mkdir(stage_dir)
+                stage_created = True
+                if full_integrity:
+                    _write_new_file(stage_dir / HANDOFF_MARKER_FILENAME, _provisional_marker(run_id))
+
+                stage_meta = build_stage(stage_dir, run_id, allocated_rel, allocated_ptr)
+                ledger_owned_artifacts = dict(stage_meta["owned_artifacts"])
+                if full_integrity:
+                    if not os.path.lexists(stage_dir / HANDOFF_MANIFEST_FILENAME):
+                        raise PublishSafetyError("Full Integrity build_stage did not write handoff-manifest.json.")
+                    _finalize_stage(stage_dir, run_id)
+                    for meta_name in (HANDOFF_MARKER_FILENAME, HANDOFF_MANIFEST_FILENAME):
+                        meta_path = stage_dir / meta_name
+                        m_digest, m_size = hash_source_raw(meta_path)
+                        ledger_owned_artifacts[meta_name] = {
+                            "sha256": m_digest,
+                            "byte_size": m_size,
+                        }
+
+                _revalidate_snapshots(tuple(source_snapshots))
+                _assert_no_reparse_points(stage_dir, require_exists=True)
+                stage_info = os.lstat(stage_dir)
+                if _is_reparse(stage_dir, stage_info) or not stat.S_ISDIR(stage_info.st_mode):
+                    raise PublishSafetyError("Staging directory changed into an unsafe object.")
+
+                parent = destination.parent
+                if os.path.lexists(parent):
+                    _assert_no_reparse_points(parent, require_exists=True)
+                    parent_info = os.lstat(parent)
+                    if _is_reparse(parent, parent_info) or not stat.S_ISDIR(parent_info.st_mode):
+                        raise PublishSafetyError("Handoff parent is not a safe directory.")
+                else:
+                    parent_rel = Path(allocated_rel).parent.as_posix()
+                    created_parents = _ensure_nested_parents(root, "" if parent_rel == "." else parent_rel)
+                    parent_info = os.lstat(parent)
+                if stage_info.st_dev != parent_info.st_dev:
+                    raise PublishSafetyError("Staging directory and handoff parent are not on the same volume.")
+
+                pointer_bytes = b""
+                if allocated_ptr is not None:
+                    if render_pointer is None:
+                        raise PublishSafetyError("render_pointer callback is required when allocated_ptr is set.")
+                    pointer_bytes = render_pointer(allocated_rel)
+                    new_ptr_record = {
+                        "rel_path": allocated_ptr,
+                        "sha256": hashlib.sha256(pointer_bytes).hexdigest(),
+                        "byte_size": len(pointer_bytes),
+                    }
+
+                previous_entry = resolved.existing_entry
+                previous_ptr_record = previous_entry.get("root_pointer") if previous_entry else None
+                previous_doc_injections: dict[str, dict[str, Any]] = (
+                    dict(previous_entry.get("doc_injections", {}))
+                    if isinstance(previous_entry, Mapping) and isinstance(previous_entry.get("doc_injections"), Mapping)
+                    else {}
+                )
+                previous_pointer_bytes: Optional[bytes] = None
+                if isinstance(previous_ptr_record, Mapping):
+                    prev_ptr_path = root / str(previous_ptr_record["rel_path"])
+                    if os.path.lexists(prev_ptr_path):
+                        try:
+                            previous_pointer_bytes = _read_raw_bounded(prev_ptr_path, repo_doc_banner.MAX_DOC_BYTES)
+                        except (OSError, PublishError):
+                            previous_pointer_bytes = None
+
+                # Pre-Phase 1: Persist initial .bak snapshots ONLY when previous_entry does not
+                # already carry an active doc_injections record matching an intact .bak file.
+                new_doc_injections: dict[str, dict[str, Any]] = {}
+                pending_doc_actions: list[dict[str, Any]] = []
+                backups_dir = repo_ledger.resolve_backup_dir(root, ledger_dir=ledger_dir, create=False)
+                for plan_item in doc_plans:
+                    prev_rec = previous_doc_injections.get(plan_item.rel_path)
+                    if plan_item.action == "inject":
+                        reuse_existing_bak = False
+                        if isinstance(prev_rec, Mapping) and isinstance(prev_rec.get("backup_filename"), str):
+                            existing_bak_path = backups_dir / prev_rec["backup_filename"]
+                            if os.path.lexists(existing_bak_path):
+                                try:
+                                    binfo = os.lstat(existing_bak_path)
+                                    reuse_existing_bak = (
+                                        not _is_reparse(existing_bak_path, binfo)
+                                        and stat.S_ISREG(binfo.st_mode)
+                                        and getattr(binfo, "st_nlink", 1) <= 1
+                                    )
+                                except OSError:
+                                    reuse_existing_bak = False
+                        if reuse_existing_bak and isinstance(prev_rec, Mapping):
+                            backup_filename = str(prev_rec["backup_filename"])
+                            original_sha256 = str(prev_rec["original_sha256"])
+                            original_byte_size = int(prev_rec["original_byte_size"])
+                            created_new = False
+                        else:
+                            backup_bytes = plan_item.pre_bytes
+                            if plan_item.had_existing_block:
+                                backup_bytes, _ = repo_doc_banner.strip_banner_bytes(
+                                    plan_item.pre_bytes,
+                                    rel_path=plan_item.rel_path,
+                                    target=plan_item.target,
+                                    expected_handoff_rel=(str(prev_rec.get("handoff_rel")) if isinstance(prev_rec, Mapping) else None),
+                                    backup_filename=(str(prev_rec.get("backup_filename")) if isinstance(prev_rec, Mapping) else None),
+                                )
+                            backup_filename = repo_ledger.write_doc_backup(
+                                root, allocated_rel, plan_item.rel_path, backup_bytes, ledger_dir=ledger_dir,
+                            )
+                            created_new_backups.append(backup_filename)
+                            original_sha256 = str(prev_rec.get("original_sha256")) if isinstance(prev_rec, Mapping) and prev_rec.get("original_sha256") else hashlib.sha256(backup_bytes).hexdigest()
+                            original_byte_size = int(prev_rec.get("original_byte_size")) if isinstance(prev_rec, Mapping) and prev_rec.get("original_byte_size") is not None else len(backup_bytes)
+                            created_new = True
+                        new_doc_injections[plan_item.rel_path] = {
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": allocated_rel,
+                            "injected_text": plan_item.injected_text,
+                            "original_sha256": original_sha256,
+                            "expected_stripped_sha256": plan_item.expected_stripped_sha256,
+                            "original_byte_size": original_byte_size,
+                            "post_inject_sha256": plan_item.post_sha256,
+                            "post_inject_byte_size": plan_item.post_byte_size,
+                            "backup_filename": backup_filename,
+                        }
+                        pending_doc_actions.append({
+                            "action": "inject",
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": allocated_rel,
+                            "pre_sha256": plan_item.pre_sha256,
+                            "pre_byte_size": plan_item.pre_byte_size,
+                            "post_sha256": plan_item.post_sha256,
+                            "post_byte_size": plan_item.post_byte_size,
+                            "injected_text": plan_item.injected_text,
+                            "backup_filename": backup_filename,
+                            "created_new_backup": created_new,
+                        })
+                    else:
+                        strip_bak = str(prev_rec.get("backup_filename", "")) if isinstance(prev_rec, Mapping) else ""
+                        pending_doc_actions.append({
+                            "action": "strip",
+                            "rel_path": plan_item.rel_path,
+                            "target": plan_item.target,
+                            "handoff_rel": plan_item.handoff_rel,
+                            "pre_sha256": plan_item.pre_sha256,
+                            "pre_byte_size": plan_item.pre_byte_size,
+                            "post_sha256": plan_item.post_sha256,
+                            "post_byte_size": plan_item.post_byte_size,
+                            "injected_text": plan_item.injected_text,
+                            "backup_filename": strip_bak,
+                            "created_new_backup": False,
+                        })
+
+                repo_key = repo_ledger.canonical_repo_key(root)
+                now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                pending_payload: dict[str, Any] = {
+                    "run_id": run_id,
+                    "updated_at_utc": now_utc,
+                    "stage_dir_name": stage_dir.name,
+                    "prev_dir_name": prev_dir.name,
+                    "handoff_rel": allocated_rel,
+                    "requested_handoff_rel": resolved.requested_handoff_rel,
+                    "owned_dirs": list(stage_meta["owned_dirs"]),
+                    "owned_artifacts": ledger_owned_artifacts,
+                    "split_sources": list(stage_meta["split_sources"]),
+                    "mapped_sources": list(stage_meta["mapped_sources"]),
+                    "root_pointer": new_ptr_record,
+                    "previous_root_pointer": previous_ptr_record,
+                    "doc_injections": new_doc_injections,
+                    "previous_doc_injections": previous_doc_injections,
+                    "doc_actions": pending_doc_actions,
+                    "allocated_new_dir": bool(reserved_dir_path is not None),
+                    "allocated_new_ptr": bool(reserved_ptr_path is not None),
+                    "full_integrity": bool(full_integrity),
+                    "layout_version": int(stage_meta.get("layout_version", 3)),
+                    "pack_manifests_included": bool(stage_meta.get("pack_manifests_included", False)),
+                    "map_hashes": bool(stage_meta.get("map_hashes", False)),
+                    "git_head_sha": stage_meta.get("git_head_sha"),
+                    "git_ref": stage_meta.get("git_ref"),
+                    "git_dirty": stage_meta.get("git_dirty"),
+                }
+
+                # Phase 1: Persist pending_publish in external ledger while keeping active intact.
+                ledger_record: dict[str, Any] = {
+                    "schema_version": repo_ledger.SCHEMA_VERSION,
+                    "tool_id": "riri_splitter",
+                    "repo_key": repo_key,
+                    "repo_root_canonical": str(root),
+                    "git_common_dir": stage_meta.get("git_common_dir"),
+                    "handoff_rel": allocated_rel,
+                    "requested_handoff_rel": resolved.requested_handoff_rel,
+                    "run_id": previous_entry.get("run_id") if previous_entry else None,
+                    "updated_at_utc": now_utc,
+                    "owned_dirs": list(previous_entry.get("owned_dirs", [])) if previous_entry else [],
+                    "owned_artifacts": dict(previous_entry.get("owned_artifacts", {})) if previous_entry else {},
+                    "split_sources": list(previous_entry.get("split_sources", [])) if previous_entry else [],
+                    "mapped_sources": list(previous_entry.get("mapped_sources", [])) if previous_entry else [],
+                    "root_pointer": previous_ptr_record,
+                    "doc_injections": previous_doc_injections,
+                    "full_integrity": bool(previous_entry.get("full_integrity", False)) if previous_entry else bool(full_integrity),
+                    "layout_version": int(previous_entry.get("layout_version", stage_meta.get("layout_version", 3))) if previous_entry else int(stage_meta.get("layout_version", 3)),
+                    "pack_manifests_included": bool(previous_entry.get("pack_manifests_included", False)) if previous_entry else bool(stage_meta.get("pack_manifests_included", False)),
+                    "map_hashes": bool(previous_entry.get("map_hashes", False)) if previous_entry else bool(stage_meta.get("map_hashes", False)),
+                    "pending_clean": False,
+                    "pending_publish": pending_payload,
+                }
+                repo_ledger.save_ledger_entry(root, allocated_rel, ledger_record, ledger_dir=ledger_dir)
+
+                if fault_hook is not None:
+                    fault_hook("before_swap")
+
+                # Phase 2: Atomic swap of handoff directory + pointer file.
+                if reserved_dir_path is not None:
+                    _assert_no_reparse_points(reserved_dir_path, require_exists=True)
+                    rinfo = os.lstat(reserved_dir_path)
+                    if _is_reparse(reserved_dir_path, rinfo) or not stat.S_ISDIR(rinfo.st_mode) or any(reserved_dir_path.iterdir()):
+                        raise PublishSafetyError("Reserved sibling handoff directory changed before promotion.")
+                    os.rmdir(reserved_dir_path)
+                    reserved_dir_path = None
+                elif os.path.lexists(destination):
+                    _assert_no_reparse_points(destination, require_exists=True)
+                    current_info = os.lstat(destination)
+                    if _is_reparse(destination, current_info) or not stat.S_ISDIR(current_info.st_mode):
+                        raise PublishSafetyError("handoff_root became a reparse point or non-directory.")
+                    _retry_operation(lambda: os.rename(destination, prev_dir))
+
+                if os.path.lexists(destination):
+                    preserve_stage = os.path.lexists(prev_dir)
+                    raise PublishSwapError(
+                        "Destination appeared before stage promotion; refusing to overwrite it.",
+                        rolled_back=not preserve_stage,
+                        prev_dir=prev_dir if preserve_stage else None,
+                        stage_dir=stage_dir,
+                    )
+
+                try:
+                    _retry_operation(lambda: os.rename(stage_dir, destination))
+                    stage_created = False
+                    if fault_hook is not None:
+                        try:
+                            fault_hook("after_directory_swap")
+                        except BaseException:
+                            crash_after_directory_swap = True
+                            raise
+                    if allocated_ptr is not None:
+                        _write_pointer_atomic(root, allocated_ptr, pointer_bytes, run_id)
+                        reserved_ptr_path = None
+                    if previous_ptr_record is not None and (
+                        allocated_ptr is None or str(previous_ptr_record["rel_path"]) != allocated_ptr
+                    ):
+                        old_ptr = root / str(previous_ptr_record["rel_path"])
+                        if os.path.lexists(old_ptr) and _verify_pointer_matches_record(root, previous_ptr_record):
+                            os.unlink(old_ptr)
+                except BaseException as swap_exc:
+                    if crash_after_directory_swap:
+                        preserve_stage = True
+                        raise
+                    if os.path.lexists(prev_dir):
+                        try:
+                            if os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                _retry_operation(lambda: os.rename(destination, stage_dir))
+                                stage_created = True
+                            if not os.path.lexists(destination):
+                                _retry_operation(lambda: os.rename(prev_dir, destination))
+                        except OSError:
+                            preserve_stage = True
+                            raise
+                    elif os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                        try:
+                            _retry_operation(lambda: os.rename(destination, stage_dir))
+                            stage_created = True
+                        except OSError:
+                            preserve_stage = True
+                    raise swap_exc
+
+                if fault_hook is not None:
+                    fault_hook("after_swap")
+
+                # Phase 2b: Apply doc banner injections/strips with TOCTOU guard and in-process unwind.
+                applied_docs: list[repo_doc_banner.DocMutationPlan] = []
+                for idx, plan_item in enumerate(doc_plans):
+                    if idx == 0 and fault_hook is not None:
+                        fault_hook("before_doc_inject")
+                    elif idx > 0 and fault_hook is not None:
+                        fault_hook("between_docs")
+                    try:
+                        repo_doc_banner.atomic_write_doc_with_toctou_guard(
+                            root,
+                            plan_item.rel_path,
+                            plan_item.post_bytes,
+                            expected_pre_sha256=plan_item.pre_sha256,
+                            expected_pre_size=plan_item.pre_byte_size,
+                            expected_st_mode=plan_item.st_mode,
+                            expected_st_dev=plan_item.st_dev,
+                            expected_st_ino=plan_item.st_ino,
+                            retry_fn=_retry_operation,
+                        )
+                        applied_docs.append(plan_item)
+                    except (OSError, repo_doc_banner.DocBannerError) as doc_exc:
+                        # Clean in-process unwind using exact pre-run in-memory bytes; if unwinding
+                        # fails, preserve pending_publish + prev_dir untouched for --recover-orphans.
+                        unwind_ok = True
+                        for rev in reversed(applied_docs):
+                            try:
+                                repo_doc_banner.atomic_write_doc_with_toctou_guard(
+                                    root,
+                                    rev.rel_path,
+                                    rev.pre_bytes,
+                                    expected_pre_sha256=rev.post_sha256,
+                                    expected_pre_size=rev.post_byte_size,
+                                    expected_st_mode=rev.st_mode,
+                                    retry_fn=_retry_operation,
+                                )
+                            except Exception:
+                                unwind_ok = False
+                        if unwind_ok:
+                            try:
+                                if allocated_ptr is not None and (
+                                    previous_ptr_record is None
+                                    or str(previous_ptr_record["rel_path"]) != allocated_ptr
+                                ):
+                                    p_new = root / allocated_ptr
+                                    if os.path.lexists(p_new):
+                                        os.unlink(p_new)
+                                if previous_ptr_record is not None and previous_pointer_bytes is not None:
+                                    _write_pointer_atomic(
+                                        root, str(previous_ptr_record["rel_path"]), previous_pointer_bytes, run_id,
+                                    )
+                                if os.path.lexists(prev_dir):
+                                    if os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                        _retry_operation(lambda: os.rename(destination, stage_dir))
+                                        stage_created = True
+                                    if not os.path.lexists(destination):
+                                        _retry_operation(lambda: os.rename(prev_dir, destination))
+                                elif os.path.lexists(destination) and not os.path.lexists(stage_dir):
+                                    _retry_operation(lambda: os.rename(destination, stage_dir))
+                                    stage_created = True
+                                # Clean up newly created backups and clear pending_publish.
+                                for bak_name in created_new_backups:
+                                    try:
+                                        repo_ledger.delete_doc_backup(root, bak_name, ledger_dir=ledger_dir)
+                                    except (OSError, repo_ledger.LedgerError):
+                                        pass
+                                if previous_entry is None:
+                                    repo_ledger.delete_ledger_entry(root, allocated_rel, ledger_dir=ledger_dir)
+                                else:
+                                    restored_ledger = dict(previous_entry)
+                                    restored_ledger["pending_publish"] = None
+                                    repo_ledger.save_ledger_entry(root, allocated_rel, restored_ledger, ledger_dir=ledger_dir)
+                                preserve_stage = False
+                            except Exception:
+                                preserve_stage = True
+                        else:
+                            preserve_stage = True
+                        exit_code = doc_exc.exit_code if isinstance(doc_exc, repo_doc_banner.DocBannerError) else 2
+                        raise PublishSafetyError(str(doc_exc), exit_code) from doc_exc
+
+                # Phase 3: Promote pending_publish -> active in external ledger.
+                active_record = dict(ledger_record)
+                active_record["run_id"] = run_id
+                active_record["owned_dirs"] = list(pending_payload["owned_dirs"])
+                active_record["owned_artifacts"] = dict(pending_payload["owned_artifacts"])
+                active_record["split_sources"] = list(pending_payload["split_sources"])
+                active_record["mapped_sources"] = list(pending_payload["mapped_sources"])
+                active_record["root_pointer"] = new_ptr_record
+                active_record["doc_injections"] = new_doc_injections
+                active_record["full_integrity"] = bool(full_integrity)
+                active_record["layout_version"] = int(pending_payload.get("layout_version", 3))
+                active_record["pack_manifests_included"] = bool(pending_payload["pack_manifests_included"])
+                active_record["map_hashes"] = bool(pending_payload["map_hashes"])
+                active_record["git_head_sha"] = stage_meta.get("git_head_sha")
+                active_record["git_ref"] = stage_meta.get("git_ref")
+                active_record["git_dirty"] = stage_meta.get("git_dirty")
+                active_record["pending_publish"] = None
+                active_record["pending_clean"] = False
+                repo_ledger.save_ledger_entry(root, allocated_rel, active_record, ledger_dir=ledger_dir)
+                repo_ledger.delete_stage_reservation(root, stage_dir.name, ledger_dir=ledger_dir)
+                stage_reserved = False
+
+                # Delete backups for any docs stripped/removed in this run AFTER ledger promotion.
+                for act in pending_doc_actions:
+                    if act["action"] == "strip" and act.get("backup_filename"):
+                        try:
+                            repo_ledger.delete_doc_backup(root, str(act["backup_filename"]), ledger_dir=ledger_dir)
+                        except (OSError, repo_ledger.LedgerError):
+                            pass
+                for bak_name in missing_prev_backups:
+                    try:
+                        repo_ledger.delete_doc_backup(root, bak_name, ledger_dir=ledger_dir)
+                    except (OSError, repo_ledger.LedgerError):
+                        pass
+
+                # Phase 4: Remove previous backup directory.
+                warnings: list[str] = list(doc_warnings)
+                leftover: Optional[Path] = None
+                if os.path.lexists(prev_dir):
+                    try:
+                        _remove_unverified_stage_tree(prev_dir)
+                    except PublishError:
+                        warnings.append("Previous handoff could not be safely deleted; backup preserved")
+                        leftover = prev_dir
+                return PublishResult(
+                    destination,
+                    run_id,
+                    tuple(warnings),
+                    leftover,
+                    0,
+                    injected_docs=planned_injected_docs,
+                    stripped_docs=planned_stripped_docs,
+                )
+            except BaseException:
+                if reserved_dir_path is not None and os.path.isdir(reserved_dir_path):
+                    try:
+                        if not any(reserved_dir_path.iterdir()):
+                            os.rmdir(reserved_dir_path)
+                    except OSError:
+                        pass
+                if reserved_ptr_path is not None and os.path.isfile(reserved_ptr_path):
+                    try:
+                        if os.lstat(reserved_ptr_path).st_size == 0:
+                            os.unlink(reserved_ptr_path)
+                    except OSError:
+                        pass
+                if stage_created and not preserve_stage and os.path.lexists(stage_dir):
+                    try:
+                        _remove_unverified_stage_tree(stage_dir)
+                    except (OSError, PublishError):
+                        preserve_stage = True
+                if stage_reserved and not preserve_stage and not os.path.lexists(stage_dir):
+                    try:
+                        repo_ledger.delete_stage_reservation(root, stage_dir.name, ledger_dir=ledger_dir)
+                    except (OSError, repo_ledger.LedgerError):
+                        pass
+                if not preserve_stage:
+                    _unwind_created_parents(created_parents)
+                raise
+
+
+__all__ = [
+    "AmbiguousOrphansError", "FILE_CHUNK_BYTES", "HANDOFF_MANIFEST_FILENAME", "HANDOFF_MARKER_FILENAME",
+    "HashSnapshot", "HandoffInspection", "MAX_HANDOFF_MANIFEST_BYTES", "MAX_MARKER_BYTES",
+    "OrphanEntry", "OrphanInspection", "OrphansPendingRecovery", "PublishCollisionError", "PublishError",
+    "PublishLockError", "PublishResult", "PublishSafetyError", "PublishSwapError", "RUN_ID_RE",
+    "ResolvedV2Target", "SourceDriftError", "StatSnapshot", "hash_source_raw",
+    "inspect_handoff_destination", "inspect_orphaned_handoff_dirs", "inspect_v2_orphans_for_repo",
+    "make_run_id", "marker_identity_sha256", "publish_handoff", "publish_v2_handoff",
+    "reclaim_orphaned_handoff_dirs", "reclaim_v2_orphans", "resolve_v2_target",
+    "write_handoff_manifest",
+]

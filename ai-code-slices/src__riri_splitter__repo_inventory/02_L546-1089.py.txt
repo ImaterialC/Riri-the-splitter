@@ -1,0 +1,544 @@
+def _git_handoff_visibility(
+    context: _GitContext,
+    scope: Any,
+    deadline: _Deadline,
+    *,
+    pointer_rel: Optional[str] = None,
+) -> list[str]:
+    root = Path(scope.repository_root)
+    handoff_rel = _repo_rel(Path(scope.handoff_root), root)
+    child_rel = handoff_rel.rstrip("/") + "/" + HANDOFF_MANIFEST_FILENAME
+    map_rel = handoff_rel.rstrip("/") + "/00_MAP.md"
+    unsplit_rel = handoff_rel.rstrip("/") + "/" + UNSPLIT_SYMBOLS_FILENAME
+    paths = [handoff_rel, handoff_rel.rstrip("/") + "/", child_rel, map_rel, unsplit_rel]
+    if pointer_rel:
+        paths.append(pointer_rel)
+    input_bytes = ("\x00".join(paths) + "\x00").encode("utf-8")
+    result = _git_call(
+        context,
+        ["check-ignore", "--no-index", "--stdin", "-v", "-z"],
+        deadline,
+        input_bytes=input_bytes,
+    )
+    if result.returncode not in {0, 1}:
+        detail = (result.stderr or b"").decode("utf-8", errors="replace")[:240]
+        raise _GitOperationalError(f"Git handoff visibility check failed: {detail}")
+    records, invalid = _parse_check_ignore_records(result.stdout or b"")
+    if invalid:
+        raise _GitOperationalError("Git returned a non-UTF-8 handoff visibility record.")
+    if result.returncode == 0 and not records:
+        raise _GitOperationalError("Git returned success without check-ignore records.")
+    ignored: list[str] = []
+    for source, line, pattern, pathname in records:
+        if pattern and not pattern.startswith("!"):
+            ignored.append(
+                f"{source or '<unknown>'}:{line or '?'}:{pattern} ({pathname or 'handoff'})"
+            )
+    return ignored
+
+
+def _git_tracked_paths(
+    context: _GitContext,
+    scope: Any,
+    deadline: _Deadline,
+) -> tuple[set[str], int]:
+    root = Path(scope.repository_root)
+    scan_rel = _repo_rel(Path(scope.scan_scope), root)
+    command = ["ls-files", "-z"]
+    if scan_rel:
+        command.extend(["--", f":(literal,top){scan_rel}"])
+    result = _git_call(context, command, deadline)
+    if result.returncode != 0:
+        detail = (result.stderr or b"").decode("utf-8", errors="replace")[:240]
+        raise _GitOperationalError(f"Git tracked-file inventory failed: {detail}")
+    return _parse_ls_files(result.stdout or b"")
+
+
+def _git_ignore_candidates(
+    context: _GitContext,
+    files: list[_FileEntry],
+    directories: list[Path],
+    tracked: set[str],
+    scope: Any,
+    deadline: _Deadline,
+) -> tuple[dict[str, str], dict[str, str], int]:
+    root = Path(scope.repository_root)
+    queries: list[tuple[str, str, bool]] = []
+    for directory in directories:
+        if directory == Path(scope.scan_scope):
+            continue
+        rel = _repo_rel(directory, root)
+        if rel:
+            queries.append((rel + "/", rel, True))
+    for item in files:
+        if item.canonical_path not in tracked:
+            queries.append((item.canonical_path, item.canonical_path, False))
+
+    ignored_files: dict[str, str] = {}
+    ignored_directories: dict[str, str] = {}
+    invalid_count = 0
+    cursor = 0
+    while cursor < len(queries):
+        deadline.check()
+        chunk: list[tuple[str, str, bool]] = []
+        byte_count = 0
+        while cursor < len(queries) and len(chunk) < GIT_BATCH_PATHS:
+            query = queries[cursor][0].encode("utf-8", errors="strict") + b"\x00"
+            if chunk and byte_count + len(query) > GIT_BATCH_BYTES:
+                break
+            chunk.append(queries[cursor])
+            byte_count += len(query)
+            cursor += 1
+        payload = b"".join(query.encode("utf-8") + b"\x00" for query, _, _ in chunk)
+        result = _git_call(
+            context,
+            ["check-ignore", "--stdin", "-v", "-z", "--non-matching"],
+            deadline,
+            payload,
+        )
+        if result.returncode not in {0, 1}:
+            detail = (result.stderr or b"").decode("utf-8", errors="replace")[:240]
+            raise _GitOperationalError(f"Git source ignore check failed: {detail}")
+        records, invalid = _parse_check_ignore_records(result.stdout or b"")
+        invalid_count += invalid
+        if len(records) != len(chunk):
+            raise _GitOperationalError("Git check-ignore returned a different record count from its input.")
+        for (query, original, is_dir), record in zip(chunk, records):
+            source, line, pattern, output_path = record
+            if any(value is None for value in record):
+                reason = "invalid_utf8_git_path"
+                if is_dir:
+                    ignored_directories[original] = reason
+                else:
+                    ignored_files[original] = reason
+                continue
+            if output_path and output_path.rstrip("/") != original:
+                raise _GitOperationalError("Git check-ignore output path did not match its input.")
+            if pattern and not pattern.startswith("!"):
+                detail = f"{source or '<unknown>'}:{line or '?'}:{pattern}"
+                if is_dir:
+                    ignored_directories[original] = detail
+                else:
+                    ignored_files[original] = detail
+    return ignored_files, ignored_directories, invalid_count
+
+
+def _strip_escaped_trailing_spaces(line: str) -> str:
+    end = len(line)
+    while end and line[end - 1] == " ":
+        slashes = 0
+        index = end - 2
+        while index >= 0 and line[index] == "\\":
+            slashes += 1
+            index -= 1
+        if slashes % 2:
+            break
+        end -= 1
+    return line[:end]
+
+
+def _glob_regex(pattern: str) -> str:
+    """Translate the supported gitignore glob syntax into a slash-aware regex."""
+    result: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 1
+            if index >= len(pattern):
+                raise _IgnoreParseError("trailing escape")
+            result.append(re.escape(pattern[index]))
+            index += 1
+            continue
+        if char == "*":
+            if index + 1 < len(pattern) and pattern[index + 1] == "*":
+                before = index == 0 or pattern[index - 1] == "/"
+                after = index + 2
+                after_slash = after < len(pattern) and pattern[after] == "/"
+                if before and after_slash:
+                    result.append("(?:.*/)?")
+                    index += 3
+                    continue
+                if before and after == len(pattern):
+                    result.append(".*")
+                    index += 2
+                    continue
+                result.append("[^/]*")
+                index += 2
+                continue
+            result.append("[^/]*")
+            index += 1
+            continue
+        if char == "?":
+            result.append("[^/]")
+            index += 1
+            continue
+        if char == "[":
+            end = index + 1
+            if end < len(pattern) and pattern[end] in "!^":
+                end += 1
+            if end < len(pattern) and pattern[end] == "]":
+                end += 1
+            while end < len(pattern) and pattern[end] != "]":
+                end += 1
+            if end >= len(pattern):
+                raise _IgnoreParseError("unclosed bracket character class")
+            body = pattern[index + 1:end]
+            if "/" in body:
+                raise _IgnoreParseError("slash in bracket character class")
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            body = body.replace("\\", "\\\\")
+            result.append("[" + body + "]")
+            index = end + 1
+            continue
+        result.append(re.escape(char))
+        index += 1
+    return "".join(result)
+
+
+def _parse_ignore_lines(
+    text: str,
+    *,
+    base_rel: str = "",
+    source: str = "<memory>",
+) -> list[IgnoreRule]:
+    rules: list[IgnoreRule] = []
+    for line_number, original in enumerate(text.split("\n"), 1):
+        line = original[:-1] if original.endswith("\r") else original
+        line = _strip_escaped_trailing_spaces(line)
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        if line.startswith("\\#"):
+            line = line[1:]
+        negated = False
+        if line.startswith("!"):
+            negated = True
+            line = line[1:]
+        elif line.startswith("\\!"):
+            line = line[1:]
+        if not line:
+            raise _IgnoreParseError(f"{source}:{line_number}: empty pattern")
+        anchored = line.startswith("/")
+        if anchored:
+            line = line[1:]
+        directory_only = line.endswith("/")
+        if directory_only:
+            line = line[:-1]
+        if not line:
+            raise _IgnoreParseError(f"{source}:{line_number}: empty pattern")
+        try:
+            regex = _glob_regex(line)
+            re.compile(regex)
+        except re.error as exc:
+            raise _IgnoreParseError(f"{source}:{line_number}: invalid glob character class") from exc
+        except _IgnoreParseError as exc:
+            raise _IgnoreParseError(f"{source}:{line_number}: {exc}") from exc
+        rules.append(
+            IgnoreRule(
+                pattern=line,
+                base_rel=base_rel,
+                negated=negated,
+                directory_only=directory_only,
+                has_slash=anchored or "/" in line,
+                regex=regex,
+                source=source,
+                line_number=line_number,
+            )
+        )
+    return rules
+
+
+def _read_ignore_file(path: Path, base_rel: str, deadline: _Deadline) -> list[IgnoreRule]:
+    deadline.check()
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _IgnoreParseError(f"{path.name} cannot be inspected: {exc}") from exc
+    try:
+        _assert_no_reparse_points(path, require_exists=True)
+    except _GitOperationalError as exc:
+        raise _IgnoreParseError(f"{path.name} crosses a reparse point") from exc
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        raise _IgnoreParseError(f"{path.name} is a symlink, junction, reparse point, or non-file")
+    if info.st_size > MAX_IGNORE_FILE_BYTES:
+        raise _IgnoreParseError(f"{path.name} exceeds the 1 MiB limit")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            payload = stream.read(MAX_IGNORE_FILE_BYTES + 1)
+    except OSError as exc:
+        raise _IgnoreParseError(f"{path.name} cannot be read safely: {exc}") from exc
+    if len(payload) > MAX_IGNORE_FILE_BYTES:
+        raise _IgnoreParseError(f"{path.name} exceeds the 1 MiB limit")
+    try:
+        text = payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise _IgnoreParseError(f"{path.name} is not valid UTF-8") from exc
+    return _parse_ignore_lines(text, base_rel=base_rel, source=path.name)
+
+
+def _git_config_case_sensitivity(git_dir: Optional[Path]) -> Optional[bool]:
+    """Read core.ignoreCase as plain data only; never invoke config includes."""
+    if git_dir is None:
+        return None
+    candidates = [git_dir / "config"]
+    common = git_dir / "commondir"
+    try:
+        common_info = os.lstat(common)
+        if not _is_reparse(common, common_info) and stat.S_ISREG(common_info.st_mode) and common_info.st_size <= 4096:
+            value = common.read_text(encoding="utf-8").strip()
+            common_dir = Path(value)
+            if not common_dir.is_absolute():
+                common_dir = git_dir / common_dir
+            candidates.append(common_dir / "config")
+    except (OSError, UnicodeError, ValueError):
+        pass
+    for path in candidates:
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, OSError):
+            continue
+        if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_IGNORE_FILE_BYTES:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        section = ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section_parts = line[1:-1].strip().split(None, 1)
+                section = section_parts[0].casefold() if section_parts else ""
+                continue
+            if section == "core" and "=" in line:
+                key, value = line.split("=", 1)
+                if key.strip().casefold() == "ignorecase":
+                    folded = value.strip().strip('"').casefold()
+                    if folded in {"true", "yes", "on", "1"}:
+                        return False
+                    if folded in {"false", "no", "off", "0"}:
+                        return True
+                    return None
+    return None
+
+
+def _probe_case_sensitive(root: Path) -> Optional[bool]:
+    """Probe an existing name without creating probe files or modifying the repository."""
+    try:
+        for entry in root.iterdir():
+            name = entry.name
+            for index, char in enumerate(name):
+                if not char.isalpha() or char.swapcase() == char:
+                    continue
+                alternate = entry.with_name(name[:index] + char.swapcase() + name[index + 1:])
+                if os.path.lexists(alternate):
+                    try:
+                        return not os.path.samefile(entry, alternate)
+                    except OSError:
+                        return None
+                return True
+    except OSError:
+        return None
+    return None
+
+
+def _case_sensitive(root: Path, git_dir: Optional[Path], has_rules: bool) -> Optional[bool]:
+    if not has_rules:
+        return True
+    configured = _git_config_case_sensitivity(git_dir)
+    return configured if configured is not None else _probe_case_sensitive(root)
+
+
+def _rule_matches(
+    rule: IgnoreRule,
+    relative_path: str,
+    is_dir: bool,
+    case_sensitive: bool,
+) -> bool:
+    if rule.base_rel:
+        prefix = rule.base_rel.rstrip("/") + "/"
+        if relative_path == rule.base_rel:
+            relative = ""
+        elif relative_path.startswith(prefix):
+            relative = relative_path[len(prefix):]
+        else:
+            return False
+    else:
+        relative = relative_path
+    if not relative:
+        return False
+    components = relative.split("/")
+    candidates: list[tuple[str, bool]] = []
+    for index in range(1, len(components) + 1):
+        candidates.append((
+            "/".join(components[:index]),
+            index < len(components) or is_dir,
+        ))
+    flags = 0 if case_sensitive else re.IGNORECASE
+    for candidate_path, candidate_is_dir in candidates:
+        if rule.directory_only and not candidate_is_dir:
+            continue
+        candidate = candidate_path if rule.has_slash else candidate_path.rsplit("/", 1)[-1]
+        if re.fullmatch(rule.regex, candidate, flags=flags):
+            return True
+    return False
+
+
+def _is_ignored(
+    relative_path: str,
+    is_dir: bool,
+    rules: Iterable[IgnoreRule],
+    case_sensitive: bool,
+) -> tuple[bool, Optional[str]]:
+    ordered_rules = list(rules)
+
+    def ignored_at(path: str, path_is_dir: bool) -> tuple[bool, Optional[str]]:
+        ignored = False
+        provenance: Optional[str] = None
+        for rule in ordered_rules:
+            if _rule_matches(rule, path, path_is_dir, case_sensitive):
+                ignored = not rule.negated
+                provenance = f"{rule.source}:{rule.line_number}:{'!' if rule.negated else ''}{rule.pattern}"
+        return ignored, provenance
+
+    # Git cannot re-include a descendant while any parent directory remains
+    # excluded. Check each parent independently so a later !child rule cannot
+    # incorrectly undo an earlier directory exclusion.
+    components = relative_path.split("/")
+    for index in range(1, len(components)):
+        parent = "/".join(components[:index])
+        ignored, provenance = ignored_at(parent, True)
+        if ignored:
+            return True, provenance
+
+    return ignored_at(relative_path, is_dir)
+
+
+def _safe_json(path: Path, maximum: int = MAX_MARKER_BYTES) -> Optional[dict[str, Any]]:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, OSError):
+        return None
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            payload = stream.read(maximum + 1)
+        if len(payload) > maximum:
+            return None
+        obj = json.loads(payload.decode("utf-8", errors="strict"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return None
+
+
+def _valid_handoff_marker(directory: Path) -> bool:
+    marker = _safe_json(directory / HANDOFF_MARKER_FILENAME)
+    if marker is None:
+        return False
+    version = marker.get("schema_version")
+    return (
+        marker.get("tool_id") == "riri_splitter"
+        and marker.get("output_kind") == "repository_handoff"
+        and isinstance(version, int)
+        and not isinstance(version, bool)
+        and version >= 1
+    )
+
+
+def _valid_handoff_manifest(directory: Path) -> bool:
+    manifest = _safe_json(directory / HANDOFF_MANIFEST_FILENAME)
+    return bool(
+        manifest
+        and manifest.get("tool_id") == "riri_splitter"
+        and manifest.get("mode") == "repository_handoff"
+    )
+
+
+def _is_interrupted_directory(name: str, engine_module: Any) -> bool:
+    folded = name.casefold()
+    if folded.startswith(".riri-handoff-stage-") or folded.startswith(".riri-handoff-prev-"):
+        return len(name) > len(".riri-handoff-stage-")
+    if folded.startswith(".riri-purge-stage-") or folded.startswith(".backup-"):
+        return len(name) > len(".backup-")
+    helper = getattr(engine_module, "_is_interrupted_part_stage", None)
+    if callable(helper):
+        try:
+            if helper(name):
+                return True
+        except Exception:
+            pass
+    return bool(re.search(r"(?:_part|\.parts)\.tmp-.+", name, flags=re.IGNORECASE))
+
+
+def _read_first_line_safe(path: Path, max_bytes: int = 256) -> Optional[str]:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, OSError):
+        return None
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace")
+        return text.split("\n", 1)[0].rstrip("\r")
+    except (OSError, ValueError):
+        return None
+
+
+def _is_v2_handoff_sentinel_dir(directory: Path) -> bool:
+    """Detect a v2.0, v2.1, or v2.2 handoff directory by its sentinel (for scan exclusion only)."""
+    v2_1_map = directory / "00_MAP.md"
+    try:
+        v2_1_info = os.lstat(v2_1_map)
+    except (FileNotFoundError, OSError):
+        v2_1_info = None
+    if v2_1_info is not None and not _is_reparse(v2_1_map, v2_1_info) and stat.S_ISREG(v2_1_info.st_mode):
+        if _read_first_line_safe(v2_1_map) in {
+            V2_2_MAP_SENTINEL,
+            V2_1_MAP_SENTINEL,
+            "# AI Code Slices Map — Riri v2.2",
+        }:
+            return True
+
+    map_path = directory / "MAP.md"
+    try:
+        map_info = os.lstat(map_path)
+    except (FileNotFoundError, OSError):
+        return False
+    if _is_reparse(map_path, map_info) or not stat.S_ISREG(map_info.st_mode):
+        return False
+    first_line = _read_first_line_safe(directory / "README.md")
+    return first_line == V2_README_SENTINEL
+
+
+def _is_v2_pointer_file(path: Path) -> bool:
+    """Detect a Riri root pointer file by filename pattern + line-1 sentinel (for scan exclusion only)."""
+    name = path.name
+    is_v2_1_name = name == ROOT_POINTER_FILENAME or re.fullmatch(r"AI_CODE_SLICES_[2-9]\.md", name) is not None
+    is_v2_0_name = name == "README_riri.md" or re.fullmatch(r"README_riri_[2-9]\.md", name) is not None
+    if not (is_v2_1_name or is_v2_0_name):
+        return False
+    first_line = _read_first_line_safe(path)
+    return first_line in {
+        V2_2_POINTER_SENTINEL,
+        V2_1_POINTER_SENTINEL,
+        "# AI Code Slices — Riri v2.2",
+        V2_POINTER_SENTINEL,
+    }
+
+

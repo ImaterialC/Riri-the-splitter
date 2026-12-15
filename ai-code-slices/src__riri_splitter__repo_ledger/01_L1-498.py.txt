@@ -1,0 +1,498 @@
+"""External per-user local ownership ledger for Repository Mode v2.0.
+
+Ledgers live strictly outside the repository in the OS user-state directory
+(``%LOCALAPPDATA%\\RiriSplitter\\ledgers`` on Windows;
+``$XDG_STATE_HOME/riri-splitter/ledgers`` or ``~/.local/state/riri-splitter/ledgers``
+on POSIX).  They provide single-user accidental-damage protection, transactional
+two-phase crash recovery, and fail-closed verification/Clean without writing any
+Riri metadata JSON inside the repository in AI-Only mode.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import ntpath
+import os
+import re
+import stat
+import tempfile
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Optional, Union
+
+from .repo_scope import (
+    MAX_PARENT_WALK,
+    ScopePathError,
+    _validate_repo_relative_parts,
+    is_verified_macos_root_symlink,
+)
+
+PathLike = Union[str, os.PathLike[str]]
+
+SCHEMA_VERSION = 2
+TOOL_ID = "riri_splitter"
+MAX_LEDGER_BYTES = 32 * 1024 * 1024
+FILE_CHUNK_BYTES = 64 * 1024
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
+_BACKUP_FILENAME_RE = re.compile(r"^[0-9a-f]{32}_(README|AGENTS)\.md\.bak$")
+_ALLOWED_DOC_TARGETS = {"README.md": "readme", "AGENTS.md": "agents"}
+_RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$")
+
+_LOCK_GUARD = threading.Lock()
+_IN_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+class LedgerError(RuntimeError):
+    """Base error for external local ownership ledger operations."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+
+
+class LedgerSafetyError(LedgerError):
+    """Raised when ledger paths, permissions, links, or JSON fail validation."""
+
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message, exit_code)
+
+
+class LedgerLockError(LedgerError):
+    """Raised when the external ledger cross-process lock cannot be acquired."""
+
+    def __init__(self, message: str = "Could not acquire the external ledger lock.") -> None:
+        super().__init__(message, 2)
+
+
+@dataclass(frozen=True)
+class LedgerInspection:
+    """Result of verifying on-disk handoff and pointer against an external ledger."""
+
+    status: str
+    handoff_root: Path
+    handoff_rel: str
+    message: str = ""
+    offending_paths: tuple[str, ...] = ()
+    remaining_handoff_exists: bool = False
+    remaining_pointer_path: Optional[Path] = None
+    owned_artifacts: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    @property
+    def exit_code(self) -> int:
+        if self.status in {"owned_clean", "absent"}:
+            return 0
+        if self.status == "modified_or_extra":
+            return 3
+        return 2
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _is_reparse(path: Path, info: Optional[os.stat_result] = None) -> bool:
+    try:
+        current = info if info is not None else os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(current.st_mode):
+        return True
+    if os.name == "nt":
+        flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if getattr(current, "st_file_attributes", 0) & flag:
+            return True
+    checker = getattr(os.path, "isjunction", None)
+    if checker is not None:
+        try:
+            if checker(path):
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _assert_no_reparse_points(path: Path, *, require_exists: bool = False) -> None:
+    try:
+        candidate = Path(os.path.abspath(os.fspath(path)))
+    except (TypeError, ValueError, OSError) as exc:
+        raise LedgerSafetyError("Invalid filesystem path for ledger inspection.") from exc
+    current = Path(candidate.anchor)
+    parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            if require_exists:
+                raise LedgerSafetyError(f"Required ledger path does not exist: {current}")
+            break
+        except OSError as exc:
+            raise LedgerSafetyError(f"Cannot inspect path component: {current}") from exc
+        is_macos_alias = is_verified_macos_root_symlink(current, info)
+        if _is_reparse(current, info) and not is_macos_alias:
+            raise LedgerSafetyError(f"Path crosses a symlink, junction, or reparse point: {current}")
+        if index < len(parts) - 1 and not is_macos_alias and not stat.S_ISDIR(info.st_mode):
+            raise LedgerSafetyError(f"Path component is not a directory: {current}")
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        c = Path(os.path.realpath(os.fspath(child)))
+        p = Path(os.path.realpath(os.fspath(parent)))
+        c.relative_to(p)
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _ensure_posix_mode(path: Path, mode: int) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        raise LedgerSafetyError(f"Could not enforce {oct(mode)} permissions on {path}: {exc}") from exc
+
+
+def _default_ledger_base() -> Path:
+    if os.name == "nt":
+        raw_env = os.environ.get("LOCALAPPDATA")
+        if raw_env is not None and raw_env.strip():
+            raw = raw_env.strip()
+            if _has_control_chars(raw):
+                raise LedgerSafetyError("LOCALAPPDATA contains control characters.")
+            drive, _ = ntpath.splitdrive(raw)
+            if not ntpath.isabs(raw) and not drive:
+                raise LedgerSafetyError("LOCALAPPDATA must be an absolute path.")
+            if not Path(raw).is_absolute():
+                raise LedgerSafetyError("LOCALAPPDATA must be an absolute path.")
+            return Path(os.path.realpath(raw)) / "RiriSplitter" / "ledgers"
+        return Path(os.path.realpath(Path.home())) / "AppData" / "Local" / "RiriSplitter" / "ledgers"
+
+    raw_env = os.environ.get("XDG_STATE_HOME")
+    if raw_env is not None and raw_env.strip():
+        raw = raw_env.strip()
+        if _has_control_chars(raw):
+            raise LedgerSafetyError("XDG_STATE_HOME contains control characters.")
+        if not Path(raw).is_absolute():
+            raise LedgerSafetyError("XDG_STATE_HOME must be an absolute path.")
+        return Path(os.path.realpath(raw)) / "riri-splitter" / "ledgers"
+    return Path(os.path.realpath(Path.home())) / ".local" / "state" / "riri-splitter" / "ledgers"
+
+
+def resolve_ledger_dir(
+    repository_root: Optional[PathLike] = None,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+    create: bool = False,
+) -> Path:
+    """Resolve and validate the external local ledger directory."""
+    if ledger_dir is not None:
+        raw = os.fspath(ledger_dir)
+        if not isinstance(raw, str) or not raw.strip() or _has_control_chars(raw):
+            raise LedgerSafetyError("Injected ledger_dir is invalid.")
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            raise LedgerSafetyError("ledger_dir must be an absolute path.")
+    else:
+        candidate = _default_ledger_base()
+
+    _assert_no_reparse_points(candidate, require_exists=False)
+    resolved_dir = Path(os.path.abspath(os.fspath(candidate)))
+
+    if repository_root is not None:
+        _assert_no_reparse_points(Path(repository_root), require_exists=False)
+        if _is_within(resolved_dir, Path(repository_root)):
+            raise LedgerSafetyError("External ledger directory must be strictly outside repository_root.")
+
+    if create:
+        # Create directory hierarchy safely; enforce 0700 on ledger_dir (and state parent) on POSIX.
+        missing_chain: list[Path] = []
+        cursor = resolved_dir
+        while cursor != cursor.parent and not os.path.lexists(cursor):
+            missing_chain.append(cursor)
+            cursor = cursor.parent
+        _assert_no_reparse_points(cursor, require_exists=True)
+        for item in reversed(missing_chain):
+            try:
+                os.mkdir(item, 0o700)
+            except FileExistsError:
+                pass
+            _assert_no_reparse_points(item, require_exists=True)
+            _ensure_posix_mode(item, 0o700)
+        _ensure_posix_mode(resolved_dir, 0o700)
+
+    if os.path.lexists(resolved_dir):
+        _assert_no_reparse_points(resolved_dir, require_exists=True)
+        info = os.lstat(resolved_dir)
+        if _is_reparse(resolved_dir, info) or not stat.S_ISDIR(info.st_mode):
+            raise LedgerSafetyError("External ledger path is not a safe non-reparse directory.")
+        if os.name != "nt":
+            getuid = getattr(os, "getuid", None)
+            if callable(getuid) and info.st_uid != getuid():
+                raise LedgerSafetyError("External ledger directory is not owned by the current user.")
+            if create:
+                _ensure_posix_mode(resolved_dir, 0o700)
+
+    return Path(os.path.realpath(os.fspath(resolved_dir)))
+
+
+def canonical_repo_key(repository_root: PathLike) -> str:
+    """Return the canonical repo identity key (realpath + normcase on Windows)."""
+    root_path = Path(repository_root)
+    _assert_no_reparse_points(root_path, require_exists=True)
+    real = os.path.realpath(os.fspath(root_path))
+    if not os.path.isdir(real):
+        raise LedgerSafetyError("repository_root must be an existing directory.")
+    return os.path.normcase(real) if os.name == "nt" else real
+
+
+def normalize_handoff_rel(handoff_rel: PathLike) -> str:
+    try:
+        parts = _validate_repo_relative_parts(handoff_rel, label="handoff_rel")
+    except ScopePathError as exc:
+        raise LedgerSafetyError(str(exc)) from exc
+    return "/".join(parts)
+
+
+def validate_safe_relpath(value: Any, *, label: str = "relative path") -> str:
+    """Reject traversal, absolute, drive, UNC, Windows ADS ':', and control chars."""
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
+        raise LedgerSafetyError(f"{label} is not a safe POSIX-relative path.")
+    if ":" in value:
+        raise LedgerSafetyError(f"{label} must not contain ':' (drive or Windows ADS).")
+    if re.match(r"^[A-Za-z]:", value):
+        raise LedgerSafetyError(f"{label} must not contain a drive prefix.")
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        raise LedgerSafetyError(f"{label} contains traversal or empty path components.")
+    if _has_control_chars(value):
+        raise LedgerSafetyError(f"{label} contains control characters.")
+    return value
+
+
+def _ledger_id(repo_key: str, handoff_rel: str) -> str:
+    hkey = handoff_rel.casefold() if os.name == "nt" else handoff_rel
+    material = f"{repo_key}\0{hkey}".encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(material).hexdigest()[:32]
+
+
+def _ledger_file_path(ledger_dir: Path, repo_key: str, handoff_rel: str) -> Path:
+    return ledger_dir / f"{_ledger_id(repo_key, handoff_rel)}.json"
+
+
+def _stage_reservation_file_path(ledger_dir: Path, repo_key: str, stage_dir_name: str) -> Path:
+    digest = hashlib.sha256(f"{repo_key}\0{stage_dir_name}".encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
+    return ledger_dir / f"stage-{digest}.json"
+
+
+def _validate_stage_reservation(record: Any) -> dict[str, str]:
+    if not isinstance(record, Mapping):
+        raise LedgerSafetyError("Stage reservation must be a JSON object.")
+    repo_key = record.get("repo_key")
+    stage_name = record.get("stage_dir_name")
+    run_id = record.get("run_id")
+    if not isinstance(repo_key, str) or not repo_key or _has_control_chars(repo_key):
+        raise LedgerSafetyError("Stage reservation repo_key is invalid.")
+    if (
+        not isinstance(stage_name, str)
+        or not stage_name.startswith(".riri-handoff-stage-")
+        or Path(stage_name).name != stage_name
+        or "/" in stage_name
+        or "\\" in stage_name
+    ):
+        raise LedgerSafetyError("Stage reservation stage_dir_name is invalid.")
+    if not isinstance(run_id, str) or _RUN_ID_RE.fullmatch(run_id) is None:
+        raise LedgerSafetyError("Stage reservation run_id is invalid.")
+    return {"repo_key": repo_key, "stage_dir_name": stage_name, "run_id": run_id}
+
+
+def save_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    run_id: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Path:
+    """Durably reserve the exact repository stage name before it is created."""
+    repo_key = canonical_repo_key(repository_root)
+    record = _validate_stage_reservation({
+        "repo_key": repo_key,
+        "stage_dir_name": stage_dir_name,
+        "run_id": run_id,
+    })
+    if stage_dir_name != f".riri-handoff-stage-{run_id}":
+        raise LedgerSafetyError("Stage reservation name does not match run_id.")
+    base = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=True)
+    target = _stage_reservation_file_path(base, repo_key, stage_dir_name)
+    if os.path.lexists(target):
+        current = load_stage_reservation(repository_root, stage_dir_name, ledger_dir=ledger_dir)
+        if current != record:
+            raise LedgerSafetyError("A conflicting stage reservation already exists.")
+        return target
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(base))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _ensure_posix_mode(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        _ensure_posix_mode(target, 0o600)
+        return target
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def load_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Optional[dict[str, str]]:
+    """Load an external stage reservation; mismatched fields remain visible for fail-closed callers."""
+    repo_key = canonical_repo_key(repository_root)
+    base = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    path = _stage_reservation_file_path(base, repo_key, stage_dir_name)
+    if not os.path.lexists(path):
+        return None
+    data = _read_regular_no_follow(path, 16 * 1024, reject_hardlinks=True)
+    record = _validate_stage_reservation(_strict_json_loads(data, label=path.name))
+    if _stage_reservation_file_path(base, record["repo_key"], record["stage_dir_name"]) != path:
+        raise LedgerSafetyError("Stage reservation filename does not match its repository and stage name.")
+    return record
+
+
+def delete_stage_reservation(
+    repository_root: PathLike,
+    stage_dir_name: str,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> bool:
+    """Delete only the reservation bound to this exact repo and stage basename."""
+    record = load_stage_reservation(repository_root, stage_dir_name, ledger_dir=ledger_dir)
+    if record is None:
+        return False
+    repo_key = canonical_repo_key(repository_root)
+    if record["repo_key"] != repo_key or record["stage_dir_name"] != stage_dir_name:
+        raise LedgerSafetyError("Refusing to delete a mismatched stage reservation.")
+    path = _stage_reservation_file_path(
+        resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False), repo_key, stage_dir_name,
+    )
+    _assert_no_reparse_points(path, require_exists=True)
+    info = os.lstat(path)
+    if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+        raise LedgerSafetyError("Refusing to delete an unsafe stage reservation.")
+    os.unlink(path)
+    return True
+
+
+def ledger_file_path(
+    repository_root: PathLike,
+    handoff_rel: PathLike,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> Path:
+    """Return the external ledger JSON path for (repository_root, handoff_rel)."""
+    base_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=False)
+    repo_key = canonical_repo_key(repository_root)
+    rel = normalize_handoff_rel(handoff_rel)
+    return _ledger_file_path(base_dir, repo_key, rel)
+
+
+def _ledger_lock_path(ledger_dir: Path, repo_key: str, handoff_rel: str) -> Path:
+    return ledger_dir / f"{_ledger_id(repo_key, handoff_rel)}.lock"
+
+
+def resolve_backup_dir(
+    repository_root: Optional[PathLike] = None,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+    create: bool = False,
+) -> Path:
+    """Resolve and validate <ledger_dir>/backups/ with 0o700 POSIX permissions."""
+    base_dir = resolve_ledger_dir(repository_root, ledger_dir=ledger_dir, create=create)
+    backups_dir = base_dir / "backups"
+    _assert_no_reparse_points(backups_dir, require_exists=False)
+    if repository_root is not None and _is_within(backups_dir, Path(repository_root)):
+        raise LedgerSafetyError("External backup directory must be strictly outside repository_root.")
+    if create:
+        if not os.path.lexists(backups_dir):
+            try:
+                os.mkdir(backups_dir, 0o700)
+            except FileExistsError:
+                pass
+        _assert_no_reparse_points(backups_dir, require_exists=True)
+        _ensure_posix_mode(backups_dir, 0o700)
+    if os.path.lexists(backups_dir):
+        _assert_no_reparse_points(backups_dir, require_exists=True)
+        info = os.lstat(backups_dir)
+        if _is_reparse(backups_dir, info) or not stat.S_ISDIR(info.st_mode):
+            raise LedgerSafetyError("External backup directory is not a safe non-reparse directory.")
+        if os.name != "nt":
+            getuid = getattr(os, "getuid", None)
+            if callable(getuid) and info.st_uid != getuid():
+                raise LedgerSafetyError("External backup directory is not owned by the current user.")
+            if create:
+                _ensure_posix_mode(backups_dir, 0o700)
+    return Path(os.path.realpath(os.fspath(backups_dir))) if os.path.lexists(backups_dir) else backups_dir
+
+
+def backup_filename_for(repository_root: PathLike, handoff_rel: str, doc_rel: str) -> str:
+    """Return canonical basename <ledger_id>_<filename>.bak for README.md / AGENTS.md."""
+    if doc_rel not in _ALLOWED_DOC_TARGETS:
+        raise LedgerSafetyError(f"Unsupported doc backup target: {doc_rel!r}")
+    repo_key = canonical_repo_key(repository_root)
+    norm_rel = normalize_handoff_rel(handoff_rel)
+    return f"{_ledger_id(repo_key, norm_rel)}_{doc_rel}.bak"
+
+
+def write_doc_backup(
+    repository_root: PathLike,
+    handoff_rel: str,
+    doc_rel: str,
+    payload: bytes,
+    *,
+    ledger_dir: Optional[PathLike] = None,
+) -> str:
+    """Atomically persist a 0600 pre-injection backup in <ledger_dir>/backups/."""
+    filename = backup_filename_for(repository_root, handoff_rel, doc_rel)
+    backups_dir = resolve_backup_dir(repository_root, ledger_dir=ledger_dir, create=True)
+    target = backups_dir / filename
+    if os.path.lexists(target):
+        _assert_no_reparse_points(target, require_exists=True)
+        info = os.lstat(target)
+        if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode) or getattr(info, "st_nlink", 1) > 1:
+            raise LedgerSafetyError("Existing doc backup file is unsafe, hardlinked, or a reparse point.")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(backups_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _ensure_posix_mode(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        _ensure_posix_mode(target, 0o600)
+        return filename
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+

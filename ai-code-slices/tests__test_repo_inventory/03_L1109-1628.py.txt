@@ -1,0 +1,520 @@
+    def test_total_output_budget_is_a_blocking_error(self):
+        root, scope = self.make_scope()
+        (root / "large.py").write_text("x\n", encoding="utf-8")
+        measured = {
+            "byte_size": int(63.5 * 1024 * 1024),
+            "line_count": 2,
+            "detected_eol": "lf",
+            "rough_token_estimate": 2,
+            "encoding": "utf-8",
+            "bom": b"",
+        }
+        args = self.args(
+            threshold_lines=0,
+            threshold_bytes=1,
+            max_lines=10000000,
+            max_bytes=75 * 1024,
+            max_tokens=1000000,
+        )
+        with mock.patch.object(repo_inventory, "_measure_file", return_value=(measured, None)):
+            with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                self.build_fallback(scope, args)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("max_total_output_bytes", str(caught.exception))
+
+    def test_inventory_never_calls_source_hash_helpers(self):
+        root, scope = self.make_scope()
+        (root / "source.py").write_text("x = 1\n", encoding="utf-8")
+        with mock.patch.object(engine, "sha256_file", side_effect=AssertionError("hashing forbidden")):
+            plan = self.build_fallback(scope)
+        self.assertTrue(plan["selected_files"])
+        self.assertNotIn("sha256", json.dumps(plan).casefold())
+
+    def test_non_utf8_git_names_become_privacy_safe_exclusion_rollups(self):
+        _paths, count = repo_inventory._parse_ls_files(b"good.py\x00bad-\xff.py\x00")
+        self.assertEqual(count, 1)
+        records, count = repo_inventory._parse_check_ignore_records(
+            b".gitignore\x001\x00*.py\x00bad-\xff.py\x00"
+        )
+        self.assertEqual(count, 1)
+        self.assertIsNone(records[0][3])
+
+    def test_global_excludes_inside_untrusted_repository_is_rejected(self):
+        root, _scope = self.make_scope()
+        response = subprocess.CompletedProcess(
+            args=["git"], returncode=0,
+            stdout=(str(root / "local-ignore") + "\n").encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(repo_inventory, "_run_process", return_value=response):
+            with self.assertRaises(repo_inventory._GitOperationalError):
+                repo_inventory._global_excludes_path(
+                    Path("/trusted/git"),
+                    repo_inventory._git_environment(),
+                    root,
+                    repo_inventory._Deadline(),
+                )
+
+
+    def test_git_info_exclude_rules_are_applied_and_reported_in_fallback(self):
+        root, scope = self.make_scope()
+        info = root / ".git" / "info"
+        info.mkdir()
+        (info / "exclude").write_text("local.py\n", encoding="utf-8")
+        (root / "local.py").write_text("x\n", encoding="utf-8")
+        (root / "public.py").write_text("y\n", encoding="utf-8")
+        plan = self.build_fallback(scope)
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, {"public.py"})
+        self.assertTrue(any(
+            item.get("path") == "local.py" and item.get("reason") == "git_ignored"
+            for item in plan["exclusions"]
+        ))
+
+    def test_handoff_local_ignore_file_cannot_hide_manifest(self):
+        root, scope = self.make_scope()
+        handoff = root / "riri-ai-handoff"
+        handoff.mkdir()
+        (handoff / ".gitignore").write_text("handoff-manifest.json\n", encoding="utf-8")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("manifest is ignored", str(caught.exception))
+
+    def test_handoff_marker_requires_matching_tool_kind_and_positive_schema(self):
+        root, _scope = self.make_scope()
+        handoff = root / "renamed"
+        handoff.mkdir()
+        marker = handoff / repo_inventory.HANDOFF_MARKER_FILENAME
+        marker.write_text(json.dumps({
+            "tool_id": "riri_splitter",
+            "output_kind": "repository_handoff",
+            "schema_version": 0,
+        }), encoding="utf-8")
+        self.assertFalse(repo_inventory._valid_handoff_marker(handoff))
+        marker.write_text(json.dumps({
+            "tool_id": "other",
+            "output_kind": "repository_handoff",
+            "schema_version": 1,
+        }), encoding="utf-8")
+        self.assertFalse(repo_inventory._valid_handoff_marker(handoff))
+
+    def test_secret_warning_caps_are_enforced_without_secret_values(self):
+        root, scope = self.make_scope()
+        lines = ["password = 'a_synthetic_secret_value_12345'"] * 30
+        (root / "many.py").write_text("\n".join(lines), encoding="utf-8")
+        args = self.args(
+            threshold_lines=0,
+            threshold_bytes=1,
+            max_lines=1,
+            max_bytes=16,
+            max_tokens=100000,
+        )
+        plan = self.build_fallback(scope, args)
+        self.assertLessEqual(len(plan["secret_warnings"]), 20)
+        self.assertTrue(all(
+            set(warning) == {"canonical_path", "line", "pattern_name"}
+            for warning in plan["secret_warnings"]
+        ))
+        self.assertNotIn("a_synthetic_secret_value_12345", json.dumps(plan))
+
+
+    def test_threshold_hit_is_split_target_even_when_single_part_would_fit(self):
+        single_part = repo_inventory._estimate_parts(
+            line_count=300,
+            byte_size=1024,
+            tokens=100,
+            args=self.args(
+                threshold_lines=300,
+                threshold_bytes=10**9,
+                max_lines=600,
+                max_bytes=64 * 1024,
+                max_tokens=9000,
+            ),
+        )
+        self.assertEqual(single_part, (False, 0, 0, False))
+
+        over_budget = repo_inventory._estimate_parts(
+            line_count=700,
+            byte_size=70 * 1024,
+            tokens=10000,
+            args=self.args(
+                threshold_lines=300,
+                threshold_bytes=10**9,
+                max_lines=600,
+                max_bytes=64 * 1024,
+                max_tokens=9000,
+            ),
+        )
+        split, parts, output_bytes, infeasible = over_budget
+        self.assertTrue(split)
+        self.assertGreaterEqual(parts, 2)
+        self.assertGreater(output_bytes, 70 * 1024)
+        self.assertFalse(infeasible)
+
+    def test_user_ignore_prunes_directories_at_directory_boundary(self):
+        root, scope = self.make_scope()
+        for dirname in ("docs", "tests", "backups"):
+            directory = root / dirname
+            directory.mkdir()
+            (directory / "inside.py").write_text("value = 1\n", encoding="utf-8")
+
+        plan = self.build_fallback(
+            scope,
+            self.args(ignore=["docs", "tests/", "backups"]),
+        )
+
+        self.assertEqual(plan["selected_files"], [])
+        ignored = {
+            item.get("path"): item.get("reason")
+            for item in plan["exclusion_rollups"]
+            if item.get("reason") == "user_ignore_directory"
+        }
+        self.assertEqual(
+            ignored,
+            {
+                "docs": "user_ignore_directory",
+                "tests": "user_ignore_directory",
+                "backups": "user_ignore_directory",
+            },
+        )
+        self.assertFalse(any(
+            item.get("path", "").startswith(("docs/", "tests/", "backups/"))
+            for item in plan["exclusions"]
+        ))
+
+    def test_file_symlink_is_collapsed_as_reparse_point_when_supported(self):
+        root, scope = self.make_scope()
+        external = self.base / "external.py"
+        external.write_text("outside = True\n", encoding="utf-8")
+        link = root / "linked.py"
+        try:
+            link.symlink_to(external)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"File symlinks unavailable: {exc}")
+        plan = self.build_fallback(scope)
+        self.assertNotIn("linked.py", {
+            item["canonical_path"] for item in plan["selected_files"]
+        })
+        self.assertTrue(any(
+            item.get("path") == "linked.py" and item.get("reason") == "reparse_point"
+            for item in plan["exclusion_rollups"]
+        ))
+
+
+    def test_git_metadata_symlink_after_scope_selection_fails_closed(self):
+        root, scope = self.make_scope()
+        git_dir = root / ".git"
+        git_dir.rmdir()
+        outside = self.base / "external-git"
+        outside.mkdir()
+        try:
+            git_dir.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks unavailable: {exc}")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope)
+        self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_nul_parsers_reject_unterminated_git_output(self):
+        with self.assertRaises(repo_inventory._GitOperationalError):
+            repo_inventory._parse_ls_files(b"file.py")
+        with self.assertRaises(repo_inventory._GitOperationalError):
+            repo_inventory._parse_check_ignore_records(
+                b".gitignore\x001\x00*.py\x00file.py"
+            )
+
+
+    def test_scan_scope_symlink_is_rejected_before_canonicalization(self):
+        root, _scope = self.make_scope()
+        child = root / "child"
+        child.mkdir()
+        link = self.base / "linked-scan"
+        try:
+            link.symlink_to(child, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Directory symlinks unavailable: {exc}")
+        bad_scope = SimpleNamespace(
+            repository_root=root.resolve(),
+            scan_scope=link,
+            handoff_root=(root / "riri-ai-handoff"),
+            is_git_repo=True,
+        )
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(bad_scope)
+        self.assertEqual(caught.exception.exit_code, 2)
+
+    def test_global_excludes_symlink_is_rejected_before_resolving(self):
+        root, _scope = self.make_scope()
+        target = self.base / "actual-global-ignore"
+        target.write_text("*.ignored\n", encoding="utf-8")
+        link = self.base / "linked-global-ignore"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"File symlinks unavailable: {exc}")
+        response = subprocess.CompletedProcess(
+            args=["git"], returncode=0,
+            stdout=(str(link) + "\n").encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(repo_inventory, "_run_process", return_value=response):
+            with self.assertRaises(repo_inventory._GitOperationalError):
+                repo_inventory._global_excludes_path(
+                    Path("/trusted/git"),
+                    repo_inventory._git_environment(),
+                    root,
+                    repo_inventory._Deadline(),
+                )
+
+
+    def test_git_cli_prunes_ignored_directory_before_descendant_walk(self):
+        root, scope = self.make_scope()
+        cache = root / "cache"
+        nested = cache / "nested"
+        nested.mkdir(parents=True)
+        (nested / "hidden.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "visible.py").write_text("y = 2\n", encoding="utf-8")
+        context = repo_inventory._GitContext(
+            executable=Path("git"), repository_root=root,
+            git_dir=root / ".git", env={}, trusted_excludes="",
+        )
+
+        def ignore_batch(_context, files, directories, tracked, _scope, _deadline):
+            # Deliberately report cache in both ignore passes. The inventory
+            # walk already emitted its prune rollup, so the final pass must
+            # not add a second git_ignore_directory entry.
+            return {}, {"cache": ".gitignore:1:cache/"}, 0
+
+        with (
+            mock.patch.object(repo_inventory, "_prepare_git_context", return_value=context),
+            mock.patch.object(repo_inventory, "_handoff_visibility_git"),
+            mock.patch.object(repo_inventory, "_git_tracked_paths", return_value=(set(), 0)),
+            mock.patch.object(repo_inventory, "_git_ignore_candidates", side_effect=ignore_batch),
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(), engine_module=engine
+            )
+
+        paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(paths, set())
+        self.assertNotIn("cache/nested/hidden.py", paths)
+        rollups = [
+            item for item in plan["exclusion_rollups"]
+            if item.get("path") == "cache"
+        ]
+        self.assertEqual(len(rollups), 1)
+        self.assertEqual(rollups[0]["reason"], "git_ignore_directory")
+        # The root .git marker and cache/visible.py are counted; cache's
+        # nested directory and file are never walked.
+        self.assertLessEqual(plan["discovered_entries"], 3)
+
+
+    def test_gitignore_bypass_includes_ignored_files_but_keeps_guardrails(self):
+        root = self.base / "gitignore-bypass"
+        root.mkdir()
+        (root / ".gitignore").write_text("generated/local.py\n", encoding="utf-8")
+        generated = root / "generated"
+        generated.mkdir()
+        (generated / "local.py").write_text(
+            'secret = "synthetic_secret_token"\n', encoding="utf-8"
+        )
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "guide.py").write_text("documentation = True\n", encoding="utf-8")
+        (root / ".env").write_text("TOKEN=private\n", encoding="utf-8")
+        (root / "tracked.py").write_text("tracked = True\n", encoding="utf-8")
+        self.init_real_git_repo(root)
+        _root, scope = self.make_scope(root=root)
+
+        default = repo_inventory.build_repository_plan(scope, self.args(), engine_module=engine)
+        self.assertEqual(default["ignore_evaluation_mode"], "git_cli")
+        default_exclusions = {
+            item.get("path"): item.get("reason")
+            for item in default["exclusions"] if item.get("path")
+        }
+        self.assertEqual(default_exclusions.get("generated/local.py"), "git_ignored")
+
+        synthetic_pattern = re.compile(r"synthetic_secret_token")
+        with mock.patch.object(engine, "SECRET_PATTERNS", [synthetic_pattern]):
+            bypassed = repo_inventory.build_repository_plan(
+                scope,
+                self.args(
+                    no_gitignore=True,
+                    include_untracked=True,
+                    ignore=["docs"],
+                ),
+                engine_module=engine,
+            )
+
+        self.assertEqual(bypassed["ignore_evaluation_mode"], "git_cli_gitignore_bypassed")
+        self.assertIs(bypassed["gitignore_bypassed"], True)
+        self.assertEqual(bypassed["active_ignore_patterns"], ["docs"])
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in bypassed["selected_files"]
+        }
+        self.assertEqual(selected["generated/local.py"], "untracked")
+        self.assertEqual(selected["tracked.py"], "tracked")
+        self.assertNotIn(".env", selected)
+        self.assertFalse(any(path.startswith(".git/") for path in selected))
+        self.assertFalse(any(path.startswith("docs/") for path in selected))
+        self.assertTrue(any(
+            item["canonical_path"] == "generated/local.py"
+            and item["pattern_name"] == "secret_pattern_1"
+            for item in bypassed["secret_warnings"]
+        ))
+
+        with (root / ".gitignore").open("a", encoding="utf-8") as handle:
+            handle.write("riri-ai-handoff/\n")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            repo_inventory.build_repository_plan(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+                engine_module=engine,
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("handoff path is ignored", str(caught.exception))
+
+    def test_fallback_gitignore_bypass_keeps_handoff_visibility_fail_closed(self):
+        root, scope = self.make_scope()
+        (root / ".gitignore").write_text("generated/local.py\n", encoding="utf-8")
+        generated = root / "generated"
+        generated.mkdir()
+        (generated / "local.py").write_text("ignored = True\n", encoding="utf-8")
+
+        plan = self.build_fallback(
+            scope,
+            self.args(no_gitignore=True, include_untracked=True),
+        )
+        self.assertEqual(plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
+        self.assertIs(plan["gitignore_bypassed"], True)
+
+        manual_root, manual_scope = self.make_scope(
+            root=self.base / "manual-project", git=False,
+        )
+        (manual_root / ".gitignore").write_text("generated/manual.py\n", encoding="utf-8")
+        (manual_root / "generated").mkdir()
+        (manual_root / "generated" / "manual.py").write_text("manual = True\n", encoding="utf-8")
+        manual_plan = repo_inventory.build_repository_plan(
+            manual_scope,
+            self.args(no_gitignore=True, include_untracked=True),
+            engine_module=engine,
+        )
+        self.assertEqual(manual_plan["ignore_evaluation_mode"], "fallback_gitignore_bypassed")
+        self.assertIs(manual_plan["gitignore_bypassed"], True)
+        self.assertIn(
+            "generated/manual.py",
+            {item["canonical_path"] for item in manual_plan["selected_files"]},
+        )
+        selected = {
+            item["canonical_path"]: item["tracking_status"]
+            for item in plan["selected_files"]
+        }
+        self.assertEqual(selected["generated/local.py"], "tracked_unknown")
+
+        with (root / ".gitignore").open("a", encoding="utf-8") as handle:
+            handle.write("riri-ai-handoff/\n")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("handoff path is ignored", str(caught.exception))
+
+        (root / ".gitignore").write_text("[unterminated\n", encoding="utf-8")
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(
+                scope,
+                self.args(no_gitignore=True, include_untracked=True),
+            )
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn(".gitignore", str(caught.exception))
+
+    def test_ignore_negation_is_rejected_and_bypass_requires_untracked_opt_in(self):
+        root, scope = self.make_scope(git=False)
+        (root / "keep.py").write_text("keep = True\n", encoding="utf-8")
+        for pattern in ("!keep.py", "  !keep.py"):
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+                    self.build_fallback(scope, self.args(ignore=[pattern]))
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertIn("! negation", str(caught.exception))
+
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope, self.args(no_gitignore=True))
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("--include-untracked", str(caught.exception))
+
+    def test_v2_t18_anti_self_ingestion_and_pointer_gitignore_guard(self):
+        """V2-T18: Anti-self-ingestion skips active, ledger-owned sibling, sentinel, pointer, and legacy trees."""
+        root, scope = self.make_scope(git=False)
+        (root / "src.py").write_text("x = 1\n", encoding="utf-8")
+
+        # Legacy v1 tree with valid marker
+        legacy = root / "riri-ai-handoff" / "packs" / "p_part"
+        legacy.mkdir(parents=True)
+        (root / "riri-ai-handoff" / ".riri-handoff-marker.json").write_text(
+            json.dumps({"tool_id": "riri_splitter", "output_kind": "repository_handoff", "schema_version": 1}),
+            encoding="utf-8",
+        )
+        (legacy / "1_fake.py").write_text("bad = 1\n", encoding="utf-8")
+
+        # AI-Only v2.2 sentinel directory (prefixless folder, no JSON files)
+        sentinel_v22 = root / "cloned-slices-v22"
+        (sentinel_v22 / "src__app").mkdir(parents=True)
+        (sentinel_v22 / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.2\n", encoding="utf-8")
+        (sentinel_v22 / "src__app" / "01_L1-10.py.txt").write_text("bad = 22\n", encoding="utf-8")
+
+        # AI-Only v2.1 sentinel directory (no JSON files!)
+        sentinel_v21 = root / "cloned-slices"
+        (sentinel_v21 / "01_src__app").mkdir(parents=True)
+        (sentinel_v21 / "00_MAP.md").write_text("# AI Code Slices Map — Riri v2.1\n", encoding="utf-8")
+        (sentinel_v21 / "01_src__app" / "01_L1-10.py.txt").write_text("bad = 21\n", encoding="utf-8")
+
+        # Legacy AI-Only v2.0 sentinel directory (no JSON files!)
+        sentinel = root / "cloned-audit"
+        (sentinel / "1").mkdir(parents=True)
+        (sentinel / "README.md").write_text("# AI Audit Map — Riri v2\n", encoding="utf-8")
+        (sentinel / "MAP.md").write_text("# AI Audit Map\n", encoding="utf-8")
+        (sentinel / "1" / "1.py").write_text("bad = 2\n", encoding="utf-8")
+
+        # Root pointer files (matching actual v2.2, v2.1 & legacy v2.0 pointer sentinels)
+        (root / "AI_CODE_SLICES.md").write_text("# AI Code Slices — Riri v2.2\nSee ai-code-slices/00_MAP.md\n", encoding="utf-8")
+        (root / "AI_CODE_SLICES_2.md").write_text("# AI Code Slices — Riri v2.1\nSee ai-code-slices-2/00_MAP.md\n", encoding="utf-8")
+        (root / "README_riri.md").write_text("# Riri AI Audit Pointer\nSee ai-audit/README.md\n", encoding="utf-8")
+        (root / "README_riri_2.md").write_text("# Riri AI Audit Pointer\nSee ai-audit-2/README.md\n", encoding="utf-8")
+
+        # Custom ledger-owned handoff dir without sentinel file inside
+        from riri_splitter import repo_ledger
+        custom_owned = root / "custom-ledger-audit"
+        custom_owned.mkdir()
+        (custom_owned / "notes.md").write_text("custom\n", encoding="utf-8")
+
+        with mock.patch.object(
+            repo_ledger,
+            "list_owned_paths_for_repo",
+            return_value={"handoff_dirs": {"custom-ledger-audit"}, "pointers": {"AI_CODE_SLICES.md", "README_riri.md"}},
+        ):
+            plan = repo_inventory.build_repository_plan(
+                scope, self.args(include_untracked=True, all_extensions=True), engine_module=engine,
+            )
+            scanned_files, _ = engine.scan_source_files(root, None, filter_extensions=False)
+
+        plan_paths = {item["canonical_path"] for item in plan["selected_files"]}
+        self.assertEqual(plan_paths, {"src.py"})
+        self.assertEqual([p.name for p in scanned_files], ["src.py"])
+
+        # Root pointer ignored by .gitignore fails closed (exit 2).
+        (root / ".gitignore").write_text("AI_CODE_SLICES.md\n", encoding="utf-8")
+        args_ptr = self.args(include_untracked=True)
+        args_ptr.no_root_pointer = False
+        with self.assertRaises(repo_inventory.RepositoryInventoryError) as caught:
+            self.build_fallback(scope, args_ptr)
+        self.assertEqual(caught.exception.exit_code, 2)
+        self.assertIn("AI_CODE_SLICES.md", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

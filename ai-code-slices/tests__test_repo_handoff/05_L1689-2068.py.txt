@@ -1,0 +1,380 @@
+    def test_v2_t07_utf8_order_and_gapless_folders_on_kept_downgrade(self) -> None:
+        """V2-T07: Strict UTF-8 codepoint sorting and gapless 01_<slug>..0K_<slug> even when middle file stays kept."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            # UTF-8 order: B_mod.py < a_mod.py < c_mod.py
+            for name in ("B_mod.py", "a_mod.py", "c_mod.py"):
+                (root / name).write_text("".join(f"x{i} = {i}\n" for i in range(15)), encoding="utf-8")
+
+            orig_split_one = engine.split_one
+
+            def downgrade_middle(source, *args, **kwargs):
+                if Path(source).name == "a_mod.py":
+                    return {"status": "kept", "reason": "Downgraded mid-run"}
+                return orig_split_one(source, *args, **kwargs)
+
+            with mock.patch.object(engine, "split_one", side_effect=downgrade_middle):
+                code, out = self._run(
+                    "split", root, "--repo-mode", "--include-untracked", "--full-integrity",
+                    "--threshold-lines", "2", "--threshold-bytes", "8",
+                    "--max-lines", "5", "--max-bytes", "65536", "--max-tokens", "10000",
+                )
+            self.assertEqual(code, 0, out)
+            handoff = root / "ai-code-slices"
+            subdirs = sorted([d.name for d in handoff.iterdir() if d.is_dir()])
+            self.assertEqual(subdirs, ["B_mod", "c_mod"])
+            self.assertIn("`B_mod.py`", (handoff / "B_mod" / "index.md").read_text(encoding="utf-8").splitlines()[0])
+            self.assertIn("`c_mod.py`", (handoff / "c_mod" / "index.md").read_text(encoding="utf-8").splitlines()[0])
+            manifest = self._load_manifest(handoff)
+            split_recs = {r["canonical_path"]: r for r in manifest["files"] if r["split"]}
+            self.assertEqual(split_recs["B_mod.py"]["pack_rel_path"], "B_mod")
+            self.assertEqual(split_recs["B_mod.py"]["index_rel_path"], "B_mod/index.md")
+            self.assertEqual(split_recs["c_mod.py"]["pack_rel_path"], "c_mod")
+            self.assertEqual(split_recs["c_mod.py"]["index_rel_path"], "c_mod/index.md")
+            self.assertTrue(all(p["rel_path"].startswith("c_mod/") for p in split_recs["c_mod.py"]["parts"]))
+            self.assertIn("c_mod/index.md", manifest["owned_artifacts"])
+            self.assertFalse(any(k.startswith("01_") for k in manifest["owned_artifacts"] if k != "01_UNSPLIT_SYMBOLS.md"))
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+
+    def test_v2_t08_t09_map_hashes_markdown_never_parsed_and_safe_code_spans(self) -> None:
+        """V2-T08 & V2-T09: --map-hashes visual SHA-256, safe sanitizer (no &#95;, N+1 backticks, |), >99 numeric."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            tricky = root / "a_b`c(d).py"
+            tricky.write_text(
+                "def foo_bar():\n" + "".join(f"    v{i} = {i}\n" for i in range(110)),
+                encoding="utf-8",
+            )
+            code, out = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--full-integrity", "--map-hashes",
+                "--threshold-lines", "1", "--threshold-bytes", "1",
+                "--max-lines", "1", "--max-bytes", "65536", "--max-tokens", "10000",
+            )
+            self.assertEqual(code, 0, out)
+            handoff = root / "ai-code-slices"
+            map_text = (handoff / "00_MAP.md").read_text(encoding="utf-8")
+            self.assertIn("| SHA-256 (LF) |", map_text)
+            self.assertRegex(map_text, r"[0-9a-f]{64}")
+            self.assertNotIn("&#95;", map_text)
+            pack_dir = next(d for d in handoff.iterdir() if d.is_dir())
+            idx_text = (pack_dir / "index.md").read_text(encoding="utf-8")
+            self.assertNotIn("&#95;", idx_text)
+            self.assertIn("``", idx_text)
+            self.assertIn("foo_bar", idx_text)
+            self.assertIn("01_L", idx_text)
+            self.assertIn("\\|", engine.format_markdown_code_span("a|b\u202ec", table_cell=True))
+            # Numeric >99 part verify & Join never parses 00_MAP.md.
+            out_join = Path(folder) / "joined.py"
+            self.assertEqual(self._run("join", pack_dir, "--output", out_join)[0], 0)
+            self.assertEqual(out_join.read_bytes(), tricky.read_bytes())
+
+    def test_v2_t10_root_pointer_no_root_pointer_and_dirty_probe_exclusion(self) -> None:
+        """V2-T10: AI_CODE_SLICES.md links dynamically, respects --no-root-pointer, excluded from git dirty."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            (root / "app.py").write_text("a = 1\n", encoding="utf-8")
+            if shutil.which("git") is not None:
+                self._commit_git_files(root, ("app.py",))
+            c1, o1 = self._run("split", root, "--repo-mode")
+            self.assertEqual(c1, 0, o1)
+            ptr = root / "AI_CODE_SLICES.md"
+            self.assertTrue(ptr.is_file())
+            ptr_text = ptr.read_text(encoding="utf-8")
+            self.assertIn("# AI Code Slices", ptr_text.splitlines()[0])
+            self.assertIn("ai-code-slices/00_MAP.md", ptr_text)
+            self.assertIn("Bounded-fetch", ptr_text)
+            self.assertIn("Range-read", ptr_text)
+            self.assertIn("Dirty:** false", (root / "ai-code-slices" / "00_MAP.md").read_text(encoding="utf-8"))
+
+            self.assertEqual(self._run("clean", root / "ai-code-slices", "--yes")[0], 0)
+            c2, o2 = self._run("split", root, "--repo-mode", "--no-root-pointer")
+            self.assertEqual(c2, 0, o2)
+            self.assertFalse(ptr.exists())
+
+    def test_v2_t11_t12_t13_ai_only_verify_clean_and_full_integrity_join_refusal(self) -> None:
+        """V2-T11..T13: AI-Only ledger verify/clean, tampering refusal, Machine B refusal, Full Integrity Join."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            src = root / "service.py"
+            src.write_text("".join(f"def step_{i}():\n    return {i}\n" for i in range(25)), encoding="utf-8")
+            code, out = self._run(
+                "split", root, "--repo-mode", "--include-untracked",
+                "--threshold-lines", "2", "--threshold-bytes", "8",
+                "--max-lines", "8", "--max-bytes", "65536", "--max-tokens", "10000",
+            )
+            self.assertEqual(code, 0, out)
+            handoff = root / "ai-code-slices"
+            pack_dir = handoff / "service"
+
+            # V2-T11: AI-Only verify + --check-stale + individual folder join/verify refusal (zero bytes written).
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+            join_dir = base / "no_create_ai_only"
+            self.assertEqual(self._run("join", pack_dir, "--output", join_dir / "out.py")[0], 2)
+            self.assertFalse(join_dir.exists())
+            self.assertEqual(self._run("verify", pack_dir)[0], 2)
+
+            # Tamper slice -> Verify fails (exit 1), Clean refuses (exit 3), stale source -> --check-stale fails.
+            part1 = sorted(pack_dir.glob("01_L*.py.txt"))[0]
+            orig_part1 = part1.read_bytes()
+            part1.write_bytes(orig_part1 + b"# edit\n")
+            self.assertEqual(self._run("verify", handoff)[0], 1)
+            self.assertEqual(self._run("clean", handoff, "--yes")[0], 3)
+            part1.write_bytes(orig_part1)
+
+            # Machine B (no ledger) fails closed on Clean (exit 2) without removing anything.
+            from riri_splitter import repo_ledger
+            with mock.patch.object(repo_ledger, "find_ledger_for_handoff_path", return_value=None):
+                self.assertEqual(self._run("clean", handoff, "--yes")[0], 2)
+            self.assertTrue(part1.is_file())
+
+            # V2-T12: Verified AI-Only Clean removes handoff + AI_CODE_SLICES.md + ledger entry atomically.
+            self.assertEqual(self._run("clean", handoff, "--yes")[0], 0)
+            self.assertFalse(handoff.exists())
+            self.assertFalse((root / "AI_CODE_SLICES.md").exists())
+            self.assertIsNone(repo_ledger.load_ledger_entry(root, "ai-code-slices"))
+
+    def test_v2_t14_legacy_v1_tree_verify_join_and_clean_compatibility(self) -> None:
+        """V2-T14: Verify, Join, and Clean continue to work cleanly on legacy v1.1 riri-ai-handoff trees."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            src_bytes = (
+                "def legacy_a():\n    return 1\n\ndef legacy_b():\n    return 2\n\n"
+                "def legacy_c():\n    return 3\n\ndef legacy_d():\n    return 4\n"
+            ).encode("utf-8")
+            (root / "app.py").write_bytes(src_bytes)
+
+            handoff = root / "riri-ai-handoff"
+            pack_id = repo_scope.make_stable_source_id("app.py", max_length=64).lower()
+            pack_rel = f"packs/{pack_id}_part"
+            packs_dir = handoff / "packs"
+            pack_dir = handoff / pack_rel
+            packs_dir.mkdir(parents=True)
+
+            # Build native v1 pack inside packs/<id>_part/ via split_one().
+            args = engine.build_parser().parse_args([
+                "split", str(root / "app.py"), "--compact-output",
+                "--threshold-lines", "1", "--threshold-bytes", "1", "--max-lines", "4",
+            ])
+            args.compact_output = True
+            args.extended_output = False
+            args.create_gitignore = False
+            args.group_parts = False
+            res_split = engine.split_one(root / "app.py", packs_dir, root, args, part_dir_override=pack_dir)
+            self.assertEqual(res_split.get("status"), "split")
+            pack_manifest = engine.load_part_manifest(pack_dir)
+            parts = [{
+                "number": p["number"],
+                "filename": p["filename"],
+                "rel_path": f"{pack_rel}/{p['filename']}",
+                "start_byte": p["start_byte"],
+                "end_byte": p["end_byte"],
+                "start_line": p["start_line"],
+                "end_line": p["end_line"],
+                "sha256": p["sha256"],
+            } for p in pack_manifest["parts"]]
+            readme_bytes = b"# Legacy v1.1 Handoff\n"
+            overview_bytes = b"# Legacy Overview\n"
+            (handoff / "README_FOR_AI_AUDIT.md").write_bytes(readme_bytes)
+            (handoff / "repository-overview.md").write_bytes(overview_bytes)
+            owned = {}
+            for p_file in handoff.rglob("*"):
+                if p_file.is_file():
+                    rel = p_file.relative_to(handoff).as_posix()
+                    d, sz = repo_publish.hash_source_raw(p_file)
+                    owned[rel] = {"byte_size": sz, "sha256": d}
+            run_id = repo_publish.make_run_id()
+            v1_manifest = {
+                "mode": "repository_handoff",
+                "schema_version": 1,
+                "run_id": run_id,
+                "riri_version": "4.0.56",
+                "handoff_rel": "riri-ai-handoff",
+                "pack_manifests_included": True,
+                "files": [{
+                    "canonical_path": "app.py",
+                    "stable_source_id": pack_id,
+                    "byte_size": len(src_bytes),
+                    "line_count": pack_manifest["source_lines"],
+                    "detected_eol": "lf",
+                    "source_sha256_raw": hashlib.sha256(src_bytes).hexdigest(),
+                    "source_sha256_lf": hashlib.sha256(src_bytes).hexdigest(),
+                    "lf_hash_applicable": True,
+                    "hashes_omitted_reason": None,
+                    "tracking_status": "untracked",
+                    "split": True,
+                    "pack_manifest_included": True,
+                    "pack_rel_path": pack_rel,
+                    "index_rel_path": f"{pack_rel}/{pack_manifest['index_filename']}",
+                    "catalog_rel_path": f"{pack_rel}/3_SYMBOL_CATALOG.md",
+                    "part_count": len(parts),
+                    "parts": parts,
+                }],
+                "owned_artifacts": owned,
+            }
+            repo_publish.write_handoff_manifest(handoff, run_id, extra_fields=v1_manifest)
+            repo_publish._finalize_stage(handoff, run_id)
+
+            self.assertEqual(self._run("verify", handoff, "--check-stale")[0], 0)
+            joined = base / "legacy_joined.py"
+            self.assertEqual(self._run("join", pack_dir, "--output", joined)[0], 0)
+            self.assertEqual(joined.read_bytes(), src_bytes)
+            self.assertEqual(self._run("clean", handoff, "--yes")[0], 0)
+            self.assertFalse(handoff.exists())
+
+    def test_v2_t19_normal_clean_preserves_ai_only_handoff_and_root_pointer(self) -> None:
+        """V2-T19: Standard cmd_clean preserves AI-Only ai-code-slices/ and AI_CODE_SLICES.md untouched."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_repo(Path(folder) / "repo")
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertEqual(self._run("split", root, "--repo-mode", "--include-untracked")[0], 0)
+            handoff = root / "ai-code-slices"
+            ptr = root / "AI_CODE_SLICES.md"
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue(ptr.is_file())
+
+            (root / engine.ROOT_MARKER).write_text(
+                json.dumps({"tool_id": engine.TOOL_ID, "marker_version": 1}),
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run("clean", root, "--yes")[0], 0)
+            self.assertTrue(handoff.is_dir())
+            self.assertTrue((handoff / "00_MAP.md").is_file())
+            self.assertTrue(ptr.is_file())
+
+    def test_v2_clean_full_integrity_mid_clean_resume_and_ai_only_lock_order(self) -> None:
+        """Full Integrity clean persists pending_clean for mid-clean retry; AI-Only clean acquires _publish_lock before ledger_lock."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            ledger_dir = base / "ledgers"
+
+            # 1. Full Integrity mid-clean resume after folder removal but pointer removal failure.
+            fi_root = self._make_repo(base / "fi_repo")
+            (fi_root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.object(repo_ledger, "_default_ledger_base", return_value=ledger_dir):
+                c_gen, out_gen = self._run(
+                    "split", fi_root, "--repo-mode", "--include-untracked", "--full-integrity",
+                )
+                self.assertEqual(c_gen, 0, out_gen)
+                handoff = fi_root / "ai-code-slices"
+                ptr = fi_root / "AI_CODE_SLICES.md"
+                self.assertTrue(handoff.is_dir())
+                self.assertTrue(ptr.is_file())
+
+                with mock.patch.object(
+                    repo_handoff, "_delete_regular_file_checked", side_effect=OSError("simulated pointer failure"),
+                ):
+                    c_fail, _out_fail = self._run("clean", handoff, "--yes")
+                self.assertEqual(c_fail, 2)
+                self.assertFalse(handoff.exists())
+                self.assertTrue(ptr.is_file())
+                entry = repo_ledger.load_ledger_entry(fi_root, "ai-code-slices", ledger_dir=ledger_dir)
+                self.assertIsNotNone(entry)
+                self.assertTrue(entry["pending_clean"])
+
+                # Retry clean resumes cleanly and removes the remaining pointer + ledger entry.
+                c_resume, out_resume = self._run("clean", handoff, "--yes")
+                self.assertEqual(c_resume, 0, out_resume)
+                self.assertFalse(ptr.exists())
+                self.assertIsNone(repo_ledger.load_ledger_entry(fi_root, "ai-code-slices", ledger_dir=ledger_dir))
+
+            # 2. AI-Only clean acquires _publish_lock before ledger_lock (matching publish_v2_handoff).
+            ai_root = self._make_repo(base / "ai_repo")
+            (ai_root / "app.py").write_text("y = 2\n", encoding="utf-8")
+            with mock.patch.object(repo_ledger, "_default_ledger_base", return_value=ledger_dir):
+                c_ai, out_ai = self._run("split", ai_root, "--repo-mode", "--include-untracked")
+                self.assertEqual(c_ai, 0, out_ai)
+
+                order: list[str] = []
+                orig_pub_lock = repo_publish._publish_lock
+                orig_led_lock = repo_ledger.ledger_lock
+
+                @contextlib.contextmanager
+                def tracked_pub_lock(*a, **kw):
+                    order.append("enter_publish")
+                    with orig_pub_lock(*a, **kw):
+                        yield
+                    order.append("exit_publish")
+
+                @contextlib.contextmanager
+                def tracked_led_lock(*a, **kw):
+                    order.append("enter_ledger")
+                    with orig_led_lock(*a, **kw):
+                        yield
+                    order.append("exit_ledger")
+
+                with mock.patch.object(repo_publish, "_publish_lock", side_effect=tracked_pub_lock):
+                    with mock.patch.object(repo_ledger, "ledger_lock", side_effect=tracked_led_lock):
+                        c_ai_clean = repo_handoff.clean_repository_handoff(
+                            ai_root / "ai-code-slices", yes=True, ledger_dir=ledger_dir,
+                        )
+                self.assertEqual(c_ai_clean, 0)
+                self.assertEqual(order, ["enter_publish", "enter_ledger", "exit_ledger", "exit_publish"])
+
+    def test_v21_index_nesting_isolation_map_sort_and_zero_padded_three_digit_folders(self) -> None:
+        """Issue #65 + Adj. 1 & 4: 00_MAP.md sorts first, index.md filters is_nested only in v2.1, non-repo unchanged, >=100 split width=3."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = self._make_repo(base / "repo")
+            nested_src = root / "ui.py"
+            nested_code = (
+                "class Widget:\n"
+                "    def render(self, rows):\n"
+                "        def _inner_a(x):\n"
+                "            return x + 1\n"
+                "        def _inner_b(x):\n"
+                "            return x + 2\n"
+                "        def _inner_c(x):\n"
+                "            return x + 3\n"
+                "        return [_inner_a(r) + _inner_b(r) + _inner_c(r) for r in rows]\n\n"
+                "def top_helper():\n"
+                "    return 42\n"
+            )
+            nested_src.write_text(nested_code, encoding="utf-8")
+
+            # 1. Repository Mode v2.1 filters nested inner closures from index.md jump-map with omission note.
+            code, out = self._run(
+                "split", root, "--repo-mode", "--include-untracked", "--full-integrity",
+                "--threshold-lines", "1", "--threshold-bytes", "1",
+                "--max-lines", "6", "--max-bytes", "65536", "--max-tokens", "10000",
+            )
+            self.assertEqual(code, 0, out)
+            handoff = root / "ai-code-slices"
+            entries = sorted(p.name for p in handoff.iterdir())
+            visible_entries = [name for name in entries if not name.startswith(".")]
+            self.assertEqual(visible_entries[0], "00_MAP.md")
+            idx_text = (handoff / "ui" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("`class Widget`", idx_text)
+            self.assertIn("`render`", idx_text)
+            self.assertIn("`top_helper`", idx_text)
+            # v2.2 lossless nested visibility: 2-space ASCII indentation (no ↳)
+            self.assertIn("  - `_inner_a`", idx_text)
+            self.assertIn("  - `_inner_b`", idx_text)
+            self.assertIn("  - `_inner_c`", idx_text)
+            self.assertNotIn("\u21b3", idx_text)
+            self.assertNotIn("Untrusted data boundary", idx_text)
+            # Re-verify succeeds against persisted Base HEAD short SHA.
+            self.assertEqual(self._run("verify", handoff)[0], 0)
+
+            # 2. Adjustment 4: Non-Repository Mode 1_MANIFEST.json & 3_SYMBOL_CATALOG.md keep all symbols and never emit is_nested!
+            out_normal = base / "normal_out"
+            n_args = engine.build_parser().parse_args([
+                "split", str(nested_src), "-o", str(out_normal),
+                "--threshold-lines", "1", "--threshold-bytes", "1", "--max-lines", "6",
+            ])
+            n_args.quiet = True
+            self.assertEqual(engine.cmd_split(n_args), 0)
+            pack_normal = out_normal / "ui_part"
+            normal_manifest = engine.load_part_manifest(pack_normal)
+            self.assertTrue(all("is_nested" not in sym for sym in normal_manifest["symbols"]))
+            catalog_text = (pack_normal / "3_SYMBOL_CATALOG.md").read_text(encoding="utf-8")
+            self.assertIn("_inner_a", catalog_text)
+            self.assertIn("_inner_b", catalog_text)
+            self.assertIn("_inner_c", catalog_text)
+
+            # 3. 100+ split files use 3-digit zero-padded folder names (001_<slug>..101_<slug>).
+            self.assertEqual(repo_scope.make_v2_1_folder_name(1, 101, "src/app.py"), "001_src__app")
+            self.assertEqual(repo_scope.make_v2_1_folder_name(101, 101, "src/app.py"), "101_src__app")
+

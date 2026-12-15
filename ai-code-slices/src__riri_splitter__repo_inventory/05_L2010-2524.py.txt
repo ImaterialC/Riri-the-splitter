@@ -1,0 +1,515 @@
+def build_repository_plan(
+    scope: Any,
+    args: Any,
+    *,
+    engine_module: Any = None,
+    deadline_seconds: float = SCAN_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Return a JSON-serializable, read-only RepositoryPlan."""
+    if engine_module is None:
+        from . import engine as engine_module
+
+    deadline = _Deadline(deadline_seconds)
+    no_gitignore = getattr(args, "no_gitignore", False) is True
+    include_untracked = getattr(args, "include_untracked", False) is True
+    if no_gitignore and not include_untracked:
+        raise RepositoryInventoryError(
+            "--no-gitignore requires --include-untracked; files excluded by .gitignore "
+            "are untracked in Git and require explicit --include-untracked opt-in.",
+            2,
+        )
+    user_patterns = [
+        str(value) for value in (getattr(args, "ignore", None) or []) if str(value)
+    ]
+    if any(pattern.lstrip().startswith("!") for pattern in user_patterns):
+        raise RepositoryInventoryError(
+            "--ignore supports exclusion globs and folder names only; "
+            ".gitignore-style ! negation is not supported.",
+            2,
+        )
+    try:
+        root_input = Path(scope.repository_root)
+        scan_input = Path(scope.scan_scope)
+        handoff_input = Path(scope.handoff_root)
+        # Check the original spelling before resolve(), otherwise a symlinked
+        # scope can disappear from the safety check after canonicalization.
+        _assert_no_reparse_points(root_input, require_exists=True)
+        _assert_no_reparse_points(scan_input, require_exists=True)
+        _assert_no_reparse_points(handoff_input)
+        root = root_input.resolve(strict=True)
+        scan_scope = scan_input.resolve(strict=True)
+        handoff_root = _canonical(handoff_input)
+        scan_scope.relative_to(root)
+        handoff_root.relative_to(root)
+        if scan_scope == handoff_root or scan_scope.is_relative_to(handoff_root):
+            raise ValueError("scan_scope must not select the active handoff or one of its descendants")
+        if handoff_root == root:
+            raise ValueError("handoff_root must not equal repository_root")
+    except (OSError, ValueError, RuntimeError, _GitOperationalError) as exc:
+        raise RepositoryInventoryError(f"Unsafe Repository Mode scope: {exc}", 2) from exc
+
+    ignore_mode = (
+        "fallback_gitignore_bypassed"
+        if no_gitignore
+        else (
+            "manual_non_git"
+            if not getattr(scope, "is_git_repo", False)
+            else "fallback_subset_global_unknown"
+        )
+    )
+    git_context: Optional[_GitContext] = None
+    validated_git_dir: Optional[Path] = None
+    tracked_paths: set[str] = set()
+    missing_from_worktree: list[str] = []
+    ignored_files: dict[str, str] = {}
+    ignored_directories: dict[str, str] = {}
+    invalid_git_paths = 0
+
+    emit_root_pointer = not (getattr(args, "no_root_pointer", False) is True)
+    pointer_rel = (
+        getattr(args, "_allocated_pointer_rel", None)
+        or (ROOT_POINTER_FILENAME if emit_root_pointer else None)
+    )
+    managed_doc_paths: set[str] = set()
+    raw_managed_docs = getattr(args, "_managed_doc_banner_paths", None)
+    if raw_managed_docs is not None:
+        managed_doc_paths = {str(p) for p in raw_managed_docs if p in {"README.md", "AGENTS.md"}}
+    else:
+        from . import repo_doc_banner
+        banner_mode = repo_doc_banner.normalize_doc_banner_mode(getattr(args, "inject_doc_banner", "off"))
+        managed_doc_paths.update(repo_doc_banner.target_filenames_for_mode(banner_mode))
+        try:
+            scope_handoff_rel = scope.handoff_root.relative_to(scope.repository_root).as_posix()
+            existing_entry = repo_ledger.load_ledger_entry(
+                scope.repository_root,
+                scope_handoff_rel,
+                ledger_dir=getattr(args, "_ledger_dir", None),
+            )
+            if existing_entry and isinstance(existing_entry.get("doc_injections"), Mapping):
+                managed_doc_paths.update(
+                    k for k in existing_entry["doc_injections"] if k in {"README.md", "AGENTS.md"}
+                )
+        except Exception:
+            pass
+
+    if getattr(scope, "is_git_repo", False):
+        # Scope detection established that this is a Git repository. Revalidate
+        # the marker/metadata path before deciding whether Git itself is usable;
+        # a changed .git symlink or malformed pointer is unsafe, not a fallback.
+        try:
+            validated_git_dir = _validated_git_dir(scope)
+        except _GitOperationalError as exc:
+            raise RepositoryInventoryError(
+                f"Unsafe validated Git metadata path: {exc}",
+                2,
+            ) from exc
+        try:
+            git_context = _prepare_git_context(scope, deadline, validated_git_dir)
+            if git_context is not None:
+                _handoff_visibility_git(git_context, scope, deadline, pointer_rel=pointer_rel)
+                tracked_paths, invalid_git_paths = _git_tracked_paths(
+                    git_context, scope, deadline
+                )
+                ignore_mode = "git_cli_gitignore_bypassed" if no_gitignore else "git_cli"
+        except _DubiousOwnershipError as exc:
+            raise RepositoryInventoryError(str(exc), 2) from exc
+        except RepositoryInventoryError:
+            raise
+        except _GitOperationalError:
+            # Discard every partial Git result; never mix with the fallback parser.
+            git_context = None
+            tracked_paths = set()
+            invalid_git_paths = 0
+            ignore_mode = (
+                "fallback_gitignore_bypassed"
+                if no_gitignore else "fallback_subset_global_unknown"
+            )
+
+    if git_context is not None:
+        try:
+            walk = _walk_inventory(
+                scope,
+                args,
+                engine_module,
+                deadline,
+                fallback=False,
+                git_context=git_context,
+                tracked_paths=tracked_paths,
+            )
+            if no_gitignore:
+                ignored_files, ignored_files_directories, bad_count = {}, {}, 0
+            else:
+                ignored_files, ignored_files_directories, bad_count = _git_ignore_candidates(
+                    git_context,
+                    walk["files"],
+                    [],
+                    tracked_paths,
+                    scope,
+                    deadline,
+                )
+            ignored_directories = dict(walk["git_ignored_directories"])
+            ignored_directories.update(ignored_files_directories)
+            invalid_git_paths += bad_count + int(walk["git_invalid_paths"])
+        except _DubiousOwnershipError as exc:
+            raise RepositoryInventoryError(str(exc), 2) from exc
+        except RepositoryInventoryError:
+            raise
+        except _GitOperationalError:
+            # Git results are all-or-nothing. Restart with local ignore rules only.
+            git_context = None
+            tracked_paths = set()
+            missing_from_worktree = []
+            ignored_files = {}
+            ignored_directories = {}
+            invalid_git_paths = 0
+            ignore_mode = (
+                "fallback_gitignore_bypassed"
+                if no_gitignore else "fallback_subset_global_unknown"
+            )
+    else:
+        walk = None
+
+    if git_context is None:
+        try:
+            walk, _unused = _build_fallback_plan(
+                scope, args, engine_module, deadline, validated_git_dir, ignore_mode,
+                pointer_rel=pointer_rel,
+            )
+        except _IgnoreParseError as exc:
+            raise RepositoryInventoryError(f"Root ignore configuration fail-closed: {exc}", 2) from exc
+    else:
+        for tracked in sorted(tracked_paths, key=lambda value: (value.casefold(), value)):
+            deadline.check()
+            candidate = root.joinpath(*tracked.split("/"))
+            try:
+                if not candidate.exists():
+                    missing_from_worktree.append(tracked)
+            except OSError:
+                missing_from_worktree.append(tracked)
+
+        for directory_rel, provenance in sorted(ignored_directories.items()):
+            tracked_prefix = directory_rel.rstrip("/") + "/"
+            has_tracked_descendant = any(
+                path.casefold().startswith(tracked_prefix.casefold())
+                for path in tracked_paths
+            )
+            if not has_tracked_descendant:
+                # _walk_inventory() already emitted the single git_ignore_directory
+                # rollup when it pruned this untracked ignored directory.
+                continue
+            walk["rollups"].append({
+                "path": directory_rel,
+                "reason": "ignored_directory_with_tracked_descendants",
+                "rule": provenance,
+                "count": 1,
+            })
+
+    invalid_paths = int(invalid_git_paths)
+    if invalid_paths:
+        walk["inventory_complete"] = False
+        walk["rollups"].append({
+            "reason": "invalid_utf8_git_path",
+            "count": invalid_paths,
+        })
+
+    extensions = getattr(args, "extensions", None)
+    if isinstance(extensions, str):
+        allowed_extensions = {
+            ("." + item.strip().lstrip(".")).casefold()
+            for item in extensions.split(",") if item.strip()
+        }
+    elif extensions:
+        allowed_extensions = {str(item).casefold() for item in extensions}
+    else:
+        allowed_extensions = {
+            str(item).casefold()
+            for item in getattr(engine_module, "SUPPORTED_EXTENSIONS", set())
+        }
+    all_extensions = getattr(args, "all_extensions", False) is True
+    include_sensitive = getattr(args, "include_sensitive", False) is True
+    sensitive_check = getattr(engine_module, "_looks_sensitive", None)
+    sensitive_counts: dict[str, int] = {}
+    untracked_files: list[str] = []
+    exclusions: list[dict[str, Any]] = list(walk.get("file_exclusions", []))
+    if invalid_paths:
+        exclusions.append({"reason": "invalid_utf8_git_path", "count": invalid_paths})
+    eligible: list[tuple[_FileEntry, str]] = []
+    ignored_dir_prefixes = tuple(sorted(
+        ignored_directories,
+        key=lambda value: (value.count("/"), value.casefold(), value),
+    ))
+
+    for item in walk["files"]:
+        deadline.check()
+        if item.canonical_path in managed_doc_paths:
+            exclusions.append({
+                "path": item.canonical_path,
+                "reason": "doc_banner_managed",
+            })
+            continue
+        category = ""
+        if sensitive_check and not include_sensitive:
+            try:
+                is_sensitive = bool(sensitive_check(item.path, scan_scope))
+            except Exception:
+                is_sensitive = True
+            if is_sensitive:
+                category = _sensitive_category(item.path, scan_scope, engine_module)
+                sensitive_counts[category] = sensitive_counts.get(category, 0) + 1
+                continue
+
+        if not all_extensions and item.path.suffix.casefold() not in allowed_extensions:
+            continue
+
+        if git_context is not None:
+            if item.canonical_path in tracked_paths:
+                tracking_status = "tracked"
+            else:
+                if not no_gitignore and item.canonical_path in ignored_files:
+                    exclusions.append({
+                        "path": item.canonical_path,
+                        "reason": "git_ignored",
+                        "rule": ignored_files[item.canonical_path],
+                    })
+                    continue
+                if not no_gitignore and any(
+                    item.canonical_path == prefix.rstrip("/")
+                    or item.canonical_path.startswith(prefix.rstrip("/") + "/")
+                    for prefix in ignored_dir_prefixes
+                ):
+                    exclusions.append({
+                        "path": item.canonical_path,
+                        "reason": "git_ignored_directory",
+                    })
+                    continue
+                untracked_files.append(item.canonical_path)
+                if not getattr(args, "include_untracked", False):
+                    exclusions.append({
+                        "path": item.canonical_path,
+                        "reason": "untracked_not_opted_in",
+                    })
+                    continue
+                tracking_status = "untracked"
+        elif ignore_mode in {"fallback_subset_global_unknown", "fallback_gitignore_bypassed"}:
+            tracking_status = "tracked_unknown"
+        else:
+            tracking_status = "manual_non_git"
+
+        eligible.append((item, tracking_status))
+
+    eligible.sort(key=lambda pair: (pair[0].canonical_path.casefold(), pair[0].canonical_path))
+    if len(eligible) > MAX_SELECTED_FILES:
+        walk["inventory_complete"] = False
+        walk["truncation_reasons"].append("max_selected_files")
+        exclusions.append({
+            "reason": "budget_truncated",
+            "budget": "max_selected_files",
+            "count": len(eligible) - MAX_SELECTED_FILES,
+        })
+    eligible = eligible[:MAX_SELECTED_FILES]
+
+    selected_files: list[dict[str, Any]] = []
+    monolith_candidates: list[dict[str, Any]] = []
+    secret_warnings: list[dict[str, Any]] = []
+    split_count = 0
+    split_input_bytes = 0
+    projected_output_bytes = 0
+    total_parts = 0
+    max_file_mb = float(getattr(args, "max_file_mb", 128) or 0)
+    max_file_bytes = int(max_file_mb * 1024 * 1024) if max_file_mb > 0 else 0
+    secret_patterns = list(getattr(engine_module, "SECRET_PATTERNS", []))
+
+    for item, tracking_status in eligible:
+        deadline.check()
+        if max_file_bytes and item.size > max_file_bytes:
+            monolith_candidates.append({
+                "canonical_path": item.canonical_path,
+                "byte_size": item.size,
+                "reason": "over_hard_size_limit",
+                "tracking_status": tracking_status,
+            })
+            exclusions.append({
+                "path": item.canonical_path,
+                "reason": "over_hard_size_limit",
+            })
+            continue
+
+        measured, error_reason = _measure_file(item, args, engine_module, deadline)
+        if measured is None:
+            exclusions.append({
+                "path": item.canonical_path,
+                "reason": error_reason or "binary_or_unsupported",
+            })
+            if error_reason == "source_changed_during_inventory":
+                walk["inventory_complete"] = False
+                walk["scan_errors"].append({
+                    "path": item.canonical_path,
+                    "error": "SourceChanged",
+                    "message": "File metadata changed during the read-only inventory pass.",
+                })
+            continue
+
+        split, parts, output_bytes, infeasible = _estimate_parts(
+            measured["line_count"],
+            measured["byte_size"],
+            measured["rough_token_estimate"],
+            args,
+        )
+        # The aggregate input budget applies only to split targets. A
+        # non-split file must remain selected even if a later split target is
+        # truncated by this limit.
+        exceeds_split_input_budget = (
+            split
+            and split_input_bytes + measured["byte_size"] > MAX_TOTAL_INPUT_BYTES
+        )
+        if exceeds_split_input_budget:
+            walk["inventory_complete"] = False
+            if "max_total_input_bytes" not in walk["truncation_reasons"]:
+                walk["truncation_reasons"].append("max_total_input_bytes")
+            exclusions.append({
+                "path": item.canonical_path,
+                "reason": "budget_truncated",
+                "budget": "max_total_input_bytes",
+            })
+            continue
+
+        if split:
+            split_count += 1
+            split_input_bytes += measured["byte_size"]
+            total_parts += parts
+            projected_output_bytes += output_bytes
+            if len(secret_warnings) < MAX_SECRET_PER_RUN:
+                secret_warnings.extend(_secret_findings(
+                    item,
+                    measured["encoding"],
+                    measured["bom"],
+                    secret_patterns,
+                    deadline,
+                    MAX_SECRET_PER_RUN - len(secret_warnings),
+                ))
+        elif no_gitignore and tracking_status != "tracked":
+            if len(secret_warnings) < MAX_SECRET_PER_RUN:
+                secret_warnings.extend(_secret_findings(
+                    item,
+                    measured["encoding"],
+                    measured["bom"],
+                    secret_patterns,
+                    deadline,
+                    MAX_SECRET_PER_RUN - len(secret_warnings),
+                ))
+
+        selected_files.append({
+            "canonical_path": item.canonical_path,
+            "byte_size": int(measured["byte_size"]),
+            "line_count": int(measured["line_count"]),
+            "detected_eol": measured["detected_eol"],
+            "rough_token_estimate": int(measured["rough_token_estimate"]),
+            "split": bool(split),
+            "estimated_parts": int(parts),
+            "estimated_output_bytes": int(output_bytes),
+            "parts_infeasible": bool(infeasible),
+            "tracking_status": tracking_status,
+        })
+
+    if total_parts > MAX_TOTAL_PARTS:
+        raise RepositoryInventoryError(
+            f"Repository plan exceeds max_total_parts ({MAX_TOTAL_PARTS}).",
+            2,
+        )
+    if projected_output_bytes > MAX_TOTAL_OUTPUT_BYTES:
+        raise RepositoryInventoryError(
+            f"Repository plan exceeds max_total_output_bytes ({MAX_TOTAL_OUTPUT_BYTES}).",
+            2,
+        )
+
+    confirmation_reasons: list[str] = []
+    if split_count > 50:
+        confirmation_reasons.append("split_files>50")
+    if total_parts > 200:
+        confirmation_reasons.append("projected_parts>200")
+    if projected_output_bytes > 16 * 1024 * 1024:
+        confirmation_reasons.append("projected_output_bytes>16MiB")
+
+    rollups = list(walk["rollups"])
+    if sensitive_counts:
+        rollups.append({
+            "reason": "sensitive_path",
+            "categories": dict(sorted(sensitive_counts.items())),
+            "count": sum(sensitive_counts.values()),
+        })
+    if walk["scan_errors"]:
+        walk["inventory_complete"] = False
+
+    plan = {
+        "schema_version": 1,
+        "mode": "repository_inventory_plan",
+        "scan_scope_rel": _repo_rel(scan_scope, root),
+        "handoff_rel": _repo_rel(handoff_root, root),
+        "ignore_evaluation_mode": ignore_mode,
+        "gitignore_bypassed": bool(no_gitignore),
+        "active_ignore_patterns": list(user_patterns),
+        "inventory_complete": bool(walk["inventory_complete"]),
+        "truncation_reasons": sorted(set(walk["truncation_reasons"])),
+        "discovered_entries": int(walk["discovered_entries"]),
+        "selected_file_count": len(selected_files),
+        "split_file_count": split_count,
+        "projected_parts": total_parts,
+        "projected_output_bytes": projected_output_bytes,
+        "split_input_bytes": split_input_bytes,
+        "selected_files": selected_files,
+        "monolith_over_limit_candidates": monolith_candidates,
+        "exclusions": exclusions,
+        "exclusion_rollups": rollups,
+        "scan_errors": walk["scan_errors"],
+        "missing_from_worktree": sorted(
+            set(missing_from_worktree),
+            key=lambda value: (value.casefold(), value),
+        ),
+        "untracked_files": sorted(
+            set(untracked_files),
+            key=lambda value: (value.casefold(), value),
+        ),
+        "requires_untracked_opt_in": ignore_mode == "fallback_subset_global_unknown",
+        "sensitive_skips": dict(sorted(sensitive_counts.items())),
+        "secret_warnings": secret_warnings,
+        "requires_confirmation": bool(confirmation_reasons),
+        "confirmation_reasons": confirmation_reasons,
+        "handoff_ignored": False,
+        "manual_non_git_notice": (
+            MANUAL_NON_GIT_NOTICE if ignore_mode == "manual_non_git" else ""
+        ),
+        "budgets": {
+            "max_depth": MAX_DEPTH,
+            "max_discovered_entries": MAX_DISCOVERED_ENTRIES,
+            "max_selected_files": MAX_SELECTED_FILES,
+            "max_total_input_bytes": MAX_TOTAL_INPUT_BYTES,
+            "max_total_output_bytes": MAX_TOTAL_OUTPUT_BYTES,
+            "max_total_parts": MAX_TOTAL_PARTS,
+            "scan_timeout_seconds": float(deadline_seconds),
+        },
+    }
+    deadline.check()
+    return plan
+
+
+__all__ = [
+    "HANDOFF_MARKER_FILENAME",
+    "HANDOFF_MANIFEST_FILENAME",
+    "MAX_DEPTH",
+    "MAX_DISCOVERED_ENTRIES",
+    "MAX_SELECTED_FILES",
+    "MAX_TOTAL_INPUT_BYTES",
+    "MAX_TOTAL_OUTPUT_BYTES",
+    "MAX_TOTAL_PARTS",
+    "RepositoryInventoryError",
+    "build_repository_plan",
+    "_parse_ignore_lines",
+    "_is_ignored",
+    "_resolve_git_executable",
+    "_git_environment",
+    "_parse_check_ignore_records",
+    "_parse_ls_files",
+    "_TextCounter",
+    "_RoughTokenCounter",
+    "_estimate_parts",
+]

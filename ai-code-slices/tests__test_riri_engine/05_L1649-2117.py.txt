@@ -1,0 +1,469 @@
+    def test_force_refresh_preserves_edited_output_as_backup_in_both_modes(self) -> None:
+        for extended in (False, True):
+            with self.subTest(extended=extended), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "refresh.py"
+                output = base / "generated"
+                original = "".join(f"def item_{i}():\n    return {i}\n\n" for i in range(24)).encode("utf-8")
+                source.write_bytes(original)
+                args = [
+                    "split", str(source), "--output", str(output),
+                    "--max-lines", "6", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0",
+                ]
+                if not extended:
+                    args.append("--compact-output")
+                self.assertEqual(riri_engine.main(args), 0)
+                part_dir = next(output.glob("*_part"))
+                extra = part_dir / "user-notes.txt"
+                extra.write_text("keep this backup file", encoding="utf-8")
+                if extended:
+                    edited = sorted(part_dir.glob("*.py"))[0]
+                    edited.write_bytes(edited.read_bytes() + b"\n# user edit\n")
+                else:
+                    edited = self._source_index_file(part_dir)
+                    edited.write_text(edited.read_text(encoding="utf-8") + "\nUser note.\n", encoding="utf-8")
+                edited_content = edited.read_bytes()
+
+                self.assertEqual(riri_engine.main(args + ["--force"]), 0)
+                backups = list(output.glob("*_part.backup-*"))
+                self.assertEqual(len(backups), 1)
+                backup_file = backups[0] / edited.name
+                self.assertEqual(backup_file.read_bytes(), edited_content)
+                self.assertTrue((backups[0] / extra.name).is_file())
+
+                fresh_part_dir = output / part_dir.name
+                self.assertTrue(fresh_part_dir.is_dir())
+                fresh_parts = sorted(fresh_part_dir.glob("*.py"))
+                self.assertEqual(b"".join(path.read_bytes() for path in fresh_parts), original)
+                self.assertEqual(riri_engine.main(["verify", str(fresh_part_dir)]), 0)
+
+
+
+
+    def test_directory_split_logs_one_relative_sources_list_and_relative_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "Project With Spaces"
+            nested = source_root / "src"
+            nested.mkdir(parents=True)
+            files = [nested / "alpha.py", nested / "beta.py"]
+            for index, path in enumerate(files):
+                path.write_text(
+                    "".join(f"def operation_{n}():\n    return {n + index}\n\n" for n in range(30)),
+                    encoding="utf-8",
+                )
+            output = base / "Generated Output"
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--compact-output",
+                ])
+
+            self.assertEqual(code, 0)
+            contents = log.getvalue()
+            self.assertIn("Sources (2):", contents)
+            self.assertIn("[SOURCE] src/alpha.py", contents)
+            self.assertIn("[SOURCE] src/beta.py", contents)
+            self.assertIn("[FILE] File 1/2 — src/alpha.py", contents)
+            self.assertIn("[FILE] File 2/2 — src/beta.py", contents)
+            self.assertNotIn(str(files[0]), contents)
+            self.assertNotIn(str(files[1]), contents)
+            self.assertIn("[FILE OUT] subpart/src/alpha_part/", contents)
+            self.assertIn("[FILE OUT] subpart/src/beta_part/", contents)
+            self.assertNotIn(str(output / "subpart" / "src" / "alpha_part"), contents)
+
+
+    def test_long_duplicate_stems_keep_distinct_outputs_with_and_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            stem_prefix = "A" * 90
+            sources = [
+                source_root / f"{stem_prefix}1.py",
+                source_root / f"{stem_prefix}2.py",
+            ]
+            originals = {}
+            for index, source in enumerate(sources):
+                original = "".join(
+                    f"def operation_{index}_{item}():\n    return {item}\n\n"
+                    for item in range(36)
+                ).encode("utf-8")
+                source.write_bytes(original)
+                originals[source.name] = original
+
+            output = base / "output"
+            args = [
+                "split", str(source_root), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0", "--no-subpart",
+            ]
+
+            self.assertEqual(riri_engine.main(args), 0)
+            part_dirs = sorted(output.glob("*_part"))
+            self.assertEqual(len(part_dirs), 2)
+            manifests = {
+                riri_engine.load_part_manifest(part_dir)["source_name"]: part_dir
+                for part_dir in part_dirs
+            }
+            self.assertEqual(set(manifests), set(originals))
+
+            # A forced refresh must refresh two independent destinations, not
+            # replace the first source's output with the second source's output.
+            self.assertEqual(riri_engine.main(args + ["--force"]), 0)
+            refreshed_dirs = sorted(output.glob("*_part"))
+            self.assertEqual(len(refreshed_dirs), 2)
+            self.assertFalse(list(output.glob("*_part.backup-*")))
+            refreshed = {
+                riri_engine.load_part_manifest(part_dir)["source_name"]: part_dir
+                for part_dir in refreshed_dirs
+            }
+            self.assertEqual(set(refreshed), set(originals))
+            for name, part_dir in refreshed.items():
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+                restored = base / f"restored-{name}"
+                self.assertEqual(
+                    riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                    0,
+                )
+                self.assertEqual(restored.read_bytes(), originals[name])
+
+    def test_split_preflights_output_directory_uniqueness_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / "source"
+            source_root.mkdir()
+            for name in ("alpha.py", "beta.py"):
+                (source_root / name).write_text(
+                    "".join(f"value_{index} = {index}\n" for index in range(60)),
+                    encoding="utf-8",
+                )
+            output = base / "output"
+            log = io.StringIO()
+            with patch.object(
+                riri_engine, "_source_part_dir", return_value=output / "same_part"
+            ), contextlib.redirect_stdout(log):
+                code = riri_engine.main([
+                    "split", str(source_root), "--output", str(output),
+                    "--max-lines", "8", "--max-bytes", "4096",
+                    "--max-tokens", "9000", "--threshold-lines", "1",
+                    "--threshold-bytes", "0", "--no-subpart", "--force",
+                ])
+
+            self.assertEqual(code, 2)
+            self.assertIn("Output directory collision detected before writing", log.getvalue())
+            self.assertIn("No source output was written", log.getvalue())
+            self.assertFalse(output.exists())
+
+
+    def test_patch_version_change_reuses_legacy_cache_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "upgrade.py"
+            output = base / "output"
+            source.write_text(
+                "".join(f"def item_{index}():\n    return {index}\n\n" for index in range(36)),
+                encoding="utf-8",
+            )
+            args = riri_engine.build_parser().parse_args([
+                "split", str(source), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+
+            first = riri_engine.split_one(source, output, source.parent, args)
+            self.assertEqual(first["status"], "split")
+            part_dir = Path(first["output"])
+            manifest_path = part_dir / riri_engine.SOURCE_MANIFEST
+            manifest = riri_engine.load_part_manifest(part_dir)
+
+            # Simulate a cache produced by the previous implementation, whose
+            # signature included tool_version in the complete config dictionary.
+            legacy_signature = riri_engine.sha256_bytes(
+                json.dumps(manifest["config"], sort_keys=True).encode("utf-8")
+            )
+            manifest["config_signature"] = legacy_signature
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+
+            previous_tool_version = manifest["tool_version"]
+            with patch.object(riri_engine, "TOOL_VERSION", "99.0.0"):
+                second = riri_engine.split_one(source, output, source.parent, args)
+
+            self.assertEqual(second["status"], "cached")
+            self.assertEqual(second["output"], str(part_dir))
+            self.assertEqual(manifest["tool_version"], previous_tool_version)
+            self.assertEqual(
+                riri_engine.load_part_manifest(part_dir)["tool_version"],
+                previous_tool_version,
+            )
+
+
+
+    def test_bomless_utf16_and_utf32_with_explicit_encoding_split_and_join(self) -> None:
+        source_text = "".join(
+            f"value_{index:04d} = {index}\n"
+            for index in range(240)
+        )
+        codecs = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+        for codec in codecs:
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                source = base / "wide.py"
+                output = base / "output"
+                original = source_text.encode(codec)  # Deliberately no BOM.
+                source.write_bytes(original)
+
+                self.assertFalse(
+                    riri_engine._is_binary(original[:8192], codec),
+                    f"explicit {codec} must not be rejected for NUL bytes",
+                )
+                code = riri_engine.main([
+                    "split", str(source), "--output", str(output),
+                    "--encoding", codec, "--max-lines", "24",
+                    "--max-bytes", "65536", "--max-tokens", "9000",
+                    "--threshold-lines", "1", "--threshold-bytes", "0",
+                    "--compact-output",
+                ])
+                self.assertEqual(code, 0)
+                part_dir = output / "wide_part"
+                self.assertTrue(part_dir.is_dir())
+                self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+
+                restored = base / "restored.py"
+                self.assertEqual(
+                    riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                    0,
+                )
+                self.assertEqual(restored.read_bytes(), original)
+
+    def test_sensitive_path_detection_is_scoped_to_selected_source_root(self) -> None:
+        home = Path("/home/alice")
+        project = home / ".ssh" / "projects" / "demo"
+
+        # Ancestors above the selected project root must not cause false skips.
+        self.assertFalse(riri_engine._looks_sensitive(project / "module.py", project))
+
+        # Credential stores below the selected root and sensitive roots chosen
+        # directly by the user must still be detected.
+        self.assertTrue(riri_engine._looks_sensitive(project / ".aws" / "config", project))
+        self.assertTrue(riri_engine._looks_sensitive(home / ".ssh" / "config", home / ".ssh"))
+        self.assertTrue(riri_engine._looks_sensitive(
+            home / ".config" / "gh" / "hosts.yml", home
+        ))
+        self.assertTrue(riri_engine._looks_sensitive(
+            home / ".config" / "gh" / "hosts.yml", home / ".config" / "gh"
+        ))
+
+    def test_project_inside_sensitive_named_parent_can_be_split(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source_root = base / ".ssh" / "projects" / "demo"
+            source_root.mkdir(parents=True)
+            source = source_root / "module.py"
+            original = "".join(
+                f"def item_{index}():\n    return {index}\n\n"
+                for index in range(30)
+            ).encode("utf-8")
+            source.write_bytes(original)
+            output = base / "output"
+
+            code = riri_engine.main([
+                "split", str(source_root), "--output", str(output),
+                "--max-lines", "8", "--max-bytes", "4096",
+                "--max-tokens", "9000", "--threshold-lines", "1",
+                "--threshold-bytes", "0",
+            ])
+
+            self.assertEqual(code, 0)
+            part_dir = output / "module_part"
+            self.assertTrue(part_dir.is_dir())
+            self.assertEqual(riri_engine.main(["verify", str(part_dir)]), 0)
+            restored = base / "restored.py"
+            self.assertEqual(
+                riri_engine.main(["join", str(part_dir), "--output", str(restored)]),
+                0,
+            )
+            self.assertEqual(restored.read_bytes(), original)
+
+
+class CleanPlanTests(unittest.TestCase):
+    @staticmethod
+    def _run(*args: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = riri_engine.main(list(args))
+        return code, output.getvalue()
+
+    @staticmethod
+    def _plan(output: str) -> dict:
+        marker = "] [CLEAN] CleanPlan: "
+        line = next((item for item in output.splitlines() if marker in item), None)
+        if line is None:
+            raise AssertionError(f"CleanPlan was not emitted:\n{output}")
+        return json.loads(line.split(marker, 1)[1])
+
+    def _make_folder_output(self, base: Path, *, create_gitignore: bool = True) -> Path:
+        source = base / "project-source"
+        source.mkdir(parents=True)
+        (source / "one.py").write_text(
+            "".join(f"def one_{index}():\n    return {index}\n\n" for index in range(24)),
+            encoding="utf-8",
+        )
+        (source / "two.py").write_text(
+            "".join(f"def two_{index}():\n    return {index}\n\n" for index in range(24)),
+            encoding="utf-8",
+        )
+        output = base / "Splitter"
+        args = [
+            "split", str(source), "--output", str(output),
+            "--max-lines", "6", "--max-bytes", "4096",
+            "--max-tokens", "9000", "--threshold-lines", "1",
+            "--threshold-bytes", "0",
+        ]
+        if create_gitignore:
+            args.append("--create-gitignore")
+        code, log = self._run(*args)
+        self.assertEqual(code, 0, log)
+        return output
+
+    def test_full_output_base_clean_removes_owned_payload_marker_last_and_never_base(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            marker = output / riri_engine.ROOT_MARKER
+            project_index = next(output.glob("0_INDEX_*.md"))
+            gitignore = output / ".gitignore"
+            self.assertTrue(marker.is_file())
+            self.assertTrue(project_index.is_file())
+            self.assertTrue(gitignore.is_file())
+            marker_data = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(marker_data["marker_version"], 2)
+            self.assertEqual(
+                marker_data["owned_root_artifacts"][project_index.name]["byte_size"],
+                project_index.stat().st_size,
+            )
+            self.assertIn(".gitignore", marker_data["owned_root_artifacts"])
+
+            code, preview_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, preview_output)
+            plan = self._plan(preview_output)
+            self.assertEqual(plan["status"], "ready")
+            self.assertEqual(plan["targets"], ["Splitter/"])
+            self.assertTrue(plan["will_remove_subfolder"])
+
+            removal_order: list[str] = []
+            original_unlink = Path.unlink
+
+            def tracked_unlink(path, *args, **kwargs):
+                removal_order.append(path.name)
+                return original_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", tracked_unlink):
+                code, clean_output = self._run(
+                    "clean", str(output), "--yes", "--permanent-delete",
+                    "--output-base", str(base),
+                )
+            self.assertEqual(code, 0, clean_output)
+            self.assertFalse(output.exists())
+            self.assertTrue(base.is_dir(), "The user-selected output base must never be removed.")
+            self.assertTrue(removal_order)
+            self.assertEqual(removal_order[-1], riri_engine.ROOT_MARKER)
+
+            code, absent_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, absent_output)
+            absent_plan = self._plan(absent_output)
+            self.assertEqual(absent_plan["status"], "nothing_to_clean")
+            self.assertEqual(absent_plan["targets"], [])
+
+    def test_mixed_direct_child_preserves_user_file_and_root_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            user_file = output / "user-notes.txt"
+            user_file.write_text("keep this user file\n", encoding="utf-8")
+            part_dirs = list((output / "subpart").rglob("*_part"))
+            self.assertTrue(part_dirs)
+
+            code, preview_output = self._run(
+                "clean", str(output), "--dry-run", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, preview_output)
+            plan = self._plan(preview_output)
+            self.assertFalse(plan["will_remove_subfolder"])
+            self.assertTrue(any(item["path"] == "user-notes.txt" for item in plan["preserved"]))
+
+            code, clean_output = self._run(
+                "clean", str(output), "--yes", "--output-base", str(base),
+            )
+            self.assertEqual(code, 0, clean_output)
+            self.assertTrue(output.is_dir())
+            self.assertTrue(user_file.is_file())
+            self.assertTrue((output / riri_engine.ROOT_MARKER).is_file())
+            self.assertFalse(any(part.exists() for part in part_dirs))
+            self.assertTrue(base.is_dir())
+
+    def test_mixed_direct_child_preserves_modified_index_and_user_gitignore(self) -> None:
+        for edited_name in ("project_index", "gitignore"):
+            with self.subTest(edited_name=edited_name), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder) / "Reference"
+                base.mkdir()
+                output = self._make_folder_output(base)
+                if edited_name == "project_index":
+                    retained = next(output.glob("0_INDEX_*.md"))
+                else:
+                    retained = output / ".gitignore"
+                retained.write_bytes(retained.read_bytes() + b"\n# user edit\n")
+                marker = output / riri_engine.ROOT_MARKER
+                part_dirs = list((output / "subpart").rglob("*_part"))
+
+                code, preview_output = self._run(
+                    "clean", str(output), "--dry-run", "--output-base", str(base),
+                )
+                self.assertEqual(code, 0, preview_output)
+                plan = self._plan(preview_output)
+                self.assertFalse(plan["will_remove_subfolder"])
+                self.assertTrue(any(item["path"] == retained.name for item in plan["preserved"]))
+
+                code, clean_output = self._run(
+                    "clean", str(output), "--yes", "--output-base", str(base),
+                )
+                self.assertEqual(code, 0, clean_output)
+                self.assertTrue(output.is_dir())
+                self.assertTrue(marker.is_file())
+                self.assertTrue(retained.is_file())
+                self.assertFalse(any(part.exists() for part in part_dirs))
+                self.assertTrue(base.is_dir())
+
+    def test_recycle_bin_moves_whole_verified_subfolder_as_one_item(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "Reference"
+            base.mkdir()
+            output = self._make_folder_output(base)
+            from riri_splitter import trash
+
+            with mock.patch.object(trash, "move_to_trash", return_value=base / "trashed-Splitter") as mover:
+                with mock.patch.object(riri_engine, "_rmtree_writable") as permanent_delete:
+                    code, log = self._run(
+                        "clean", str(output), "--yes", "--recycle-bin",
+                        "--output-base", str(base),
+                    )
+            self.assertEqual(code, 0, log)
+            mover.assert_called_once_with(output)
+            permanent_delete.assert_not_called()
+

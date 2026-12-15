@@ -1,0 +1,515 @@
+def v2_part_filename(source: Path, part_number: int) -> str:
+    """Return unpadded numeric v2.0 part filename (1.<ext> or bare 1)."""
+    suffix = source.suffix
+    ext = suffix if _V2_EXT_RE.fullmatch(suffix) else ""
+    return f"{int(part_number)}{ext}"
+
+
+def v2_1_part_filename(
+    source: Path,
+    part_number: int,
+    total_parts: int,
+    start_line: int,
+    end_line: int,
+) -> str:
+    """Return non-executable zero-padded v2.1 slice filename (<part:02d>_L<start>-<end><ext>.txt)."""
+    width = max(2, len(str(max(1, int(total_parts)))))
+    suffix = source.suffix
+    ext = suffix if _V2_EXT_RE.fullmatch(suffix) else ""
+    return f"{int(part_number):0{width}d}_L{int(start_line)}-{int(end_line)}{ext}.txt"
+
+
+def _part_source_filename(source: Path, part_number: int, total_parts: int, start_line: int, end_line: int) -> str:
+    """Build a short, naturally sortable part name with width based on total count."""
+    width = max(1, len(str(max(1, total_parts))))
+    stem = _safe_filename(source.stem, 56)
+    return f"P{part_number:0{width}d}L{start_line}-{end_line}_{stem}{source.suffix}"
+
+
+def _part_context_filename(part_filename: str) -> str:
+    """Name a Markdown sidecar from its paired part without colliding with Markdown parts."""
+    part_path = Path(part_filename)
+    if part_path.suffix.lower() == ".md":
+        # A Markdown source part already occupies the exact paired-basename .md name.
+        return f"{part_path.name}.context.md"
+    return f"{part_path.stem}.md"
+
+
+def _matching_owned_part_dirs(
+    output_root: Path,
+    source: Path,
+    input_root: Path,
+    group_parts: bool = False,
+) -> list[Path]:
+    """Find tool-owned output folders by manifest identity, even after a folder rename."""
+    try:
+        relative_source = source.resolve().relative_to(input_root.resolve())
+    except ValueError:
+        relative_source = Path(source.name)
+    relative_name = relative_source.as_posix()
+    container = output_root / "subpart" if group_parts else output_root
+    parent = container / relative_source.parent
+    if not parent.is_dir():
+        return []
+    _assert_no_output_reparse_points(output_root, parent)
+    matches: list[Path] = []
+    for candidate in sorted(parent.iterdir(), key=lambda item: item.name.casefold()):
+        if _is_interrupted_part_stage(candidate.name):
+            continue
+        if not candidate.is_dir() or candidate.is_symlink() or _is_junction(candidate):
+            continue
+        if not _owned_part_dir(candidate):
+            continue
+        try:
+            manifest = load_part_manifest(candidate)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if (
+            manifest.get("source_relative_path") == relative_name
+            and manifest.get("source_name") == source.name
+        ):
+            matches.append(candidate)
+    return matches
+
+
+def _is_standard_part_dir_name(
+    part_dir: Path,
+    source: Path,
+    *,
+    disambiguate: bool = False,
+) -> bool:
+    """Recognize canonical Riri names and its numbered collision siblings.
+
+    A user-renamed directory remains discoverable by manifest identity for
+    integrity checks, but it must not take over the destination of a later run.
+    """
+    expected = _source_part_dir_name(source, disambiguate=disambiguate).casefold()
+    candidate = part_dir.name.casefold()
+    if candidate == expected:
+        return True
+
+    suffix = "_part"
+    if not expected.endswith(suffix) or not candidate.endswith(suffix):
+        return False
+    stem = expected[:-len(suffix)]
+    numbered_prefix = f"{stem}_"
+    if not candidate.startswith(numbered_prefix):
+        return False
+    sequence_text = candidate[len(numbered_prefix):-len(suffix)]
+    if not sequence_text.isdecimal():
+        return False
+    sequence = int(sequence_text)
+    return 2 <= sequence < 10000 and str(sequence) == sequence_text
+
+
+def _check_part_directory_matches_source(part_dir: Path, source: Path) -> tuple[bool, str]:
+    """Compare the reconstructed part bytes directly with the selected monolith source."""
+    try:
+        if source.is_symlink() or _is_junction(source) or not source.is_file():
+            return False, "selected monolith is missing, unsafe, or not a regular file"
+        if part_dir.is_symlink() or _is_junction(part_dir) or not _owned_part_dir(part_dir):
+            return False, "part directory is not a valid Riri output folder"
+        if _contains_reparse_point(part_dir):
+            return False, "part directory contains a symbolic link or junction"
+        manifest = load_part_manifest(part_dir)
+        source_size = source.stat().st_size
+        if source_size > MAX_RECONSTRUCTION_BYTES:
+            return False, (
+                f"selected monolith exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                "integrity-check safety limit"
+            )
+        source_digest = sha256_file(source)
+        if source_size != int(manifest.get("source_bytes", -1)):
+            return False, "selected monolith byte count differs from the recorded source"
+        if source_digest != manifest.get("source_sha256"):
+            return False, "selected monolith SHA-256 differs from the recorded source"
+        reconstruction = hashlib.sha256()
+        reconstructed_bytes = 0
+        extended = manifest.get("extended_output", True) is True
+        for item in manifest.get("parts", []):
+            filename = _safe_manifest_filename(item.get("filename"))
+            part_path = part_dir / filename
+            if part_path.is_symlink() or _is_junction(part_path) or not part_path.is_file():
+                return False, f"missing or unsafe source part: {filename}"
+            part_size = part_path.stat().st_size
+            if reconstructed_bytes + part_size > MAX_RECONSTRUCTION_BYTES:
+                return False, (
+                    f"reconstruction exceeds the {MAX_RECONSTRUCTION_BYTES // (1024 ** 3)} GiB "
+                    "integrity-check safety limit"
+                )
+            part_digest = hashlib.sha256()
+            with part_path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    part_digest.update(chunk)
+                    reconstruction.update(chunk)
+                    reconstructed_bytes += len(chunk)
+            if part_size != int(item.get("raw_bytes", -1)):
+                return False, f"byte-count mismatch: {filename}"
+            if part_digest.hexdigest() != item.get("sha256"):
+                return False, f"SHA-256 mismatch: {filename}"
+        reconstructed_digest = reconstruction.hexdigest()
+        if reconstructed_bytes != source_size:
+            return False, "reconstructed byte count differs from the selected monolith"
+        if reconstructed_digest != source_digest:
+            return False, "joined source parts do not match the selected monolith"
+        if reconstructed_digest != manifest.get("reconstruction_sha256"):
+            return False, "reconstructed SHA-256 differs from the manifest record"
+        return True, f"byte-exact match ({reconstructed_bytes:,} bytes; SHA-256 {reconstructed_digest})"
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _source_part_dir(
+    output_root: Path,
+    source: Path,
+    input_root: Path,
+    group_parts: bool = False,
+    duplicate_part_sources: set[Path] | None = None,
+    force: bool = False,
+    skip_existing: bool = False,
+) -> Path:
+    try:
+        rel = source.resolve().relative_to(input_root.resolve())
+    except ValueError:
+        rel = Path(source.name)
+    container = output_root / "subpart" if group_parts else output_root
+    parent = container / rel.parent
+    duplicate = bool(duplicate_part_sources and source.resolve() in duplicate_part_sources)
+    if not skip_existing:
+        matching = [
+            item for item in _matching_owned_part_dirs(
+                output_root, source, input_root, group_parts=group_parts
+            )
+            if _is_standard_part_dir_name(item, source, disambiguate=duplicate)
+        ]
+        expected_name = _source_part_dir_name(source, disambiguate=duplicate)
+        preferred = next((item for item in matching if item.name.casefold() == expected_name.casefold()), None)
+        if preferred is not None:
+            return preferred
+        if len(matching) == 1:
+            return matching[0]
+        if len(matching) > 1:
+            names = ", ".join(item.name for item in matching[:5])
+            suffix = f" (+{len(matching) - 5} more)" if len(matching) > 5 else ""
+            raise RuntimeError(
+                "Multiple generated Riri output folders match this source: "
+                f"{names}{suffix}. Resolve the duplicate output folders before splitting again."
+            )
+    for sequence in range(1, 10000):
+        candidate = parent / _source_part_dir_name(source, disambiguate=duplicate, sequence=sequence)
+        # Check reparse points before exists(): a dangling symlink reports
+        # exists() == False but is still not a free output path.
+        if candidate.is_symlink() or _is_junction(candidate):
+            continue
+        if not candidate.exists():
+            return candidate
+        if not _owned_part_dir(candidate):
+            continue
+        if force or not skip_existing:
+            return candidate
+        # The caller already checked for a valid cache. Preserve the previous
+        # output and publish changed/new content to a fresh sibling directory.
+    raise RuntimeError(f"No safe unused Riri output directory could be allocated beside: {parent}")
+
+
+
+
+def _output_parent_relative_parts(output_root: Path, output_parent: Path) -> tuple[Path, tuple[str, ...]]:
+    """Return lexical output path components without resolving any reparse points."""
+    root = Path(os.path.abspath(str(output_root)))
+    parent = Path(os.path.abspath(str(output_parent)))
+    try:
+        relative = parent.relative_to(root)
+    except ValueError as exc:
+        raise RuntimeError("Refusing an output path outside the selected output root.") from exc
+    return root, relative.parts
+
+
+def _assert_no_output_reparse_points(output_root: Path, output_parent: Path) -> None:
+    """Reject pre-existing symlink/junction components under the selected output root."""
+    root, components = _output_parent_relative_parts(output_root, output_parent)
+    current = root
+    for component in ("", *components):
+        if component:
+            current = current / component
+        try:
+            current_info = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        if (
+            (current.is_symlink() and not is_verified_macos_root_symlink(current, current_info))
+            or _is_junction(current)
+        ):
+            raise RuntimeError(
+                f"Refusing to follow a symbolic link or junction in the output path: {current}"
+            )
+
+
+def _ensure_safe_output_parent(output_root: Path, output_parent: Path) -> None:
+    """Create the mirrored output parent one component at a time without traversing links."""
+    root, components = _output_parent_relative_parts(output_root, output_parent)
+    if root.is_symlink() or _is_junction(root):
+        raise RuntimeError(f"Refusing a symbolic-link/junction output root: {root}")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
+    if root.is_symlink() or _is_junction(root) or not root.is_dir():
+        raise RuntimeError(f"Output root is not a safe directory: {root}")
+
+    current = root
+    for component in components:
+        current = current / component
+        try:
+            current.mkdir()
+        except FileExistsError:
+            pass
+        if current.is_symlink() or _is_junction(current):
+            raise RuntimeError(
+                f"Refusing to follow a symbolic link or junction in the output path: {current}"
+            )
+        if not current.is_dir():
+            raise RuntimeError(f"Output path component is not a directory: {current}")
+
+def _looks_sensitive(path: Path, input_root: Optional[Path] = None) -> bool:
+    """Recognize credentials relative to the user's selected source root.
+
+    Absolute ancestors above the selected root are deliberately excluded: a
+    project nested under a directory named ".ssh" must not make every file in
+    that project look like a credential. The selected root itself remains in
+    scope, as do all descendants, so scanning an actual credential store stays
+    protected.
+    """
+    if input_root is None:
+        input_root = path.parent
+    name = path.name.casefold()
+    try:
+        relative = path.relative_to(input_root)
+        root_parts = tuple(part.casefold() for part in input_root.parts)
+        root_context = (input_root.name.casefold(),)
+    except ValueError:
+        # Be conservative for an out-of-root caller: inspect the leaf only.
+        relative = Path(path.name)
+        root_parts = ()
+        root_context = ()
+
+    # Preserve the two-component credential stores when the selected root is
+    # itself ".config/gh" or ".config/gcloud".
+    for sequence in SENSITIVE_PATH_SEQUENCES:
+        if len(root_parts) >= len(sequence) and root_parts[-len(sequence):] == sequence:
+            root_context = sequence
+            break
+
+    normalized_parts = root_context + tuple(part.casefold() for part in relative.parts)
+    if name in SENSITIVE_NAMES or name.startswith(".env.") or path.suffix.casefold() in SENSITIVE_SUFFIXES:
+        return True
+    if set(normalized_parts).intersection(SENSITIVE_DIR_NAMES):
+        return True
+    if any(
+        normalized_parts[index:index + len(sequence)] == sequence
+        for sequence in SENSITIVE_PATH_SEQUENCES
+        for index in range(len(normalized_parts) - len(sequence) + 1)
+    ):
+        return True
+    normalized = "/".join(normalized_parts)
+    return (
+        normalized.endswith(".config/gcloud/application_default_credentials.json")
+        or normalized.endswith("/github cli/hosts.yml")
+        or normalized.endswith("/github cli/hosts.yaml")
+    )
+
+
+def _secret_warning_count(text: str) -> int:
+    return sum(len(pattern.findall(text)) for pattern in SECRET_PATTERNS)
+
+
+def _is_binary(raw: bytes, requested_encoding: str = "auto") -> bool:
+    sample = raw[:8192]
+    if b"\x00" in sample:
+        # BOMs identify Unicode encodings in auto mode. With an explicit
+        # UTF-16/32 codec, a BOM is optional and NUL bytes are expected.
+        codec = re.sub(r"[-_ ]", "", str(requested_encoding).casefold())
+        explicit_wide_unicode = codec in {
+            "utf16", "utf16le", "utf16be", "utf32", "utf32le", "utf32be",
+        }
+        if explicit_wide_unicode or sample.startswith((
+            b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00",
+        )):
+            return False
+        return True
+    if not sample:
+        return False
+    controls = sum(1 for b in sample if b < 9 or 13 < b < 32)
+    return controls / len(sample) > 0.08
+
+
+def _part_dir_cache_valid(
+    part_dir: Path,
+    source_sha: str,
+    config_sig: str,
+    expected_config: Optional[dict[str, Any]] = None,
+) -> bool:
+    try:
+        manifest = load_part_manifest(part_dir)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if manifest.get("source_sha256") != source_sha:
+        return False
+
+    stored_signature = manifest.get("config_signature")
+    if expected_config is None:
+        if stored_signature != config_sig:
+            return False
+    else:
+        stored_config = manifest.get("config")
+        if not isinstance(stored_config, dict):
+            return False
+        stored_cache_config = {key: value for key, value in stored_config.items() if key != "tool_version"}
+        if stored_cache_config != expected_config:
+            return False
+        if stored_signature != config_sig:
+            legacy_signature = sha256_bytes(json.dumps(stored_config, sort_keys=True).encode("utf-8"))
+            if stored_signature != legacy_signature:
+                return False
+
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False
+    try:
+        artifacts = _expected_part_artifacts(part_dir, manifest)
+        for item in parts:
+            part_path = part_dir / _safe_manifest_filename(item.get("filename"))
+            if not _safe_generated_file(part_path) or sha256_file(part_path) != item.get("sha256"):
+                return False
+            if artifacts["extended_output"]:
+                context_name = _safe_manifest_filename(item.get("context_filename"))
+                if context_name != _part_context_filename(_safe_manifest_filename(item.get("filename"))):
+                    return False
+                context_path = part_dir / context_name
+                if not _safe_generated_file(context_path) or sha256_file(context_path) != item.get("context_sha256"):
+                    return False
+
+        index_name = artifacts["index_filename"]
+        if _read_generated_text(part_dir, index_name, "source index") != (
+            render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest)
+        ):
+            return False
+        catalog_name = artifacts["catalog_filename"]
+        if catalog_name and _read_generated_text(part_dir, catalog_name, "symbol catalog") != render_symbol_catalog(manifest):
+            return False
+        manifest_name = artifacts["manifest_filename"]
+        if manifest_name and not _safe_generated_file(part_dir / manifest_name):
+            return False
+        readme_name = artifacts["readme_filename"]
+        if readme_name and _read_generated_text(part_dir, readme_name, "AI guide") != render_ai_readme(manifest):
+            return False
+        compact_name = artifacts["compact_filename"]
+        if compact_name and _read_generated_text(part_dir, compact_name, "compact integrity metadata") != _serialize_compact_metadata(manifest):
+            return False
+        actual = {item.name for item in part_dir.iterdir()}
+        if actual != artifacts["expected_files"]:
+            return False
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return False
+    return True
+
+def _remove_stale_owned_parts(part_dir: Path) -> str:
+    """Remove stale generated output only when every owned artifact is unchanged."""
+    if not part_dir.exists() and not part_dir.is_symlink():
+        return ""
+    if not _owned_part_dir(part_dir):
+        return "Existing output directory is not verifiably tool-owned; left untouched."
+    try:
+        manifest = load_part_manifest(part_dir)
+        artifacts = _expected_part_artifacts(part_dir, manifest)
+    except (OSError, ValueError, RuntimeError):
+        return "Existing output metadata or required artifacts are invalid; output left untouched."
+
+    for item in manifest.get("parts", []):
+        try:
+            filename = _safe_manifest_filename(item.get("filename"))
+            path = part_dir / filename
+            if not _safe_generated_file(path) or sha256_file(path) != item.get("sha256"):
+                return "Old parts contain user edits or missing files; stale output left untouched."
+            if artifacts["extended_output"]:
+                context_name = _safe_manifest_filename(item.get("context_filename"))
+                context_path = part_dir / context_name
+                if not _safe_generated_file(context_path) or sha256_file(context_path) != item.get("context_sha256"):
+                    return "Old context sidecars contain user edits or missing files; stale output left untouched."
+        except (RuntimeError, OSError):
+            return "Manifest contains unsafe names or unreadable files; output left untouched."
+
+    try:
+        index_name = artifacts["index_filename"]
+        expected_index = render_source_index(manifest) if artifacts["extended_output"] else render_compact_source_index(manifest)
+        if _read_generated_text(part_dir, index_name, "source index") != expected_index:
+            return "Generated index was manually changed; stale output left untouched."
+        catalog_name = artifacts["catalog_filename"]
+        if catalog_name and _read_generated_text(part_dir, catalog_name, "symbol catalog") != render_symbol_catalog(manifest):
+            return "Generated symbol catalog was manually changed; stale output left untouched."
+        manifest_name = artifacts["manifest_filename"]
+        if manifest_name and not _safe_generated_file(part_dir / manifest_name):
+            return "Machine manifest is missing or unsafe; stale output left untouched."
+        readme_name = artifacts["readme_filename"]
+        if readme_name and _read_generated_text(part_dir, readme_name, "AI guide") != render_ai_readme(manifest):
+            return "AI README was manually changed; stale output left untouched."
+        compact_name = artifacts["compact_filename"]
+        if compact_name and _read_generated_text(part_dir, compact_name, "compact integrity metadata") != _serialize_compact_metadata(manifest):
+            return "Compact integrity metadata was manually changed; stale output left untouched."
+        actual = {item.name for item in part_dir.iterdir()}
+        expected = artifacts["expected_files"]
+        if actual != expected:
+            return "Old output has missing or extra files; stale output left untouched."
+    except (OSError, UnicodeError, RuntimeError):
+        return "Generated index/catalog/metadata is missing or unreadable; stale output left untouched."
+
+    try:
+        _rmtree_writable(part_dir)
+        return "Removed stale generated output."
+    except OSError as exc:
+        return f"Could not remove stale output: {exc}"
+
+def _split_diagnostics(
+    total_lines: int,
+    total_bytes: int,
+    total_tokens: int,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Explain which threshold triggered splitting and which budgets drive its part count."""
+    trigger_rules: list[str] = []
+    if total_lines >= args.threshold_lines:
+        trigger_rules.append(f"Lines {total_lines:,} >= threshold {args.threshold_lines:,}")
+    if total_bytes >= args.threshold_bytes:
+        trigger_rules.append(
+            f"Size {_format_size(total_bytes)} >= threshold {_format_size(args.threshold_bytes)}"
+        )
+    if total_tokens > args.max_tokens:
+        trigger_rules.append(f"Tokens ~{total_tokens:,} > limit {args.max_tokens:,}")
+
+    def minimum_parts(value: int, budget: int) -> int:
+        limit = max(1, int(budget))
+        return max(1, (max(0, value) + limit - 1) // limit)
+
+    strict_lines = minimum_parts(total_lines, args.max_lines)
+    structural_limit = int(args.max_lines)
+    if getattr(args, "target_parts", None) is None:
+        structural_limit += structural_limit * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100
+    structural_lines = minimum_parts(total_lines, structural_limit)
+    size_parts = minimum_parts(total_bytes, args.max_bytes)
+    token_parts = minimum_parts(total_tokens, args.max_tokens)
+    line_driver = strict_lines if getattr(args, "target_parts", None) is not None else structural_lines
+    candidates = {"Lines": line_driver, "Size": size_parts, "Tokens": token_parts}
+    maximum = max(candidates.values())
+    drivers = [name for name, count in candidates.items() if count == maximum]
+    return {
+        "trigger_rules": trigger_rules,
+        "budget_minimums": {
+            "lines_strict": strict_lines,
+            "lines_structural": structural_lines,
+            "size": size_parts,
+            "tokens": token_parts,
+        },
+        "budget_drivers": drivers,
+    }
+
+

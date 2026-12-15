@@ -1,0 +1,494 @@
+def analyse_markdown(text: str) -> Analysis:
+    boundaries = {1: Boundary(0, "file_start", [])}
+    headings: list[str] = []
+    stack: list[tuple[int, str]] = []
+    fence: tuple[str, int] | None = None
+    for line_no, line in enumerate(physical_lines(text), 1):
+        if fence is not None:
+            closing = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
+                fence = None
+            continue
+
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening:
+            marker, info = opening.group(1), opening.group(2)
+            # CommonMark forbids backticks in the info string of a backtick fence.
+            if marker[0] != "`" or "`" not in info:
+                fence = (marker[0], len(marker))
+                continue
+
+        m = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m:
+            level, title = len(m.group(1)), m.group(2)
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+            path = " > ".join(x[1] for x in stack)
+            headings.append(path)
+            _add_boundary(boundaries, line_no, 0 if level == 1 else 1, "markdown_heading", [path])
+    return Analysis("markdown_heading_scanner", "not_applicable", "", boundaries, [], [], [], headings,
+                    ["Markdown headings are detected outside fenced code blocks; this is not a full Markdown AST."])
+
+
+def analyse_html(text: str) -> Analysis:
+    boundaries = {1: Boundary(0, "file_start", [])}
+    headings: list[str] = []
+    warnings = ["HTML and component-template boundaries are lexical block hints, not a full framework AST."]
+    block_tags = {"html", "head", "body", "main", "header", "footer", "nav", "section", "article", "aside", "script", "style", "template", "form"}
+    void_tags = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    class Tracker(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack: list[str] = []
+        def handle_starttag(self, tag, attrs):
+            line, _col = self.getpos()
+            if tag.lower() in block_tags:
+                _add_boundary(boundaries, line, 1, "html_block_tag", [tag.lower()])
+            if tag.lower() not in void_tags:
+                self.stack.append(tag.lower())
+        def handle_startendtag(self, tag, attrs):
+            line, _col = self.getpos()
+            if tag.lower() in block_tags:
+                _add_boundary(boundaries, line, 1, "html_block_tag", [tag.lower()])
+        def handle_endtag(self, tag):
+            tag = tag.lower()
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx] == tag:
+                    del self.stack[idx:]
+                    break
+    tracker = Tracker()
+    try:
+        tracker.feed(text)
+        tracker.close()
+    except Exception as exc:
+        warnings.append(f"HTML scanner warning: {exc}")
+    return Analysis("html_lexical", "not_compiler_validated", "", boundaries, [], [], [], headings, warnings)
+
+
+def analyse_data_or_text(text: str, ext: str) -> Analysis:
+    boundaries = {1: Boundary(0, "file_start", [])}
+    headings: list[str] = []
+    if ext in {".yaml", ".yml", ".toml", ".ini", ".cfg"}:
+        for no, line in enumerate(physical_lines(text), 1):
+            s = line.strip()
+            if not s or s.startswith(("#", ";")):
+                continue
+            if (ext in {".toml", ".ini", ".cfg"} and re.match(r"^\[[^\]]+\]", s)) or \
+               (ext in {".yaml", ".yml"} and (re.match(r"^[A-Za-z0-9_.-]+\s*:", s) or s.startswith("- "))):
+                _add_boundary(boundaries, no, 1, "data_section_or_key", [s[:100]])
+    elif ext in {".json", ".jsonc"}:
+        # JSON is validated when possible. The lexical scanner only marks line
+        # starts that appear to be top-level members; minified JSON falls back to
+        # byte/line chunks and is explicitly marked as a fragment.
+        try:
+            json.loads(text)
+            status = "valid_json"
+        except Exception as exc:
+            status = f"json_parse_error: {exc}"
+        depth = 0
+        in_string = False
+        escaped = False
+        for line_no, physical in enumerate(physical_lines(text), 1):
+            stripped = physical.lstrip(" \t")
+            if depth == 1 and stripped and stripped[0] not in "},]":
+                _add_boundary(boundaries, line_no, 2, "json_top_level_member", [])
+            for ch in physical:
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                    continue
+                if ch == '"':
+                    in_string = True
+                elif ch in "{[":
+                    depth += 1
+                elif ch in "}]":
+                    depth = max(0, depth - 1)
+        warnings = [status, "JSON fragments are source excerpts, not guaranteed standalone JSON documents."]
+        return Analysis("json_lexical", "valid" if status == "valid_json" else "invalid", status,
+                        boundaries, [], [], [], [], warnings)
+    return Analysis("data_line_scanner", "not_compiler_validated", "", boundaries, [], [], [], headings,
+                    ["Data/text splitting is section-oriented where possible; chunks may be excerpts, not standalone documents."])
+
+
+def analyse_source(text: str, path: Path) -> Analysis:
+    ext = path.suffix.lower()
+    if ext in {".py", ".pyi"}:
+        return analyse_python(text)
+    if ext in {".md", ".markdown", ".rst"}:
+        return analyse_markdown(text)
+    if ext in {".html", ".htm", ".vue", ".svelte", ".astro"}:
+        return analyse_html(text)
+    if ext in {".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg"}:
+        return analyse_data_or_text(text, ext)
+    if ext in {".txt"}:
+        # Paragraph breaks are meaningful for plain text, unlike blank lines in code.
+        a = analyse_data_or_text(text, ext)
+        lines = physical_lines(text)
+        line_count = len(lines)
+        for no, line in enumerate(lines, 1):
+            if not line.strip() and no < line_count:
+                _add_boundary(a.boundaries, no + 1, 2, "paragraph_boundary", [])
+        return a
+    return analyse_c_like(text, ext)
+
+
+def make_partition(atoms: list[Atom], analysis: Analysis, max_lines: int,
+                   max_bytes: int, max_tokens: int,
+                   target_parts: Optional[int] = None,
+                   progress: Optional[Callable[[str], None]] = None) -> list[tuple[int, int, str, str]]:
+    """Dynamic-programming partition over line/byte/token budgets.
+
+    If target_parts is supplied, return exactly that many parts or fail clearly.
+    Every segment respects all budgets except an indivisible single atom, which
+    is emitted alone and marked as over budget for a later diagnostic.
+    """
+    n = len(atoms)
+    if n == 0:
+        return []
+    if target_parts is not None:
+        if target_parts < 2:
+            raise ValueError("target_parts must be at least 2")
+        if target_parts > n:
+            raise RuntimeError(f"Cannot create {target_parts} non-empty parts from only {n} split atoms.")
+
+    # Prefix sums make byte/token checks O(1).
+    pbytes = [0]
+    ptokens = [0]
+    for atom in atoms:
+        pbytes.append(pbytes[-1] + len(atom.data))
+        ptokens.append(ptokens[-1] + atom.token_estimate)
+    total_lines = max(1, atoms[-1].line_end - atoms[0].line_start + 1)
+    total_bytes = max(1, pbytes[-1])
+    total_tokens = max(1, ptokens[-1])
+
+    atom_at_line: dict[int, int] = {}
+    for i, atom in enumerate(atoms):
+        if atom.col_start == 1:
+            atom_at_line.setdefault(atom.line_start, i)
+
+    boundary_at: dict[int, Boundary] = {}
+    for i in range(1, n):
+        prev, cur = atoms[i - 1], atoms[i]
+        tier = 4 if prev.line_start == cur.line_start else 3
+        kind = "inside_line_fallback" if tier == 4 else "line_fallback"
+        boundary_at[i] = Boundary(tier, kind, [])
+    for line_no, boundary in analysis.boundaries.items():
+        atom_index = atom_at_line.get(line_no)
+        if atom_index is not None and atom_index > 0:
+            current = boundary_at.get(atom_index)
+            if current is None or boundary.tier < current.tier:
+                boundary_at[atom_index] = boundary
+            elif current and boundary.tier == current.tier:
+                current.symbols = sorted(set(current.symbols + boundary.symbols))
+                current.kind += "+" + boundary.kind
+
+    def segment_metrics(start: int, end: int) -> tuple[int, int, int]:
+        end_atom = atoms[end - 1]
+        lines_count = end_atom.line_end - atoms[start].line_start + 1
+        byte_count = pbytes[end] - pbytes[start]
+        token_count = ptokens[end] - ptokens[start]
+        return lines_count, byte_count, token_count
+
+    soft_max_lines = max_lines + (max_lines * SEMANTIC_LINE_OVERSHOOT_PERCENT // 100)
+    over_budget_atoms = bytearray(n)
+    for index, atom in enumerate(atoms):
+        atom_lines = atom.line_end - atom.line_start + 1
+        if atom_lines > soft_max_lines or len(atom.data) > max_bytes or atom.token_estimate > max_tokens:
+            over_budget_atoms[index] = 1
+    over_budget_prefix = [0]
+    for is_over_budget in over_budget_atoms:
+        over_budget_prefix.append(over_budget_prefix[-1] + is_over_budget)
+    over_budget_indices = [index for index, value in enumerate(over_budget_atoms) if value]
+    if over_budget_indices and progress:
+        shown = ", ".join(str(index + 1) for index in over_budget_indices[:5])
+        remainder = len(over_budget_indices) - 5
+        progress(
+            f"Warning: {len(over_budget_indices):,} indivisible atom(s) exceed configured budgets; "
+            f"each will be emitted alone with source bytes preserved exactly (atom(s) {shown}"
+            f"{f', plus {remainder:,} more' if remainder > 0 else ''})."
+        )
+
+    def semantic_edge(index: int) -> bool:
+        if index in {0, n}:
+            return True
+        boundary = boundary_at.get(index)
+        return boundary is not None and boundary.tier <= 1
+
+    def within_budgets(start: int, end: int, allow_semantic_overrun: bool = True) -> bool:
+        if end - start > 1 and over_budget_prefix[end] != over_budget_prefix[start]:
+            return False
+        lc, bc, tc = segment_metrics(start, end)
+        if end - start == 1 and over_budget_atoms[start]:
+            return True
+        if bc > max_bytes or tc > max_tokens:
+            return False
+        if lc <= max_lines:
+            return True
+        return (
+            allow_semantic_overrun
+            and lc <= soft_max_lines
+            and semantic_edge(start)
+            and semantic_edge(end)
+        )
+
+    # Build a difference-array over atom boundaries. The old implementation
+    # scanned every scope inside each DP transition, multiplying planner work
+    # by the number of functions in the source.
+    atom_lines = [atom.line_start for atom in atoms]
+    function_cut_delta = [0] * (n + 1)
+    for scope in analysis.scopes:
+        if scope.get("kind") != "function":
+            continue
+        scope_start = int(scope.get("start_line", 0))
+        scope_end = int(scope.get("end_line", 0))
+        if scope_end - scope_start + 1 > soft_max_lines:
+            continue
+        first_cut = bisect_right(atom_lines, scope_start, 1, n)
+        after_last_cut = bisect_right(atom_lines, scope_end, first_cut, n)
+        if first_cut < after_last_cut:
+            function_cut_delta[first_cut] += 1
+            function_cut_delta[after_last_cut] -= 1
+    cuts_inside_small_function = bytearray(n + 1)
+    active_small_functions = 0
+    for boundary_index in range(1, n):
+        active_small_functions += function_cut_delta[boundary_index]
+        if active_small_functions:
+            cuts_inside_small_function[boundary_index] = 1
+
+    if target_parts is not None:
+        # Rolling cost rows avoid a second large Python matrix. A compact
+        # signed-int backpointer array stores only the reconstruction path.
+        width = n + 1
+        cell_count = (target_parts + 1) * width
+        if cell_count > MAX_EXACT_DP_CELLS:
+            raise RuntimeError(
+                f"Exact-partition planning would require {cell_count:,} backpointer cells; "
+                f"the safe limit is {MAX_EXACT_DP_CELLS:,}. Reduce the requested parts or split the source first."
+            )
+        inf = float("inf")
+        backtrack = array("i", [-1]) * cell_count
+        previous_costs = [inf] * width
+        previous_costs[0] = 0.0
+        target_lines = total_lines / target_parts
+        target_bytes = total_bytes / target_parts
+        target_tokens = total_tokens / target_parts
+        transitions = 0
+        for part_no in range(1, target_parts + 1):
+            if progress:
+                progress(f"Exact partition planning: part {part_no:,}/{target_parts:,}.")
+            current_costs = [inf] * width
+            min_end = part_no
+            max_end = n - (target_parts - part_no)
+            for end in range(min_end, max_end + 1):
+                for start in range(end - 1, part_no - 2, -1):
+                    transitions += 1
+                    if progress and transitions % 250_000 == 0:
+                        progress(f"Exact partition planning: {transitions:,} candidate transitions.")
+                    if transitions > MAX_EXACT_DP_TRANSITIONS:
+                        raise RuntimeError(
+                            "Exact-partition planning exceeded its safe work limit. "
+                            "Use fewer requested parts, lower the source size, or increase a budget."
+                        )
+                    if previous_costs[start] == inf:
+                        continue
+                    if not within_budgets(start, end, allow_semantic_overrun=False):
+                        # Starts are visited right-to-left; earlier starts only enlarge the segment.
+                        break
+                    lc, bc, tc = segment_metrics(start, end)
+                    ratios = (lc / target_lines, bc / target_bytes, tc / target_tokens)
+                    size_cost = sum((ratio - 1.0) ** 2 for ratio in ratios)
+                    if end == n:
+                        boundary_cost = 0.0
+                    else:
+                        b = boundary_at.get(end, Boundary(3, "line_fallback"))
+                        boundary_cost = TIER_PENALTY.get(b.tier, 1.5) * 0.12
+                    if cuts_inside_small_function[end]:
+                        boundary_cost += 4.0
+                    cost = previous_costs[start] + size_cost + boundary_cost
+                    if cost < current_costs[end]:
+                        current_costs[end] = cost
+                        backtrack[part_no * width + end] = start
+            previous_costs = current_costs
+        if backtrack[target_parts * width + n] < 0:
+            raise RuntimeError(
+                f"Cannot create exactly {target_parts} parts within the current line/byte/token budgets. "
+                "Increase a budget or request fewer parts."
+            )
+        ranges: list[tuple[int, int]] = []
+        cursor = n
+        part_no = target_parts
+        while part_no > 0:
+            start = backtrack[part_no * width + cursor]
+            if start < 0 or start >= cursor:
+                raise RuntimeError("Exact-partition reconstruction failed.")
+            ranges.append((start, cursor))
+            cursor = start
+            part_no -= 1
+        ranges.reverse()
+    else:
+        inf = float("inf")
+        dp = [inf] * (n + 1)
+        prev_idx = [-1] * (n + 1)
+        dp[0] = 0.0
+        transitions = 0
+        bounded_search = n >= BOUNDED_BUDGET_DP_ATOM_THRESHOLD
+        semantic_starts = sorted(
+            index for index, boundary in boundary_at.items()
+            if boundary.tier <= 1
+        )
+        if bounded_search and progress:
+            progress(
+                f"Large-source planner enabled: at most {MAX_BUDGET_DP_CANDIDATES_PER_END} "
+                f"candidate starts per end across {n:,} atoms."
+            )
+
+        def segment_max_ratio(start: int, end: int) -> float:
+            lc, bc, tc = segment_metrics(start, end)
+            return max(lc / max_lines, bc / max_bytes, tc / max_tokens)
+
+        ratio_targets = (0.60, 0.70, 0.78, 0.88, 0.96)
+        for end in range(1, n + 1):
+            if bounded_search:
+                # Prefix sums and monotonic line positions locate the feasible
+                # start interval in logarithmic time.
+                end_atom = atoms[end - 1]
+                min_start = max(
+                    bisect_left(pbytes, pbytes[end] - max_bytes, 0, end),
+                    bisect_left(ptokens, ptokens[end] - max_tokens, 0, end),
+                    bisect_left(atom_lines, end_atom.line_end - soft_max_lines + 1, 0, end),
+                )
+                min_start = min(max(0, min_start), end - 1)
+                last_start = end - 1
+                span = last_start - min_start
+                candidates: set[int] = set()
+                sample_steps = 32
+                if span <= sample_steps:
+                    candidates.update(range(min_start, end))
+                else:
+                    for sample in range(sample_steps + 1):
+                        candidates.add(min_start + (span * sample) // sample_steps)
+
+                # Add starts around utilization targets, then nearby semantic
+                # boundaries, while retaining the existing DP cost function.
+                for target_ratio in ratio_targets:
+                    low, high = min_start, last_start
+                    while low < high:
+                        middle = (low + high) // 2
+                        if segment_max_ratio(middle, end) <= target_ratio:
+                            high = middle
+                        else:
+                            low = middle + 1
+                    for offset in range(-2, 3):
+                        candidate = low + offset
+                        if min_start <= candidate <= last_start:
+                            candidates.add(candidate)
+                    semantic_pos = bisect_left(semantic_starts, low)
+                    for candidate in semantic_starts[max(0, semantic_pos - 1):semantic_pos + 2]:
+                        if min_start <= candidate <= last_start:
+                            candidates.add(candidate)
+                candidates.add(last_start)
+                start_candidates = sorted(candidates, reverse=True)
+            else:
+                start_candidates = range(end - 1, -1, -1)
+
+            for start in start_candidates:
+                transitions += 1
+                if progress and transitions % 250_000 == 0:
+                    progress(
+                        f"Partition planning: {transitions:,} candidate transitions; "
+                        f"atom {end:,}/{n:,}."
+                    )
+                if transitions > MAX_BUDGET_DP_TRANSITIONS:
+                    raise RuntimeError(
+                        "Partition planning exceeded its safe work limit "
+                        f"({MAX_BUDGET_DP_TRANSITIONS:,} candidate transitions). "
+                        "Try larger Max Lines/Max Bytes/Max Tokens budgets, or split the source first."
+                    )
+                if dp[start] == inf:
+                    continue
+                if not within_budgets(start, end, allow_semantic_overrun=True):
+                    if not bounded_search:
+                        lc, bc, tc = segment_metrics(start, end)
+                        if bc > max_bytes or tc > max_tokens or lc > soft_max_lines:
+                            break
+                    continue
+                lc, bc, tc = segment_metrics(start, end)
+                max_ratio = max(lc / max_lines, bc / max_bytes, tc / max_tokens)
+                target_ratio = 0.78
+                size_cost = ((max_ratio - target_ratio) / target_ratio) ** 2
+                if end == n:
+                    boundary_cost = 0.0
+                else:
+                    b = boundary_at.get(end, Boundary(3, "line_fallback"))
+                    boundary_cost = TIER_PENALTY.get(b.tier, 1.5)
+                if cuts_inside_small_function[end]:
+                    boundary_cost += 4.0
+                if lc > max_lines:
+                    boundary_cost += ((lc / max_lines) - 1.0) ** 2 * 10.0
+                cost = dp[start] + size_cost + boundary_cost + 0.025
+                if cost < dp[end]:
+                    dp[end] = cost
+                    prev_idx[end] = start
+        if prev_idx[n] < 0:
+            raise RuntimeError("Could not partition source within configured budgets.")
+        if bounded_search and progress:
+            progress(f"Large-source bounded planner complete: {transitions:,} candidate transitions.")
+        ranges = []
+        cursor = n
+        while cursor > 0:
+            start = prev_idx[cursor]
+            if start < 0 or start >= cursor:
+                raise RuntimeError("Partition reconstruction failed.")
+            ranges.append((start, cursor))
+            cursor = start
+        ranges.reverse()
+
+    result: list[tuple[int, int, str, str]] = []
+    for i, (start, end) in enumerate(ranges):
+        cut_before = "file_start" if i == 0 else boundary_at.get(start, Boundary(3, "line_fallback")).kind
+        cut_after = "file_end" if i == len(ranges) - 1 else boundary_at.get(end, Boundary(3, "line_fallback")).kind
+        if end - start == 1 and over_budget_atoms[start]:
+            cut_before = cut_after = "over_budget_single_atom"
+        result.append((start, end, cut_before, cut_after))
+    return result
+
+
+def _safe_filename(name: str, max_len: int = 64) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "source"
+    return cleaned[:max_len]
+
+
+def _scope_names_for_line(scopes: list[dict[str, Any]], line: int) -> list[str]:
+    active = [s for s in scopes if s["start_line"] <= line <= s["end_line"]]
+    active.sort(key=lambda s: (s["start_line"], -s["end_line"]))
+    return [s["name"] for s in active]
+
+
+def _enclosing_scope_label_for_line(scopes: list[dict[str, Any]], line: int) -> str:
+    """Return the innermost class or function scope strictly open before line, or 'module'."""
+    active = [
+        s for s in scopes
+        if s["start_line"] < line <= s["end_line"] and s.get("kind") != "control_block"
+    ]
+    if not active:
+        return "module"
+    active.sort(key=lambda s: (s["start_line"], -s["end_line"]))
+    inner = active[-1]
+    kind = str(inner.get("kind", ""))
+    name = str(inner.get("name", ""))
+    if kind in {"class", "lexical_class"}:
+        return f"class {name}"
+    if kind in {"function", "async_function"}:
+        return f"def {name}"
+    return name or "module"
+
+
+def _symbols_for_part(symbols: list[Symbol], start_line: int, end_line: int) -> list[Symbol]:
+    return [s for s in symbols if not (s.end_line < start_line or s.start_line > end_line)]
+
+

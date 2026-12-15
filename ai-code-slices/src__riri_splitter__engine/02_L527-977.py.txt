@@ -1,0 +1,451 @@
+def _add_boundary(boundaries: dict[int, Boundary], line: int, tier: int, kind: str,
+                  symbols: Optional[Iterable[str]] = None, note: str = "") -> None:
+    existing = boundaries.get(line)
+    names = sorted(set(symbols or []))
+    if existing is None or tier < existing.tier:
+        boundaries[line] = Boundary(tier, kind, names, note)
+    elif tier == existing.tier:
+        existing.symbols = sorted(set(existing.symbols).union(names))
+        if kind not in existing.kind.split("+"):
+            existing.kind += "+" + kind
+
+
+def _node_start(node: ast.AST) -> int:
+    deco = getattr(node, "decorator_list", None)
+    if deco:
+        return min([getattr(node, "lineno", 1)] + [getattr(d, "lineno", 1) for d in deco])
+    return getattr(node, "lineno", 1)
+
+
+def _qualified_call_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _qualified_call_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    if isinstance(node, ast.Call):
+        return _qualified_call_name(node.func)
+    return ""
+
+
+def _python_decorator_kind(node: ast.AST) -> str:
+    """Detect @property, @<name>.setter, or @<name>.deleter on a Python function."""
+    decorators = getattr(node, "decorator_list", None) or []
+    for dec in decorators:
+        if isinstance(dec, ast.Name) and dec.id == "property":
+            return "property"
+        if isinstance(dec, ast.Attribute):
+            if dec.attr == "property":
+                return "property"
+            if dec.attr == "setter":
+                return "setter"
+            if dec.attr == "deleter":
+                return "deleter"
+    return ""
+
+
+def _python_class_bases(node: ast.ClassDef, *, max_total_chars: int = 120) -> list[str]:
+    """Extract sanitized single-line base-class expressions via stdlib ast.unparse."""
+    if not node.bases:
+        return []
+    bases: list[str] = []
+    total_len = 0
+    for base in node.bases:
+        try:
+            raw = ast.unparse(base)
+        except Exception:
+            raw = getattr(base, "id", "") or type(base).__name__
+        cleaned = " ".join(sanitize_markdown_display(raw).split())
+        if not cleaned:
+            continue
+        sep_len = 2 if bases else 0
+        remaining = max_total_chars - total_len - sep_len
+        if remaining <= 3:
+            break
+        if len(cleaned) > remaining:
+            cleaned = cleaned[: max(1, remaining - 3)].rstrip() + "..."
+            bases.append(cleaned)
+            break
+        bases.append(cleaned)
+        total_len += sep_len + len(cleaned)
+    return bases
+
+
+def analyse_python(text: str) -> Analysis:
+    boundaries: dict[int, Boundary] = {1: Boundary(0, "file_start", [])}
+    scopes: list[dict[str, Any]] = []
+    symbols: list[Symbol] = []
+    imports: list[str] = []
+    top_level_imports: list[str] = []
+    seen_top_imports: set[str] = set()
+    deferred_import_count = 0
+    warnings: list[str] = []
+    try:
+        tree = ast.parse(text)
+        parse_status = "valid"
+        parse_message = ""
+        lines = physical_lines(text)
+        # Include every import, including imports nested in try/if/platform guards.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.append("import " + ", ".join(a.name + (f" as {a.asname}" if a.asname else "") for a in node.names))
+            elif isinstance(node, ast.ImportFrom):
+                dots = "." * (node.level or 0)
+                module = node.module or ""
+                names = ", ".join(a.name + (f" as {a.asname}" if a.asname else "") for a in node.names)
+                imports.append(f"from {dots}{module} import {names}")
+
+        def _record_top_import(name: str) -> None:
+            cleaned = sanitize_markdown_display(name).strip()
+            if cleaned and cleaned not in seen_top_imports:
+                seen_top_imports.add(cleaned)
+                top_level_imports.append(cleaned)
+
+        def visit_body(body: list[ast.stmt], prefix: str = "", scope_stack: Optional[list[tuple[str, int, int]]] = None,
+                       boundary_tier: int = 0, boundary_kind: str = "top_level",
+                       in_function: bool = False) -> None:
+            nonlocal deferred_import_count
+            scope_stack = list(scope_stack or [])
+            for idx, node in enumerate(body):
+                start = _node_start(node)
+                end = getattr(node, "end_lineno", getattr(node, "lineno", start))
+                name = getattr(node, "name", "")
+                qname = f"{prefix}.{name}" if prefix and name else (name or prefix)
+                # Every sibling after the first is a genuine AST statement boundary.
+                if idx > 0:
+                    _add_boundary(boundaries, start, boundary_tier, boundary_kind,
+                                  [qname] if qname else [])
+                if isinstance(node, ast.Import):
+                    if in_function:
+                        deferred_import_count += 1
+                    else:
+                        for alias in node.names:
+                            top_mod = alias.name.split(".", 1)[0]
+                            _record_top_import(top_mod)
+                elif isinstance(node, ast.ImportFrom):
+                    if in_function:
+                        deferred_import_count += 1
+                    else:
+                        dots = "." * (node.level or 0)
+                        if node.module:
+                            _record_top_import(dots + node.module.split(".", 1)[0])
+                        elif dots:
+                            _record_top_import(dots)
+                elif isinstance(node, ast.ClassDef):
+                    q = qname or node.name
+                    scopes.append({"name": q, "kind": "class", "start_line": start, "end_line": end})
+                    symbols.append(
+                        Symbol(
+                            node.name,
+                            q,
+                            "class",
+                            start,
+                            end,
+                            signature=f"class {node.name}",
+                            is_nested=in_function,
+                            parent_qualified_name=prefix,
+                            class_bases=_python_class_bases(node),
+                        )
+                    )
+                    visit_body(node.body, q, scope_stack + [(q, start, end)], 1, "class_member", in_function)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    q = qname or node.name
+                    sig_end = (node.body[0].lineno - 1) if node.body else start
+                    signature = "\n".join(lines[start - 1:max(start, sig_end)]) if lines else f"{node.name}(...):"
+                    scopes.append({"name": q, "kind": "function", "start_line": start, "end_line": end,
+                                   "parent": scope_stack[-1][0] if scope_stack else ""})
+                    symbol = Symbol(
+                        node.name,
+                        q,
+                        "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
+                        start,
+                        end,
+                        signature=signature.strip(),
+                        is_nested=in_function,
+                        parent_qualified_name=prefix,
+                        decorator_kind=_python_decorator_kind(node),
+                    )
+                    calls: set[str] = set()
+                    attrs: set[str] = set()
+                    def walk_current_scope(subnode: ast.AST) -> None:
+                        for child in ast.iter_child_nodes(subnode):
+                            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                                continue
+                            if isinstance(child, ast.Call):
+                                call = _qualified_call_name(child.func)
+                                if call:
+                                    calls.add(call)
+                            if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) and child.value.id in {"self", "cls"}:
+                                attrs.add(child.attr)
+                            walk_current_scope(child)
+                    walk_current_scope(node)
+                    symbol.calls = sorted(calls)
+                    symbol.self_attributes = sorted(attrs)
+                    symbols.append(symbol)
+                    # Do not cut immediately after the def header. Only sibling
+                    # statements in its body can be continuation candidates.
+                    visit_body(node.body, q, scope_stack + [(q, start, end)], 2, "function_statement", True)
+                elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    # Keep module/class-level declarations, but omit function-local
+                    # variables that add noise to the symbol map and repeated context.
+                    if not in_function:
+                        targets: list[str] = []
+                        ts = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        for target in ts:
+                            if isinstance(target, ast.Name):
+                                targets.append(target.id)
+                        if targets:
+                            symbols.append(Symbol(", ".join(targets), f"{prefix}.{','.join(targets)}" if prefix else ", ".join(targets),
+                                                    "assignment", start, end, signature=", ".join(targets)))
+                elif isinstance(node, ast.If):
+                    # Recurse into guarded suites for symbols/import context. The
+                    # first statement of each suite is kept with its control-flow
+                    # header; later sibling statements are valid continuation cuts.
+                    for label, suite in (("if", node.body), ("else", node.orelse)):
+                        if suite:
+                            block_start = getattr(suite[0], "lineno", start)
+                            block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
+                            block_name = f"{qname or 'if'}:{label}@L{start}"
+                            scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                    for label, suite in (("body", node.body), ("else", getattr(node, "orelse", []))):
+                        if suite:
+                            block_start = getattr(suite[0], "lineno", start)
+                            block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
+                            block_name = f"{type(node).__name__.lower()}@L{start}:{label}"
+                            scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
+                elif isinstance(node, ast.Try) or (
+                    getattr(ast, "TryStar", None) is not None
+                    and isinstance(node, getattr(ast, "TryStar"))
+                ):
+                    suites = [("try", node.body), ("else", node.orelse), ("finally", node.finalbody)]
+                    suites.extend((f"except@L{getattr(h, 'lineno', start)}", h.body) for h in node.handlers)
+                    for label, suite in suites:
+                        if suite:
+                            block_start = getattr(suite[0], "lineno", start)
+                            block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
+                            block_name = f"try@L{start}:{label}"
+                            scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
+                elif isinstance(node, ast.Match):
+                    for case in node.cases:
+                        suite = case.body
+                        if suite:
+                            block_start = getattr(suite[0], "lineno", start)
+                            block_end = getattr(suite[-1], "end_lineno", getattr(suite[-1], "lineno", end))
+                            block_name = f"match_case@L{block_start}"
+                            scopes.append({"name": block_name, "kind": "control_block", "start_line": block_start, "end_line": block_end})
+                            visit_body(suite, prefix, scope_stack + [(block_name, block_start, block_end)], 2, "control_statement", in_function)
+
+        visit_body(tree.body)
+        # Section comments at module/class indentation become high-value hints.
+        # tokenize means comment-like text inside strings is never considered.
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type == tokenize.COMMENT and tok.start[1] <= 4:
+                    raw_comment = tok.string.lstrip("# ").strip()
+                    if raw_comment and (re.match(r"^[=*_ -]{4,}$", raw_comment) or
+                                        (len(raw_comment) >= 4 and raw_comment.isupper())):
+                        _add_boundary(boundaries, tok.start[0], 1, "section_comment", [raw_comment[:100]])
+        except (tokenize.TokenError, IndentationError):
+            pass
+        # Add boundaries for decorators/comments are already covered by node start.
+        # Build an approximate call graph after collecting all symbols.
+        by_short: dict[str, list[Symbol]] = defaultdict(list)
+        by_qual = {s.qualified_name: s for s in symbols if s.kind in {"function", "async_function"}}
+        for sym in symbols:
+            if sym.kind in {"function", "async_function"}:
+                by_short[sym.name].append(sym)
+        for sym in symbols:
+            resolved: set[str] = set()
+            for call in sym.calls:
+                short = call.rsplit(".", 1)[-1]
+                if call.startswith(("self.", "cls.")):
+                    parent = sym.qualified_name.rsplit(".", 1)[0] if "." in sym.qualified_name else ""
+                    candidate = f"{parent}.{short}" if parent else short
+                    if candidate in by_qual:
+                        resolved.add(candidate)
+                elif call in by_qual:
+                    resolved.add(call)
+                elif len(by_short.get(short, [])) == 1:
+                    resolved.add(by_short[short][0].qualified_name)
+            sym.calls = sorted(resolved) if resolved else sym.calls[:40]
+        reverse: dict[str, set[str]] = defaultdict(set)
+        for sym in symbols:
+            for call in sym.calls:
+                if call in by_qual:
+                    reverse[call].add(sym.qualified_name)
+        for sym in symbols:
+            sym.called_by = sorted(reverse.get(sym.qualified_name, set()))
+        return Analysis(
+            "python_ast", parse_status, parse_message, boundaries, scopes, symbols,
+            sorted(set(imports)), [], warnings,
+            top_level_imports=top_level_imports,
+            deferred_import_count=deferred_import_count,
+        )
+    except SyntaxError as exc:
+        parse_status = "syntax_error_fallback"
+        parse_message = f"{exc.msg} at line {exc.lineno}, column {exc.offset}"
+        warnings.append("Python AST parsing failed. Boundaries below come from tokenize fallback and are not compiler-validated.")
+
+    # Tokenizer fallback still ignores keywords inside strings/comments. It is
+    # intentionally conservative and marks all discovered boundaries degraded.
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+        all_tokens = []
+        try:
+            for tok in tokens:
+                all_tokens.append(tok)
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            pass
+        for i, tok in enumerate(all_tokens[:-1]):
+            if tok.type == tokenize.NAME and tok.string in {"def", "class"}:
+                nxt = all_tokens[i + 1]
+                if nxt.type == tokenize.NAME:
+                    _add_boundary(boundaries, tok.start[0], 1, "tokenizer_declaration", [nxt.string])
+                    # Indentation-based approximate span ends at next declaration
+                    # with same/lower indentation, or EOF.
+                    indent = tok.start[1]
+                    end_line = len(physical_lines(text))
+                    for later in all_tokens[i + 2:]:
+                        if later.start[1] <= indent and later.type == tokenize.NAME and later.string in {"def", "class"}:
+                            end_line = max(tok.start[0], later.start[0] - 1)
+                            break
+                    scopes.append({"name": nxt.string, "kind": "approximate", "start_line": tok.start[0],
+                                   "end_line": end_line})
+        imports = sorted(set(re.findall(r"(?m)^\s*(?:from\s+[^\n]+\s+import\s+[^\n]+|import\s+[^\n]+)", text)))
+    except Exception as fallback_exc:
+        warnings.append(f"Tokenizer fallback was incomplete: {fallback_exc}")
+    return Analysis("python_tokenize_fallback", parse_status, parse_message, boundaries,
+                    scopes, symbols, imports, [], warnings)
+
+
+_CLIKE_DECL = re.compile(
+    r"^\s*(?:(?:export|default|public|private|protected|static|async|pub|inline|virtual|override|extern|final|abstract|unsafe|const)\s+)*"
+    r"(?:function|class|interface|enum|struct|trait|impl|func|fn|def|namespace|module|type|CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|VIEW|TABLE)|(?:const|let|var)\s+[A-Za-z_$][\w$]*)\b",
+    re.IGNORECASE,
+)
+_METHOD_LIKE = re.compile(
+    r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|synchronized)\s+)*"
+    r"[A-Za-z_$][\w$<>\[\],.?]*\s+[A-Za-z_$][\w$]*\s*\([^;]*\)\s*(?:\{|=>|:)?\s*$"
+)
+_JS_METHOD_LIKE = re.compile(
+    r"^\s*(?:(?:static|async|get|set|public|private|protected)\s+)*"
+    r"[A-Za-z_$][\w$]*\s*\([^;]*\)\s*(?::[^{}]+)?\s*\{?\s*$"
+)
+
+
+def analyse_c_like(text: str, ext: str) -> Analysis:
+    boundaries = {1: Boundary(0, "file_start", [])}
+    scopes: list[dict[str, Any]] = []
+    warnings = ["Non-Python structure uses a lexical scanner, not a full language grammar. Treat boundaries as hints."]
+    imports: list[str] = []
+    lines = physical_lines(text)
+    block_comment = False
+    quote: Optional[str] = None
+    escaped = False
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    class_depths: list[tuple[int, str, int]] = []
+    pending_class: Optional[tuple[str, int]] = None
+    for line_no, line in enumerate(lines, 1):
+        visible_at_start = not block_comment and quote is None and paren_depth == 0 and bracket_depth == 0
+        stripped = line.strip()
+        depth = brace_depth
+        if visible_at_start and stripped:
+            if re.match(r"^(?:import\s|from\s|#include\b|using\s+|require\s*\()", stripped):
+                imports.append(stripped)
+            if depth == 0 and _CLIKE_DECL.match(line):
+                m = re.search(r"(?:class|interface|enum|struct|trait|func|fn|function|def|type)\s+([\w$]+)", stripped)
+                name = m.group(1) if m else stripped[:80]
+                _add_boundary(boundaries, line_no, 0, "lexical_declaration", [name])
+                if re.search(r"\b(class|interface|enum|struct|trait)\b", stripped):
+                    pending_class = (name, line_no)
+                    scopes.append({"name": name, "kind": "lexical_class", "start_line": line_no,
+                                   "end_line": len(lines)})
+            elif class_depths and depth == class_depths[-1][0] and (_METHOD_LIKE.match(line) or _JS_METHOD_LIKE.match(line)):
+                name_match = re.search(r"([A-Za-z_$][\w$]*)\s*\(", stripped)
+                name = name_match.group(1) if name_match else "method"
+                _add_boundary(boundaries, line_no, 1, "lexical_method", [name])
+            elif depth == 0 and ext in {".css", ".scss", ".less"} and "{" in stripped:
+                selector = stripped.split("{", 1)[0].strip()
+                if selector and not selector.startswith("@"):
+                    _add_boundary(boundaries, line_no, 1, "css_selector", [selector[:100]])
+            elif depth == 0 and re.match(r"^(?:export\s+)?(?:const|let|var)\s+[\w$]+", stripped):
+                name = re.findall(r"[\w$]+", stripped)
+                _add_boundary(boundaries, line_no, 2, "lexical_data", [name[-1] if name else "data"])
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < len(line) else ""
+            if block_comment:
+                if ch == "*" and nxt == "/":
+                    block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "*":
+                block_comment = True
+                i += 2
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ext in {".sql"} and ch == "-" and nxt == "-":
+                break
+            if ch == "#" and ext in {".sh", ".bash", ".zsh", ".rb", ".yaml", ".yml"}:
+                break
+            if ch in {"'", '"', "`"}:
+                quote = ch
+                escaped = False
+                i += 1
+                continue
+            if ch == "{":
+                brace_depth += 1
+                # Class braces may be on the declaration line or the next line.
+                before = line[:i]
+                name_m = re.search(r"\b(?:class|interface|struct|enum|trait)\s+([\w$]+)", before)
+                if name_m:
+                    class_depths.append((brace_depth, name_m.group(1), line_no))
+                    pending_class = None
+                elif pending_class and depth == 0:
+                    class_depths.append((brace_depth, pending_class[0], pending_class[1]))
+                    pending_class = None
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while class_depths and class_depths[-1][0] > brace_depth:
+                    d, name, start = class_depths.pop()
+                    for item in reversed(scopes):
+                        if item["name"] == name and item["start_line"] == start:
+                            item["end_line"] = line_no
+                            break
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            i += 1
+        # A line comment or ordinary single/double quote ends at a physical line;
+        # backticks and block comments may continue.
+        if quote in {"'", '"'}:
+            quote = None
+            escaped = False
+    return Analysis("lexical_c_like", "not_compiler_validated", "", boundaries, scopes, [],
+                    sorted(set(imports)), [], warnings)
+
+

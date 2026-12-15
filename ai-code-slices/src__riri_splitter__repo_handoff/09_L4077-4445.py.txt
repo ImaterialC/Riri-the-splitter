@@ -1,0 +1,369 @@
+def _lock_root_for_clean(folder: Path) -> Path:
+    try:
+        _manifest, root = _manifest_and_repository_root(folder)
+        return root
+    except Exception:
+        return folder.parent.resolve(strict=True)
+
+
+def _git_rm_guidance(offending: tuple[str, ...]) -> str:
+    if not offending:
+        return ""
+    sample = " ".join(f'"{p}"' for p in offending[:5])
+    return f" Offending path(s): {', '.join(offending[:10])}. Review edits or remove manually (e.g. git rm -r {sample})."
+
+
+def _delete_regular_file_checked(path: Path) -> None:
+    info = os.lstat(path)
+    if repo_publish._is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+        raise repo_publish.PublishSafetyError(f"Refusing to delete unsafe or non-regular file: {path}")
+    if getattr(info, "st_nlink", 1) > 1:
+        raise repo_publish.PublishSafetyError(f"Refusing to delete hardlinked file: {path}")
+    try:
+        os.unlink(path)
+    except OSError:
+        current = os.lstat(path)
+        if not repo_publish._is_reparse(path, current) and stat.S_ISREG(current.st_mode):
+            os.chmod(path, stat.S_IMODE(current.st_mode) | stat.S_IWRITE)
+        os.unlink(path)
+
+
+def _recycle_path_strict(path: Path) -> None:
+    from . import trash
+    try:
+        trash.move_to_trash(path)
+    except trash.TrashError as exc:
+        raise repo_publish.PublishSafetyError(
+            f"Recycle Bin unavailable; no permanent deletion fallback was attempted: {exc}"
+        ) from exc
+
+
+def _preflight_ledger_doc_strips(
+    repo_root: Path,
+    entry: Mapping[str, Any],
+) -> tuple[list[repo_doc_banner.DocMutationPlan], list[str], Optional[tuple[str, str, tuple[str, ...]]]]:
+    """Pre-flight every doc in ledger['doc_injections'] BEFORE any destructive step.
+
+    Returns (strip_plans, missing_doc_rels, error_tuple_or_None) where
+    error_tuple is (status, message, offending_paths).
+    """
+    raw_docs = entry.get("doc_injections")
+    if not isinstance(raw_docs, Mapping) or not raw_docs:
+        return [], [], None
+    plans: list[repo_doc_banner.DocMutationPlan] = []
+    missing_rels: list[str] = []
+    for doc_rel, rec in sorted(raw_docs.items()):
+        try:
+            plan, insp = repo_doc_banner.plan_doc_strip(repo_root, doc_rel, record=rec)
+        except repo_doc_banner.DocBannerError as exc:
+            status = "modified_or_extra" if exc.exit_code == 3 else "unsafe"
+            return [], [], (status, str(exc), (doc_rel,))
+        if insp.status == "missing" or (insp.status == "ready" and not insp.blocks):
+            missing_rels.append(doc_rel)
+            continue
+        if insp.status != "ready":
+            return [], [], ("unsafe", f"{doc_rel}: {insp.reason or insp.status}", (doc_rel,))
+        if plan is not None:
+            plans.append(plan)
+    return plans, missing_rels, None
+
+
+def _infer_machine_b_repo_and_handoff(folder: Path) -> Optional[tuple[Path, str]]:
+    """Best-effort non-reparse (repo_root, handoff_rel) inference for Machine B Clean."""
+    try:
+        parent = folder.parent
+        if not os.path.lexists(parent) or not os.path.isdir(parent):
+            return None
+        repo_publish._assert_no_reparse_points(parent, require_exists=True)
+        resolved_parent = Path(os.path.realpath(os.fspath(parent)))
+        detection = repo_scope.detect_repository_root(resolved_parent)
+        if detection.status == "detected" and detection.repository_root is not None:
+            root = Path(os.path.realpath(os.fspath(detection.repository_root)))
+            rel = (resolved_parent / folder.name).relative_to(root).as_posix()
+            return root, rel
+        return resolved_parent, folder.name
+    except Exception:
+        return None
+
+
+def plan_repository_handoff_clean(
+    handoff_root: Path | str,
+    *,
+    recycle_bin: bool = False,
+    ledger_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Return a lock-protected, ledger/manifest-verified Repository CleanPlan."""
+    folder = Path(handoff_root).expanduser().absolute()
+    plan: dict[str, Any] = {
+        "schema_version": 1,
+        "mode": "repository_handoff",
+        "status": "nothing_to_clean",
+        "delete_mode": "recycle_bin" if recycle_bin else "permanent",
+        "target_root": str(folder),
+        "will_remove_subfolder": True,
+        "targets": [],
+        "restore_in_place": [],
+        "preserved": [],
+        "message": "The Repository Mode handoff does not exist; nothing was removed.",
+    }
+    try:
+        repo_publish._assert_no_reparse_points(folder.parent, require_exists=False)
+        has_marker = os.path.lexists(folder) and _safe_handoff_marker_state(folder)
+        if has_marker:
+            repo_publish._assert_no_reparse_points(folder, require_exists=True)
+            folder = folder.resolve(strict=True)
+            lock_root = _lock_root_for_clean(folder)
+            with repo_publish._publish_lock(lock_root):
+                inspection = repo_publish._inspect_folder(folder)
+                if inspection.status == "owned_clean":
+                    targets = [folder.name + "/"]
+                    restore_in_place: list[dict[str, str]] = []
+                    extra_warnings: list[str] = []
+                    found_ledger = repo_ledger.find_ledger_for_handoff_path(folder, ledger_dir=ledger_dir)
+                    if found_ledger is not None:
+                        repo_root, handoff_rel, entry = found_ledger
+                        l_insp = repo_ledger.inspect_handoff_against_ledger(
+                            repo_root, handoff_rel, entry, include_pointer=True, allow_pending_clean=True,
+                        )
+                        if l_insp.status == "modified_or_extra":
+                            plan.update(
+                                status="modified_or_extra",
+                                preserved=[{
+                                    "path": (l_insp.offending_paths[0] if l_insp.offending_paths else folder.name + "/"),
+                                    "reason": l_insp.message,
+                                }],
+                                message="Modified or extra content was found; the handoff will be preserved.",
+                            )
+                            return plan
+                        if l_insp.status != "owned_clean":
+                            plan.update(
+                                status="unsafe" if l_insp.status == "unsafe_reparse_or_unreadable" else "unowned_or_corrupt",
+                                preserved=[{"path": folder.name + "/", "reason": l_insp.message}],
+                                message="The handoff or root pointer is not safely verifiable and will not be removed.",
+                            )
+                            return plan
+                        doc_plans, _missing_docs, doc_err = _preflight_ledger_doc_strips(repo_root, entry)
+                        if doc_err is not None:
+                            err_status, err_msg, offending = doc_err
+                            plan.update(
+                                status=err_status,
+                                preserved=[{"path": p, "reason": err_msg} for p in offending],
+                                message=err_msg,
+                            )
+                            return plan
+                        if l_insp.remaining_pointer_path is not None:
+                            targets.append(l_insp.remaining_pointer_path.name)
+                        for dp in doc_plans:
+                            restore_in_place.append({
+                                "path": dp.rel_path,
+                                "reason": "Strip Riri banner in-place",
+                            })
+                    else:
+                        # Machine B Full-Integrity Clean: detect self-verifying banners for this exact handoff.
+                        try:
+                            fi_manifest, fi_root = _manifest_and_repository_root(folder)
+                            fi_handoff_rel = str(
+                                fi_manifest.get("handoff_rel") or folder.relative_to(fi_root).as_posix()
+                            )
+                            mb_plans, mb_warnings = repo_doc_banner.detect_self_verifying_banners(
+                                fi_root, handoff_rel=fi_handoff_rel,
+                            )
+                            for dp in mb_plans:
+                                restore_in_place.append({
+                                    "path": dp.rel_path,
+                                    "reason": "Strip self-verifying Riri banner in-place",
+                                })
+                            extra_warnings.extend(mb_warnings)
+                        except Exception:
+                            pass
+                    msg = "The complete Repository Mode handoff is manifest-verified and can be removed."
+                    if extra_warnings:
+                        msg += " Warning: " + " ".join(extra_warnings)
+                    plan.update(
+                        status="ready",
+                        targets=targets,
+                        restore_in_place=restore_in_place,
+                        message=msg,
+                    )
+                elif inspection.status == "modified_or_extra":
+                    plan.update(
+                        status="modified_or_extra",
+                        preserved=[{
+                            "path": folder.name + "/",
+                            "reason": inspection.message or "Modified or extra handoff content.",
+                        }],
+                        message="Modified or extra content was found; the handoff will be preserved.",
+                    )
+                else:
+                    status = "unsafe" if inspection.status == "unsafe_reparse_or_unreadable" else "unowned_or_corrupt"
+                    plan.update(
+                        status=status,
+                        preserved=[{
+                            "path": folder.name + "/",
+                            "reason": inspection.message or inspection.status,
+                        }],
+                        message="The handoff is not safely verifiable and will not be removed.",
+                    )
+            return plan
+
+        # No in-repo marker: check external local ledger.
+        found = repo_ledger.find_ledger_for_handoff_path(folder, ledger_dir=ledger_dir)
+        if found is None:
+            mb_inferred = _infer_machine_b_repo_and_handoff(folder)
+            if not os.path.lexists(folder):
+                if mb_inferred is not None:
+                    mb_root, mb_handoff_rel = mb_inferred
+                    mb_plans, mb_warnings = repo_doc_banner.detect_self_verifying_banners(
+                        mb_root, handoff_rel=mb_handoff_rel,
+                    )
+                    if mb_plans:
+                        plan.update(
+                            status="ready",
+                            will_remove_subfolder=False,
+                            targets=[],
+                            restore_in_place=[
+                                {
+                                    "path": dp.rel_path,
+                                    "reason": "Strip self-verifying Riri banner in-place",
+                                }
+                                for dp in mb_plans
+                            ],
+                            message=(
+                                "The handoff directory is absent, but self-verifying Riri banner(s) "
+                                f"for '{mb_handoff_rel}' can be stripped in-place."
+                                + (" Warning: " + " ".join(mb_warnings) if mb_warnings else "")
+                            ),
+                        )
+                        return plan
+                    if mb_warnings:
+                        plan.update(
+                            message=(
+                                "The Repository Mode handoff does not exist; nothing was removed. "
+                                "Warning: " + " ".join(mb_warnings)
+                            ),
+                        )
+                return plan
+            repo_publish._assert_no_reparse_points(folder, require_exists=True)
+            reason = (
+                "No local ownership ledger entry exists for this handoff (e.g. cloned from another machine or moved repo). Remove manually or via git rm."
+                if repo_inventory._is_v2_handoff_sentinel_dir(folder)
+                else "No local ownership ledger entry or handoff marker exists for this directory."
+            )
+            if mb_inferred is not None:
+                mb_root, mb_handoff_rel = mb_inferred
+                mb_plans, mb_warnings = repo_doc_banner.detect_self_verifying_banners(
+                    mb_root, handoff_rel=mb_handoff_rel,
+                )
+                if mb_plans or mb_warnings:
+                    banner_names = ", ".join(dp.rel_path for dp in mb_plans)
+                    if banner_names:
+                        reason += f" Note: Riri doc banner(s) remain in {banner_names} for manual removal."
+                    if mb_warnings:
+                        reason += " " + " ".join(mb_warnings)
+            plan.update(
+                status="unowned_or_corrupt",
+                preserved=[{"path": folder.name + "/", "reason": reason}],
+                message=reason,
+            )
+            return plan
+
+        repo_root, handoff_rel, entry = found
+        with repo_ledger.ledger_lock(repo_root, handoff_rel, ledger_dir=ledger_dir):
+            fresh = repo_ledger.load_ledger_entry(repo_root, handoff_rel, ledger_dir=ledger_dir)
+            if fresh is None:
+                return plan
+            insp = repo_ledger.inspect_handoff_against_ledger(
+                repo_root, handoff_rel, fresh, include_pointer=True, allow_pending_clean=True,
+            )
+            if insp.status == "absent":
+                return plan
+            if insp.status == "owned_clean":
+                doc_plans, _missing_docs, doc_err = _preflight_ledger_doc_strips(repo_root, fresh)
+                if doc_err is not None:
+                    err_status, err_msg, offending = doc_err
+                    plan.update(
+                        status=err_status,
+                        preserved=[{"path": p, "reason": err_msg} for p in offending],
+                        message=err_msg,
+                    )
+                    return plan
+                targets: list[str] = []
+                if insp.remaining_handoff_exists:
+                    targets.append(folder.name + "/")
+                if insp.remaining_pointer_path is not None:
+                    targets.append(insp.remaining_pointer_path.name)
+                restore_in_place = [
+                    {"path": dp.rel_path, "reason": "Strip Riri banner in-place"}
+                    for dp in doc_plans
+                ]
+                plan.update(
+                    status="ready" if (targets or restore_in_place) else "nothing_to_clean",
+                    will_remove_subfolder=bool(insp.remaining_handoff_exists),
+                    targets=targets,
+                    restore_in_place=restore_in_place,
+                    message=(
+                        "The complete AI-Only handoff is local-ledger verified and can be removed."
+                        if (targets or restore_in_place)
+                        else "The Repository Mode handoff is already absent; nothing to clean."
+                    ),
+                )
+            elif insp.status == "modified_or_extra":
+                preserved_rows = [
+                    {"path": p, "reason": insp.message} for p in (insp.offending_paths or (folder.name + "/",))
+                ]
+                plan.update(
+                    status="modified_or_extra",
+                    preserved=preserved_rows,
+                    message=insp.message + _git_rm_guidance(insp.offending_paths),
+                )
+            else:
+                status = "unsafe" if insp.status == "unsafe_reparse_or_unreadable" else "unowned_or_corrupt"
+                plan.update(
+                    status=status,
+                    preserved=[{"path": folder.name + "/", "reason": insp.message or insp.status}],
+                    message="The handoff is not safely verifiable against the local ledger and will not be removed.",
+                )
+    except (OSError, RuntimeError, ValueError, repo_publish.PublishError, repo_ledger.LedgerError) as exc:
+        plan.update(
+            status="unsafe",
+            preserved=[{"path": folder.name + "/", "reason": str(exc)}],
+            message=f"Repository Clean preflight failed closed: {exc}",
+        )
+    return plan
+
+
+def _apply_doc_strips_in_place(
+    repo_root: Path,
+    doc_plans: Sequence[repo_doc_banner.DocMutationPlan],
+    *,
+    clean_entry: Optional[dict[str, Any]] = None,
+    handoff_rel: Optional[str] = None,
+    ledger_dir: Optional[Path] = None,
+) -> None:
+    """Strip verified doc banners in-place; update ledger BEFORE unlinking each .bak."""
+    for dp in doc_plans:
+        repo_doc_banner.atomic_write_doc_with_toctou_guard(
+            repo_root,
+            dp.rel_path,
+            dp.post_bytes,
+            expected_pre_sha256=dp.pre_sha256,
+            expected_pre_size=dp.pre_byte_size,
+            expected_st_mode=dp.st_mode,
+            expected_st_dev=dp.st_dev,
+            expected_st_ino=dp.st_ino,
+            retry_fn=repo_publish._retry_operation,
+        )
+        if clean_entry is not None and handoff_rel is not None:
+            docs_map = dict(clean_entry.get("doc_injections", {}) or {})
+            removed_rec = docs_map.pop(dp.rel_path, None)
+            clean_entry["doc_injections"] = docs_map
+            repo_ledger.save_ledger_entry(repo_root, handoff_rel, clean_entry, ledger_dir=ledger_dir)
+            if isinstance(removed_rec, Mapping) and removed_rec.get("backup_filename"):
+                try:
+                    repo_ledger.delete_doc_backup(
+                        repo_root, str(removed_rec["backup_filename"]), ledger_dir=ledger_dir,
+                    )
+                except (OSError, repo_ledger.LedgerError):
+                    pass
+
+

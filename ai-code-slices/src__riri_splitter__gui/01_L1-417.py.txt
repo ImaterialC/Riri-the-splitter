@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Riri Splitter v4 desktop dashboard: Local Split and GitHub CI Mirror."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+
+from .dnd import WindowsFileDropTarget, single_drop_path, source_kind
+from .extensions import SUPPORTED_EXTENSIONS
+from .log import SessionLog
+from .paths import normalize_path_text, resolve_output_path
+from .profiles import (
+    PROFILE_COUNT,
+    extract_raw_repo_fields,
+    load_store,
+    make_default_preset,
+    save_store,
+)
+from .version import VERSION
+
+if TYPE_CHECKING:
+    from .repo_ci_workflow import CISettings, Repository, WorkflowPlan
+
+APP_DIR = Path(__file__).resolve().parent
+MAX_LOG_LINES = 10000
+DEFAULT_EXTENSIONS_TEXT = ",".join(sorted(SUPPORTED_EXTENSIONS))
+DEFAULT_ENCODINGS = (
+    "auto",
+    "utf-8",
+    "utf-8-sig",
+    "utf-16",
+    "utf-16-le",
+    "utf-16-be",
+    "cp1252",
+    "cp932",
+    "latin-1",
+)
+
+_CLEAN_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[CLEAN\] CleanPlan: (.+)$")
+_REPO_PLAN_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[REPO\] RepositoryPlan: (.+)$")
+_REPO_LEGACY_PROTOCOL_RE = re.compile(
+    r"^\[[^\]\r\n]+\] \[REPO\] "
+    r"(RepoDecision|RepositoryPlan|RepoHandoffPublished): (.+)$"
+)
+_OPEN_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[OPEN\] Open folder target: (.+)$")
+_CONFIRM_PROTOCOL_RE = re.compile(r"^\[[^\]\r\n]+\] \[CONFIRM\] Existing Riri output: (.+)$")
+
+DOC_BANNER_MAX_READ_BYTES = 256 * 1024
+_DOC_BANNER_TARGETS = ("README.md", "AGENTS.md", "docs/ai/CONTEXT_ROUTER.md")
+
+
+def parse_open_protocol_line(line: str) -> Optional[str]:
+    """Return a target only from a complete timestamped OPEN protocol line."""
+    if not isinstance(line, str) or any(ch in line for ch in "\r\n\x00"):
+        return None
+    match = _OPEN_PROTOCOL_RE.fullmatch(line)
+    if match is None:
+        return None
+    target = match.group(1)
+    return target if target.strip() and not any(ch in target for ch in "\r\n\x00") else None
+
+
+def parse_confirm_protocol_line(line: str) -> Optional[dict[str, Any]]:
+    """Return a validated existing-output confirmation payload."""
+    if not isinstance(line, str) or any(ch in line for ch in "\r\n\x00"):
+        return None
+    match = _CONFIRM_PROTOCOL_RE.fullmatch(line)
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    paths = payload.get("paths")
+    sources = payload.get("sources", [])
+    if (
+        not isinstance(paths, list)
+        or any(
+            not isinstance(path, str) or not path.strip() or any(ch in path for ch in "\r\n\x00")
+            for path in paths
+        )
+    ):
+        return None
+    if not isinstance(sources, list) or any(
+        not isinstance(source, str) or any(ch in source for ch in "\r\n\x00")
+        for source in sources
+    ):
+        return None
+    return payload
+
+
+def parse_repository_plan_line(line: str) -> Optional[dict[str, Any]]:
+    """Decode only schema-validated read-only RepositoryPlan lines for CI Preview."""
+    if not isinstance(line, str):
+        return None
+    match = _REPO_PLAN_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("mode") != "repository_inventory_plan":
+        return None
+    for int_key in ("selected_file_count", "split_file_count", "projected_parts", "projected_output_bytes"):
+        if int_key in payload and (type(payload[int_key]) is not int or payload[int_key] < 0):
+            return None
+    if "inventory_complete" in payload and type(payload["inventory_complete"]) is not bool:
+        return None
+    for list_key in ("selected_files", "secret_warnings", "truncation_reasons", "confirmation_reasons"):
+        if list_key in payload and not isinstance(payload[list_key], list):
+            return None
+    return payload
+
+
+def parse_repo_protocol_line(line: str) -> Optional[tuple[str, dict[str, Any]]]:
+    """Pure read-only CLI protocol line decoder retained for compatibility tests.
+
+    RiriDashboard does not dispatch local Repository Mode writes or retry loops;
+    GUI CI Preview uses parse_repository_plan_line() exclusively.
+    """
+    if not isinstance(line, str):
+        return None
+    match = _REPO_LEGACY_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    kind, encoded = match.groups()
+    try:
+        payload = json.loads(encoded)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if kind == "RepositoryPlan":
+        return (kind, payload) if payload.get("mode") == "repository_inventory_plan" else None
+    schema_version = payload.get("schema_version")
+    if type(schema_version) is not int or schema_version not in {1, 2}:
+        return None
+    if kind == "RepoHandoffPublished":
+        if not all(isinstance(payload.get(f), str) and payload[f] for f in ("handoff_rel", "handoff_root")):
+            return None
+        return kind, payload
+    if schema_version != 1:
+        return None
+    reason = payload.get("reason")
+    retry_by_reason = {
+        "requires_untracked_opt_in": "--include-untracked",
+        "requires_confirmation": "--confirm-broad-run",
+        "orphans_pending_recovery": "--recover-orphans",
+        "collision_detected": "--on-collision=sibling",
+        "requires_doc_banner_confirmation": "--yes",
+        "modified_or_extra": None,
+    }
+    if not isinstance(reason, str) or reason not in retry_by_reason or payload.get("retry_flag") != retry_by_reason[reason]:
+        return None
+    return kind, payload
+
+
+def repo_exit3_route(decision: Optional[Mapping[str, Any]]) -> str:
+    """Pure read-only classifier retained for CLI exit-3 protocol tests."""
+    if (
+        not isinstance(decision, Mapping)
+        or type(decision.get("schema_version")) is not int
+        or decision.get("schema_version") != 1
+    ):
+        return "fallback"
+    reason = decision.get("reason")
+    if isinstance(reason, str) and reason in {
+        "requires_untracked_opt_in",
+        "requires_confirmation",
+        "orphans_pending_recovery",
+        "collision_detected",
+        "requires_doc_banner_confirmation",
+        "modified_or_extra",
+    }:
+        return reason
+    return "fallback"
+
+
+def parse_clean_protocol_line(line: str) -> Optional[dict[str, Any]]:
+    """Parse a timestamped CleanPlan only when its complete schema is valid."""
+    if not isinstance(line, str):
+        return None
+    match = _CLEAN_PROTOCOL_RE.fullmatch(line.rstrip("\r\n"))
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        return None
+    if payload.get("mode") not in {"normal", "repository_handoff"}:
+        return None
+    if payload.get("status") not in {
+        "ready", "nothing_to_clean", "modified_or_extra", "unowned_or_corrupt", "unsafe",
+    }:
+        return None
+    if payload.get("delete_mode") not in {"recycle_bin", "permanent"}:
+        return None
+    if not isinstance(payload.get("target_root"), str) or not payload["target_root"]:
+        return None
+    if type(payload.get("will_remove_subfolder")) is not bool:
+        return None
+    targets = payload.get("targets")
+    preserved = payload.get("preserved")
+    if not isinstance(targets, list) or any(
+        not isinstance(item, str) or not item or "\r" in item or "\n" in item
+        for item in targets
+    ):
+        return None
+    if not isinstance(preserved, list):
+        return None
+    for item in preserved:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("path"), str)
+            or not item["path"]
+            or not isinstance(item.get("reason"), str)
+            or not item["reason"]
+        ):
+            return None
+    if "restore_in_place" in payload:
+        restore_in_place = payload.get("restore_in_place")
+        if not isinstance(restore_in_place, list):
+            return None
+        for item in restore_in_place:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("path"), str)
+                or not item["path"]
+                or "\r" in item["path"]
+                or "\n" in item["path"]
+                or not isinstance(item.get("reason"), str)
+                or not item["reason"]
+            ):
+                return None
+    if not isinstance(payload.get("message"), str):
+        return None
+    return payload
+
+
+def build_clean_engine_args(
+    output_root: str | os.PathLike[str],
+    *,
+    recycle_bin: bool,
+    dry_run: bool = False,
+    yes: bool = False,
+    output_base: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Build an explicit clean command without depending on Tk."""
+    root_text = normalize_path_text(os.fspath(output_root))
+    if not root_text or not root_text.strip():
+        raise ValueError("Clean requires an output root.")
+    args = ["clean", root_text]
+    args.append("--recycle-bin" if recycle_bin else "--permanent-delete")
+    if output_base is not None:
+        base_text = normalize_path_text(os.fspath(output_base))
+        if not base_text or not base_text.strip():
+            raise ValueError("Output base must not be empty.")
+        args.extend(["--output-base", base_text])
+    if dry_run:
+        args.append("--dry-run")
+    if yes:
+        args.append("--yes")
+    return args
+
+
+def _canonical_path_str(path: str | os.PathLike[str]) -> str:
+    """Normalize a path lexically/canonically without calling Path.resolve()."""
+    return os.path.realpath(os.path.abspath(os.fspath(path)))
+
+
+def _workflow_baseline_hash(raw: Optional[bytes]) -> str:
+    """Return an immutable fingerprint for workflow file baseline bytes."""
+    if raw is None:
+        return "ABSENT"
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class _CIOperationIdentity:
+    """Immutable binding for CI plan, review, apply, and clean lifecycles."""
+
+    operation_id: int
+    workspace: str
+    repo_generation: int
+    canonical_root: str
+    settings_fingerprint: str
+    workflow_baseline_hash: str
+
+
+def format_clean_confirmation_text(plan: Mapping[str, Any]) -> str:
+    """Format a complete, untruncated preview of exact targets and preserved items."""
+    mode = (
+        "Move to Recycle Bin"
+        if plan.get("delete_mode") == "recycle_bin"
+        else "Permanently delete"
+    )
+    targets = plan.get("targets", [])
+    restore_in_place = plan.get("restore_in_place", [])
+    preserved = plan.get("preserved", [])
+    targets = targets if isinstance(targets, list) else []
+    restore_in_place = restore_in_place if isinstance(restore_in_place, list) else []
+    preserved = preserved if isinstance(preserved, list) else []
+    lines = [
+        f"Action: {mode}",
+        f"Target root: {plan.get('target_root', '(unknown)')}",
+        "",
+        "Exact cleanup targets:",
+    ]
+    if not targets:
+        lines.append("(none)")
+    else:
+        lines.extend(f"  - {item}" for item in targets)
+    if restore_in_place:
+        lines.extend(["", "Restore (strip Riri banner in-place):"])
+        for item in restore_in_place:
+            if isinstance(item, Mapping):
+                lines.append(
+                    f"  - {item.get('path', '(unknown)')}: {item.get('reason', 'Strip Riri banner in-place')}"
+                )
+    lines.extend([
+        "",
+        "Will remove container folder itself: "
+        + ("Yes (complete folder is Riri-owned)" if plan.get("will_remove_subfolder") is True else "No"),
+        "",
+        "Preserved items:",
+    ])
+    if not preserved:
+        lines.append("(none)")
+    else:
+        for item in preserved:
+            if isinstance(item, Mapping):
+                lines.append(f"  {item.get('path', '(unknown)')}: {item.get('reason', 'preserved')}")
+    lines.extend(["", str(plan.get("message", ""))])
+    return "\n".join(lines)
+
+
+def check_repo_doc_banners(
+    repo_root: Path,
+    handoff_rel: str = "ai-code-slices",
+) -> dict[str, Any]:
+    """Strictly read-only check of existing repo docs for a 00_MAP.md link."""
+    import stat
+
+    checked: list[str] = []
+    linked: list[str] = []
+    missing: list[str] = []
+    root = Path(repo_root)
+    for rel in _DOC_BANNER_TARGETS:
+        candidate = root.joinpath(*rel.split("/"))
+        try:
+            cur = root
+            safe = True
+            info = None
+            for part in rel.split("/"):
+                cur = cur / part
+                info = os.lstat(cur)
+                if stat.S_ISLNK(info.st_mode):
+                    safe = False
+                    break
+                if os.name == "nt":
+                    rp_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                    if getattr(info, "st_file_attributes", 0) & rp_flag:
+                        safe = False
+                        break
+            if not safe or info is None or not stat.S_ISREG(info.st_mode):
+                continue
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(os.fspath(candidate), flags)
+            try:
+                raw = os.read(fd, DOC_BANNER_MAX_READ_BYTES)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        checked.append(rel)
+        text = raw.decode("utf-8", errors="replace")
+        if "00_MAP.md" in text:
+            linked.append(rel)
+        else:
+            missing.append(rel)
+
+    reminder: Optional[str] = None
+    if missing:
+        doc_list = ", ".join(missing)
+        reminder = f"Docs without {handoff_rel}/00_MAP.md link: {doc_list}."
+    return {
+        "checked": checked,
+        "linked": linked,
+        "missing": missing,
+        "reminder": reminder,
+    }
+
+

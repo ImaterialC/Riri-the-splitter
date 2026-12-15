@@ -1,0 +1,584 @@
+def cmd_split(args: argparse.Namespace) -> int:
+    repo_preflight = _repo_mode_preflight(args)
+    if repo_preflight is not None:
+        return repo_preflight
+    run_started = time.perf_counter()
+    wall_started = datetime.now()
+    results: list[dict[str, Any]] = []
+    part_summaries: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    output_artifacts: list[dict[str, Any]] = []
+    root_index_path: Path | None = None
+    purge_backups: list[tuple[Path, Path, dict[str, Any]]] = []
+    purge_rolled_back = False
+    requested_target = Path(args.target).expanduser().absolute()
+    if requested_target.is_symlink() or _is_junction(requested_target):
+        _emit("Split started", "SPLIT")
+        _emit(f"Refusing a symbolic link or junction source root: {requested_target}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
+    target = requested_target.resolve()
+    _emit("Split started", "SPLIT")
+    if not target.exists():
+        _emit(f"Target does not exist: {target}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
+    output_root = Path(args.output).expanduser().absolute() if args.output else target.parent
+    try:
+        _assert_no_reparse_points_in_path(output_root, "output root")
+    except RuntimeError as exc:
+        _emit(f"Refusing unsafe output path: {exc}", "ERROR")
+        _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}; no output was generated.", "RESULT")
+        return 2
+
+    def rollback_staged_purge() -> None:
+        nonlocal purge_rolled_back
+        if not purge_backups:
+            purge_rolled_back = True
+            return
+        identities = {
+            (str(record.get("source", "")), str(record.get("source_name", "")))
+            for _original, _backup, record in purge_backups
+        }
+        source_identities: dict[str, tuple[str, str]] = {}
+        for source_path in files:
+            relative_name = (
+                source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                if source_path.resolve().is_relative_to(input_root.resolve())
+                else source_path.name
+            )
+            source_identities[str(source_path)] = (relative_name, source_path.name)
+
+        # Remove only new output from this failed attempt and only after the
+        # published folder still passes ownership and source-identity checks.
+        for result in results:
+            if result.get("status") not in {"split", "cached"} or not result.get("output"):
+                continue
+            identity = source_identities.get(str(result.get("source", "")))
+            if identity not in identities:
+                continue
+            candidate = Path(str(result["output"]))
+            try:
+                candidate.resolve().relative_to(output_root.resolve())
+                _assert_no_reparse_points_in_path(candidate.parent, "rollback output parent")
+                if not _owned_part_dir(candidate) or _contains_reparse_point(candidate):
+                    raise RuntimeError("new output is no longer a safe tool-owned directory")
+                manifest = load_part_manifest(candidate)
+                if (
+                    manifest.get("source_relative_path") != identity[0]
+                    or manifest.get("source_name") != identity[1]
+                ):
+                    raise RuntimeError("new output manifest no longer matches the selected source")
+                changed, details = _owned_directory_has_manual_changes(candidate)
+                if changed:
+                    raise RuntimeError(
+                        "new output contains manual changes; preserved it and kept the prior backup: "
+                        + ", ".join(details[:5])
+                    )
+                _rmtree_writable(candidate)
+                _emit(f"Removed incomplete replacement output: {candidate}", "ROLLBACK")
+            except (OSError, RuntimeError, ValueError) as exc:
+                _emit(f"Could not safely remove incomplete output {candidate}: {exc}", "WARN")
+
+        restored_all = True
+        for original, backup, _record in reversed(purge_backups):
+            try:
+                if not backup.exists():
+                    raise FileNotFoundError(f"staged previous output is missing: {backup}")
+                if original.exists() or original.is_symlink() or _is_junction(original):
+                    raise FileExistsError(
+                        f"original output path is occupied; previous output preserved at {backup}"
+                    )
+                backup.rename(original)
+                _emit(f"Restored previous output: {original}", "ROLLBACK")
+            except (OSError, RuntimeError) as exc:
+                restored_all = False
+                _emit(f"Could not restore previous output {original}: {exc}", "ERROR")
+        purge_rolled_back = True
+        if restored_all:
+            purge_backups.clear()
+            _emit("Previous output restored; the failed replacement did not consume the old files.", "ROLLBACK")
+        else:
+            _emit(
+                "Some previous output remains in hidden .riri-purge-stage-* folders; "
+                "do not delete those folders until the preserved results are recovered.",
+                "WARN",
+            )
+
+    def commit_staged_purge() -> bool:
+        for original, backup, record in list(purge_backups):
+            if not backup.exists():
+                continue
+            if backup.is_symlink() or _is_junction(backup) or _contains_reparse_point(backup):
+                _emit(f"Refusing to purge staged output containing a reparse point: {backup}", "WARN")
+                continue
+            try:
+                _rmtree_writable(backup)
+                _emit(f"Purged previous output after successful replacement: {original}", "PURGE")
+                purge_backups.remove((original, backup, record))
+            except (OSError, RuntimeError) as exc:
+                _emit(f"Could not remove staged previous output; preserved at {backup}: {exc}", "WARN")
+        if not purge_backups:
+            _emit("Confirmed Purge completed after the replacement output was published.", "PURGE")
+            return True
+        return False
+
+    mode = "Extended AI context" if not args.compact_output else "Compact index"
+    strategy = "Exact parts" if args.target_parts is not None else "Maximum budgets"
+    _emit(
+        f"Configuration: {strategy}; output={mode}; budgets={args.max_lines:,} lines / "
+        f"{_format_size(args.max_bytes)} / ~{args.max_tokens:,} estimated tokens; "
+        f"neighbor context={args.context_lines} lines; source root={target}; output root={output_root}",
+        "CONFIG",
+    )
+    try:
+        if output_root.is_symlink() or _is_junction(output_root):
+            raise RuntimeError(f"Refusing a symbolic-link/junction output root: {output_root}")
+        _emit(f"Starting target scan: {target.name or target}", "SCAN")
+        scan_report: dict[str, Any] = {}
+        files, input_root = collect_targets(
+            target, output_root, args,
+            progress=lambda message: _emit(message, "SCAN"),
+            scan_report=scan_report,
+        )
+        if scan_report.get("errors"):
+            _emit(
+                f"Scan was incomplete: {len(scan_report['errors']):,} directory read error(s). "
+                "Review skipped paths before trusting the result.",
+                "WARN",
+            )
+            for error in scan_report["errors"][:20]:
+                _emit(error, "SCAN ERROR")
+        if not files:
+            _emit("No supported source/text files found; no output was generated.", "RESULT")
+            if scan_report.get("errors"):
+                _emit("Result status: PARTIAL SCAN; one or more directories could not be inspected.", "RESULT")
+            _emit(f"Run ended after {_format_elapsed(time.perf_counter() - run_started)}.", "RESULT")
+            return 1 if scan_report.get("errors") else 0
+        args.group_parts = target.is_dir() and len(files) > 1 and not args.no_subpart
+        stem_groups: dict[tuple[Path, str], list[Path]] = {}
+        for source_path in files:
+            normalized_name = _source_part_dir_name(source_path).casefold()
+            stem_groups.setdefault((source_path.parent.resolve(), normalized_name), []).append(source_path.resolve())
+        args.duplicate_part_sources = {
+            source_path for group in stem_groups.values() if len(group) > 1 for source_path in group
+        }
+
+        all_existing_outputs_by_source = {
+            source_path: _matching_owned_part_dirs(
+                output_root,
+                source_path,
+                input_root,
+                group_parts=bool(args.group_parts),
+            )
+            for source_path in files
+        }
+        existing_outputs_by_source = {
+            source_path: [
+                part_dir for part_dir in matches
+                if _is_standard_part_dir_name(
+                    part_dir,
+                    source_path,
+                    disambiguate=source_path.resolve() in args.duplicate_part_sources,
+                )
+            ]
+            for source_path, matches in all_existing_outputs_by_source.items()
+        }
+        existing_records = [
+            {
+                "source": (
+                    source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                    if source_path.resolve().is_relative_to(input_root.resolve())
+                    else source_path.name
+                ),
+                "source_name": source_path.name,
+                "path": str(part_dir),
+            }
+            for source_path, matches in existing_outputs_by_source.items()
+            for part_dir in matches
+        ]
+        renamed_records = [
+            {
+                "source": (
+                    source_path.resolve().relative_to(input_root.resolve()).as_posix()
+                    if source_path.resolve().is_relative_to(input_root.resolve())
+                    else source_path.name
+                ),
+                "source_name": source_path.name,
+                "path": str(part_dir),
+            }
+            for source_path, matches in all_existing_outputs_by_source.items()
+            for part_dir in matches
+            if part_dir not in existing_outputs_by_source[source_path]
+        ]
+
+        if getattr(args, "check_integrity", False):
+            _emit("Checking existing split outputs against the selected monolith source.", "INTEGRITY")
+            integrity_ok = True
+            first_valid_output: Path | None = None
+            for source_path in files:
+                # Prefer an output that still occupies a Riri-generated name.
+                # If the user renamed the old folder and no active destination
+                # exists yet, retain manifest-based discovery for integrity.
+                matches = (
+                    existing_outputs_by_source.get(source_path, [])
+                    or all_existing_outputs_by_source.get(source_path, [])
+                )
+                if not matches:
+                    _emit(f"No existing split output found for {source_path.name}.", "INTEGRITY FAIL")
+                    integrity_ok = False
+                    continue
+                if len(matches) != 1:
+                    _emit(
+                        f"Ambiguous: {len(matches)} output folders match {source_path.name}; "
+                        "purge or clean duplicates before checking one result.",
+                        "INTEGRITY FAIL",
+                    )
+                    integrity_ok = False
+                    continue
+                part_dir = matches[0]
+                if first_valid_output is None:
+                    first_valid_output = part_dir
+                valid, detail = _check_part_directory_matches_source(part_dir, source_path)
+                _emit(f"{'PASS' if valid else 'FAIL'}: {source_path.name} — {detail} | {part_dir}", "INTEGRITY")
+                integrity_ok = integrity_ok and valid
+            if integrity_ok:
+                open_target = output_root if target.is_dir() and len(files) > 1 else first_valid_output
+                if open_target is not None:
+                    _emit(f"Open folder target: {open_target}", "OPEN")
+                _emit("Every existing split reconstructs byte-for-byte to the selected monolith source.", "RESULT")
+                return 0
+            _emit("Integrity check failed. Existing output was not modified.", "RESULT")
+            return 1
+
+        for record in renamed_records:
+            _emit(
+                "Preserved renamed Riri output; it will not be reused as the new destination: "
+                f"{record['path']}",
+                "PRESERVED",
+            )
+
+        if getattr(args, "confirm_existing", False) and existing_records and not args.dry_run:
+            _emit(
+                "Existing Riri output: " + json.dumps(
+                    {"paths": [item["path"] for item in existing_records],
+                     "sources": [item["source"] for item in existing_records]},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ),
+                "CONFIRM",
+            )
+            _emit("No output was changed; waiting for the user's Purge / Cancel / Check Integrity choice.", "RESULT")
+            return 3
+
+        if getattr(args, "purge_existing", False) and existing_records:
+            purge_records = list(existing_records)
+            # Validate every target before moving any of them. Same-parent renames
+            # make the destructive choice reversible and keep backups on one volume.
+            for record in purge_records:
+                part_dir = Path(record["path"])
+                _assert_no_output_reparse_points(output_root, part_dir.parent)
+                if not _owned_part_dir(part_dir):
+                    raise RuntimeError(f"Refusing to purge an unowned or invalid output folder: {part_dir}")
+                if _contains_reparse_point(part_dir):
+                    raise RuntimeError(f"Refusing to purge an output folder containing a symbolic link or junction: {part_dir}")
+                manifest = load_part_manifest(part_dir)
+                if (
+                    manifest.get("source_relative_path") != record["source"]
+                    or manifest.get("source_name") != record["source_name"]
+                ):
+                    raise RuntimeError(f"Output identity changed before purge; refusing to stage: {part_dir}")
+                backup_path = part_dir.with_name(f".riri-purge-stage-{uuid.uuid4().hex}")
+                if backup_path.exists() or backup_path.is_symlink() or _is_junction(backup_path):
+                    raise RuntimeError(f"Refusing to reuse an existing purge staging path: {backup_path}")
+                part_dir.rename(backup_path)
+                purge_backups.append((part_dir, backup_path, record))
+                _emit(
+                    f"Temporarily staged previous output for reversible Purge: {part_dir} -> {backup_path}",
+                    "PURGE STAGE",
+                )
+        elif getattr(args, "purge_existing", False):
+            _emit("No existing manifest-matched Riri output folders were found to purge.", "PURGE")
+
+
+        # Preflight every destination before creating the output marker or writing
+        # any source. This is a final guard against sanitization/hash collisions,
+        # including collisions on case-insensitive Windows filesystems.
+        planned_destinations: dict[str, Path] = {}
+        for source_path in files:
+            destination = _source_part_dir(
+                output_root,
+                source_path,
+                input_root,
+                group_parts=bool(args.group_parts),
+                duplicate_part_sources=args.duplicate_part_sources,
+            )
+            destination_key = os.path.normcase(os.path.abspath(str(destination)))
+            previous_source = planned_destinations.get(destination_key)
+            if previous_source is not None:
+                try:
+                    previous_label = previous_source.relative_to(input_root).as_posix()
+                    current_label = source_path.relative_to(input_root).as_posix()
+                except ValueError:
+                    previous_label, current_label = previous_source.name, source_path.name
+                raise RuntimeError(
+                    "Output directory collision detected before writing: "
+                    f"{previous_label} and {current_label} both map to {destination.name}. "
+                    "No source output was written."
+                )
+            planned_destinations[destination_key] = source_path
+
+        def source_display(path: Path) -> str:
+            try:
+                relative = path.relative_to(input_root)
+            except ValueError:
+                return path.name
+            return relative.as_posix()
+
+        def output_display(path: Path | str) -> str:
+            candidate = Path(path)
+            try:
+                return candidate.relative_to(output_root).as_posix()
+            except ValueError:
+                return candidate.name
+
+        _emit(f"Scan complete: {len(files):,} candidate file(s).", "SCAN")
+        _emit(f"Sources ({len(files):,}):", "SOURCES")
+        for path in files:
+            _emit(source_display(path), "SOURCE")
+        if args.dry_run:
+            _emit(f"Dry run complete in {_format_elapsed(time.perf_counter() - run_started)}; no files were written.", "RESULT")
+            return 0
+        marker_path = output_root / ROOT_MARKER
+        marker_existed = marker_path.is_file()
+        _ensure_output_root(output_root)
+        if marker_path.is_file():
+            _emit(f"Output ownership marker {'reused' if marker_existed else 'created'}: {ROOT_MARKER}", "OUTPUT")
+        gitignore_path = output_root / ".gitignore"
+        gitignore_existed = gitignore_path.exists()
+        if args.create_gitignore:
+            _write_optional_gitignore(output_root)
+        for file_number, path in enumerate(files, 1):
+            file_started = time.perf_counter()
+            relative_source = source_display(path)
+            _emit(f"File {file_number:,}/{len(files):,} — {relative_source}", "FILE")
+            try:
+                result = split_one(
+                    path, output_root, input_root, args,
+                    progress=lambda message: _emit(message, "PROGRESS"),
+                )
+            except Exception as exc:
+                result = {"status": "error", "source": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+            result.setdefault("elapsed_seconds", time.perf_counter() - file_started)
+            results.append(result)
+            status = str(result.get("status", "unknown")).upper()
+            output_value = result.get("output")
+            if output_value:
+                message = output_display(output_value)
+            else:
+                message = str(result.get("reason", ""))
+                message = message.replace(str(path), relative_source).replace(str(output_root), "<output>")
+            _emit(f"{status}: {relative_source} — {message} ({_format_elapsed(result['elapsed_seconds'])})", status)
+            if status in {"SPLIT", "CACHED"}:
+                _emit(
+                    f"Source load: {int(result.get('lines', 0)):,} lines | "
+                    f"{_format_size(int(result.get('bytes', 0)))} | "
+                    f"~{int(result.get('estimated_tokens', 0)):,} heuristic tokens.",
+                    "DETAIL",
+                )
+                trigger_rules = result.get("trigger_rules", [])
+                if trigger_rules:
+                    _emit("Threshold trigger(s): " + " ; ".join(trigger_rules), "RULE")
+                minimums = result.get("budget_minimums", {})
+                if minimums:
+                    drivers = ", ".join(result.get("budget_drivers", [])) or "—"
+                    line_text = (
+                        f"Lines {minimums.get('lines_strict', 1)} strict"
+                        if args.target_parts is not None else
+                        f"Lines {minimums.get('lines_strict', 1)} strict / "
+                        f"{minimums.get('lines_structural', 1)} with structural allowance"
+                    )
+                    _emit(
+                        f"Budget lower bounds: {line_text} | "
+                        f"Size {minimums.get('size', 1)} | Tokens {minimums.get('tokens', 1)}. "
+                        f"Main driver: {drivers}; actual parts: {int(result.get('parts', 0)):,}.",
+                        "DETAIL",
+                    )
+            for warning in result.get("warnings", []):
+                _emit(str(warning), "WARN")
+
+        if purge_backups:
+            failed_replacements = [
+                item for item in results
+                if item.get("status") not in {"split", "cached", "kept"}
+            ]
+            if scan_report.get("errors") or failed_replacements:
+                reasons = ", ".join(
+                    f"{Path(str(item.get('source', '?'))).name}: {item.get('status', 'unknown')}"
+                    for item in failed_replacements[:8]
+                )
+                _emit(
+                    "Replacement Split did not complete for every source"
+                    + (f" ({reasons})" if reasons else "")
+                    + "; restoring the previous output instead of completing Purge.",
+                    "ROLLBACK",
+                )
+                rollback_staged_purge()
+            else:
+                _emit(
+                    "All replacement source folders were published; old results remain staged "
+                    "until run finalization completes.",
+                    "PURGE STAGE",
+                )
+
+        # Do not remove the previous project index before a purge replacement
+        # succeeds; rollback must leave the old navigation chain available.
+        if target.is_dir() and len(files) <= 1 and not purge_rolled_back:
+            obsolete_index = _remove_verified_project_index(output_root)
+            if obsolete_index:
+                _emit(obsolete_index, "OUTPUT")
+
+        if target.is_dir() and len(files) > 1 and not purge_rolled_back:
+            root_index_path = _write_root_index(output_root, results, project_name=target.name)
+            _emit(f"Project navigation index: {output_display(root_index_path)}", "OUTPUT")
+        # Tell the GUI exactly where the first navigation index lives.
+        successful_outputs = [
+            Path(item["output"]) for item in results
+            if item.get("status") in {"split", "cached"} and item.get("output")
+        ]
+        open_target = output_root
+        if not (target.is_dir() and len(files) > 1) and len(successful_outputs) == 1:
+            open_target = successful_outputs[0]
+        _emit(f"Open folder target: {open_target}", "OPEN")
+        for result in results:
+            if result.get("status") not in {"split", "cached"} or not result.get("output"):
+                continue
+            part_dir = Path(result["output"])
+            try:
+                summary = _summarize_part_directory(part_dir)
+                result["artifact_summary"] = summary
+                part_summaries.append((result, summary))
+                output_artifacts.extend(summary["artifacts"])
+            except (OSError, RuntimeError, ValueError) as exc:
+                _emit(f"Could not inventory output {output_display(part_dir)}: {exc}", "WARN")
+        if marker_path.is_file():
+            output_artifacts.append(_inventory_entry(marker_path, "machine-only ownership marker"))
+        if root_index_path and root_index_path.is_file():
+            try:
+                root_index_tokens = rough_tokens(_read_text_limited(root_index_path))
+            except (OSError, UnicodeError, RuntimeError):
+                root_index_tokens = 0
+            output_artifacts.append(_inventory_entry(root_index_path, "project navigation index", root_index_tokens))
+        if args.create_gitignore and not gitignore_existed and gitignore_path.is_file():
+            output_artifacts.append(_inventory_entry(gitignore_path, "optional Git ignore rules"))
+        output_bytes = sum(int(item.get("bytes", 0)) for item in output_artifacts)
+        machine_bytes = sum(int(item.get("bytes", 0)) for item in output_artifacts if "machine-only" in str(item.get("kind", "")))
+        known_source_bytes = sum(int(result.get("bytes", 0)) for result in results if result.get("bytes") is not None)
+        known_source_tokens = sum(int(result.get("estimated_tokens", 0)) for result in results if result.get("estimated_tokens") is not None)
+        part_tokens_total = sum(summary["part_tokens"] for _result, summary in part_summaries)
+        markdown_tokens_total = sum(
+            int(item.get("tokens") or 0) for item in output_artifacts
+            if item.get("kind") in {"AI navigation index", "symbol catalog", "optional context sidecar", "optional AI guide", "project navigation index"}
+        )
+        counts = {status: sum(1 for item in results if item.get("status") == status) for status in sorted({str(item.get("status", "unknown")) for item in results})}
+        _emit("Output inventory:", "FILES")
+        for item in output_artifacts:
+            token_text = f"~{int(item['tokens']):,} heuristic tokens" if item.get("tokens") is not None else "machine-only / not for AI reading"
+            _emit(f"{output_display(item['path'])} | {_format_size(int(item['bytes']))} | {item['kind']} | {token_text}", "FILE OUT")
+        total_parts_written = sum(int(item.get("parts", 0)) for item in results)
+        total_source_lines = sum(int(item.get("lines", 0)) for item in results)
+        split_count = sum(1 for item in results if item.get("status") == "split")
+        cached_count = sum(1 for item in results if item.get("status") == "cached")
+        kept_count = sum(1 for item in results if item.get("status") == "kept")
+        skipped_count = sum(1 for item in results if item.get("status") == "skipped")
+        error_count = sum(1 for item in results if item.get("status") == "error")
+        _emit("Run summary:", "RESULT")
+        _emit(
+            f"Files: {len(results):,} processed | {split_count:,} split | {cached_count:,} cached | "
+            f"{kept_count:,} kept | {skipped_count:,} skipped | {error_count:,} errors.",
+            "RESULT",
+        )
+        _emit(f"Parts written/reused: {total_parts_written:,}", "RESULT")
+        _emit(
+            f"Source: {_format_size(known_source_bytes)} | {total_source_lines:,} lines | "
+            f"~{known_source_tokens:,} heuristic tokens.",
+            "RESULT",
+        )
+        _emit(
+            f"Generated output: {_format_size(output_bytes)} across {len(output_artifacts):,} inventoried files.",
+            "RESULT",
+        )
+        _emit(
+            f"AI-readable token estimate: source parts=~{part_tokens_total:,} + "
+            f"AI-facing Markdown=~{markdown_tokens_total:,}; "
+            f"all AI-readable output=~{part_tokens_total + markdown_tokens_total:,} tokens.",
+            "RESULT",
+        )
+        _emit(
+            f"Machine-only metadata: {_format_size(machine_bytes)}; excluded from routine AI reading.",
+            "RESULT",
+        )
+        root_tokens = 0
+        if root_index_path and root_index_path.is_file():
+            root_tokens = next((int(item.get("tokens") or 0) for item in output_artifacts if item.get("path") == str(root_index_path)), 0)
+        for result, summary in part_summaries:
+            route = _simulate_ai_symbol_route(summary, root_tokens)
+            source_label = source_display(Path(str(result.get("source", result.get("output", "source")))))
+            if route["route_basis"] == "symbol":
+                route_description = f"across {route['symbol_count']:,} indexed symbol lookup(s)"
+            elif route["route_basis"] == "part":
+                route_description = (
+                    f"part-based fallback across {route['part_fallback_count']:,} part(s); "
+                    "no indexed symbols were found"
+                )
+            else:
+                route_description = "index-only; no source parts were available"
+            _emit(
+                f"AI route for {source_label}: project INDEX ~{root_tokens:,} + source INDEX ~{summary['index_tokens']:,} + "
+                f"symbol catalog ~{summary.get('catalog_tokens', 0):,} + "
+                f"required code parts ~{route['route_min'] - root_tokens - summary['index_tokens'] - summary.get('catalog_tokens', 0):,}–"
+                f"{route['route_max'] - root_tokens - summary['index_tokens'] - summary.get('catalog_tokens', 0):,} heuristic tokens; average route ~{route['route_average']:,} "
+                f"heuristic tokens ({route_description}).",
+                "AI ROUTE",
+            )
+            if route["whole_source_tokens"]:
+                impact = abs(route["saving_percent"])
+                impact_label = "token reduction" if route["saving_percent"] >= 0 else "token overhead"
+                _emit(
+                    f"Compare unsplit source ~{route['whole_source_tokens']:,} heuristic tokens; "
+                    f"estimated {impact_label} {impact:.1f}% for one symbol lookup (before dependency reads).",
+                    "AI ROUTE",
+                )
+            if summary["context_tokens"]:
+                _emit(
+                    f"Optional context sidecar adds ~{route['optional_context_average']:,} tokens on average for a symbol lookup; "
+                    f"README_AI.md adds ~{route['readme_tokens']:,} tokens once. These are not included in the default route.",
+                    "AI ROUTE",
+                )
+        _emit("Navigation rule: read the project 0_INDEX first (when present), then the selected source 0_INDEX, then 3_SYMBOL_CATALOG.md for symbol lookup and only the linked P-part files. Do not open 1_MANIFEST.json or .riri-integrity.json for routine AI work.", "AI ROUTE")
+        elapsed = time.perf_counter() - run_started
+        _emit(f"Split run finished in {_format_elapsed(elapsed)}. Output root: {output_root}", "RESULT")
+        all_candidates_skipped = bool(results) and skipped_count == len(results)
+        if all_candidates_skipped:
+            _emit(
+                "No eligible source files were processed; all candidate files were skipped.",
+                "RESULT",
+            )
+        result_code = 1 if (
+            scan_report.get("errors")
+            or error_count
+            or all_candidates_skipped
+        ) else 0
+        if purge_backups and not purge_rolled_back:
+            if result_code == 0:
+                if not commit_staged_purge():
+                    result_code = 1
+            else:
+                rollback_staged_purge()
+        return result_code
+    except Exception as exc:
+        if purge_backups and not purge_rolled_back:
+            rollback_staged_purge()
+        _emit(f"{type(exc).__name__}: {exc}", "ERROR")
+        _emit(f"Run failed after {_format_elapsed(time.perf_counter() - run_started)}; check the preceding phase for the failure point.", "RESULT")
+        return 2
+

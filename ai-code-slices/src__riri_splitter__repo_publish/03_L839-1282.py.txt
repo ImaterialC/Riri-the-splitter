@@ -1,0 +1,444 @@
+def _provisional_marker(run_id: str) -> bytes:
+    return _canonical_json({
+        "output_kind": "repository_handoff",
+        "run_id": run_id,
+        "schema_version": 1,
+        "stage_in_progress": True,
+        "tool_id": "riri_splitter",
+    }, newline=True)
+
+
+def _finalize_stage(stage_dir: Path, run_id: str) -> HandoffInspection:
+    manifest_path = stage_dir / HANDOFF_MANIFEST_FILENAME
+    try:
+        digest, size = hash_source_raw(manifest_path)
+        if size > MAX_HANDOFF_MANIFEST_BYTES:
+            raise PublishSafetyError("Handoff manifest exceeds its 32 MiB limit.")
+        marker = {
+            "manifest_bytes": size,
+            "manifest_sha256": digest,
+            "output_kind": "repository_handoff",
+            "run_id": run_id,
+            "schema_version": 1,
+            "tool_id": "riri_splitter",
+        }
+        marker_path = stage_dir / HANDOFF_MARKER_FILENAME
+        temporary = stage_dir / f".{HANDOFF_MARKER_FILENAME}.{run_id}.tmp"
+        _write_new_file(temporary, _canonical_json(marker, newline=True))
+        os.replace(temporary, marker_path)
+        verified = _inspect_folder(stage_dir)
+        if verified.status != "owned_clean" or verified.run_id != run_id:
+            raise PublishSafetyError(f"Finalized stage failed integrity verification: {verified.status}: {verified.message}")
+        return verified
+    except PublishError:
+        raise
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not finalize the stage marker: {exc}") from exc
+
+
+def _revalidate_snapshots(snapshots: Sequence[HashSnapshot | StatSnapshot]) -> None:
+    for snapshot in snapshots:
+        path = Path(snapshot.canonical_path)
+        try:
+            _assert_no_reparse_points(path, require_exists=True)
+            info = os.lstat(path)
+            if _is_reparse(path, info) or not stat.S_ISREG(info.st_mode):
+                raise SourceDriftError(f"Selected source is no longer a regular non-reparse file: {path}")
+            if isinstance(snapshot, HashSnapshot):
+                digest, size = hash_source_raw(path)
+                if digest != snapshot.sha256 or size != snapshot.byte_size:
+                    raise SourceDriftError(f"Selected source content changed: {path}")
+            elif isinstance(snapshot, StatSnapshot):
+                actual = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+                expected = (snapshot.byte_size, snapshot.mtime_ns, snapshot.ctime_ns, snapshot.st_ino)
+                if actual != expected:
+                    raise SourceDriftError(f"Selected source metadata changed: {path}")
+            else:
+                raise TypeError("source_snapshots must contain HashSnapshot or StatSnapshot values.")
+        except SourceDriftError:
+            raise
+        except (OSError, PublishError, TypeError, ValueError) as exc:
+            raise SourceDriftError(f"Selected source disappeared or became unsafe: {path}") from exc
+
+
+def _unwind_created_parents(created: Sequence[Path]) -> None:
+    for path in reversed(tuple(created)):
+        try:
+            info = os.lstat(path)
+            if _is_reparse(path, info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            if any(path.iterdir()):
+                continue
+            os.rmdir(path)
+        except (FileNotFoundError, OSError):
+            continue
+
+
+def _ensure_nested_parents(root: Path, relative_parent: str) -> list[Path]:
+    """Create missing intermediate parents with bare mkdir and verify each one."""
+    created: list[Path] = []
+    root_device = os.lstat(root).st_dev
+    current = root
+    parts = [] if relative_parent in {"", "."} else relative_parent.split("/")
+    try:
+        for index, part in enumerate(parts):
+            prefix = "/".join(parts[:index + 1])
+            collision = find_case_insensitive_collision(root, prefix)
+            if collision is not None:
+                raise PublishSafetyError(f"Case-insensitive handoff parent collision: {collision}")
+            child = current / part
+            try:
+                info = os.lstat(child)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(child)
+                    created.append(child)
+                except FileExistsError:
+                    pass
+                info = os.lstat(child)
+            if _is_reparse(child, info) or not stat.S_ISDIR(info.st_mode) or info.st_dev != root_device:
+                raise PublishSafetyError(f"Handoff parent is not a same-volume non-reparse directory: {child}")
+            current = child
+        return created
+    except BaseException:
+        _unwind_created_parents(created)
+        raise
+
+
+def _is_exdev(exc: OSError) -> bool:
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
+def _retryable(exc: OSError, *, deletion: bool = False) -> bool:
+    if deletion:
+        return getattr(exc, "winerror", None) in _DELETE_TRANSIENT_WINERRORS or exc.errno in _DELETE_TRANSIENT_ERRNOS
+    return getattr(exc, "winerror", None) in _TRANSIENT_WINERRORS or exc.errno in _TRANSIENT_ERRNOS
+
+
+def _retry_operation(operation: Callable[[], Any], *, deletion: bool = False) -> Any:
+    delays = (0.04, 0.08, 0.16, 0.24)
+    started = time.monotonic()
+    for attempt in range(_MAX_RETRIES):
+        try:
+            return operation()
+        except OSError as exc:
+            if _is_exdev(exc):
+                raise PublishSafetyError("Cross-volume operation refused (EXDEV / WinError 17).") from exc
+            if not _retryable(exc, deletion=deletion) or attempt == _MAX_RETRIES - 1:
+                raise
+            delay = delays[attempt]
+            if time.monotonic() - started + delay > _RETRY_TOTAL_SECONDS:
+                raise
+            time.sleep(delay)
+    raise RuntimeError("Retry loop terminated unexpectedly.")
+
+
+def _remove_owned_tree(path: Path, *, verify_clean: bool) -> None:
+    """Remove a verified owned tree, clearing READONLY only on individual owned entries."""
+    if verify_clean:
+        before = _inspect_folder(path)
+        if before.status != "owned_clean":
+            raise PublishSafetyError(f"Refusing to delete a modified or unowned directory: {path}")
+
+    def delete_file(target: Path) -> None:
+        info = os.lstat(target)
+        if _is_reparse(target, info) or not stat.S_ISREG(info.st_mode):
+            raise PublishSafetyError(f"Refusing to delete a reparse or non-regular file: {target}")
+        if getattr(info, "st_nlink", 1) > 1:
+            raise PublishSafetyError(f"Refusing to delete a hardlinked file: {target}")
+        try:
+            os.unlink(target)
+        except OSError:
+            current = os.lstat(target)
+            if not _is_reparse(target, current) and stat.S_ISREG(current.st_mode):
+                if os.chmod in os.supports_follow_symlinks:
+                    os.chmod(target, stat.S_IMODE(current.st_mode) | stat.S_IWRITE, follow_symlinks=False)
+                else:
+                    os.chmod(target, stat.S_IMODE(current.st_mode) | stat.S_IWRITE)
+            os.unlink(target)
+
+    def delete_dir(target: Path) -> None:
+        info = os.lstat(target)
+        if _is_reparse(target, info) or not stat.S_ISDIR(info.st_mode):
+            raise PublishSafetyError(f"Refusing to delete a reparse or non-directory entry: {target}")
+        with os.scandir(target) as entries:
+            names = [entry.name for entry in entries]
+        # Remove the finalized marker last so an interrupted deletion cannot
+        # leave behind an unowned markerless handoff tree (X3).
+        names.sort(key=lambda name: (name == HANDOFF_MARKER_FILENAME, name))
+        for name in names:
+            child = target / name
+            child_info = os.lstat(child)
+            if _is_reparse(child, child_info):
+                raise PublishSafetyError(f"Refusing to recurse through a reparse point: {child}")
+            if stat.S_ISDIR(child_info.st_mode):
+                delete_dir(child)
+            elif stat.S_ISREG(child_info.st_mode):
+                delete_file(child)
+            else:
+                raise PublishSafetyError(f"Refusing to delete a special filesystem entry: {child}")
+        try:
+            os.rmdir(target)
+        except OSError:
+            current = os.lstat(target)
+            if not _is_reparse(target, current) and stat.S_ISDIR(current.st_mode):
+                if os.chmod in os.supports_follow_symlinks:
+                    os.chmod(target, stat.S_IMODE(current.st_mode) | stat.S_IWRITE, follow_symlinks=False)
+                else:
+                    os.chmod(target, stat.S_IMODE(current.st_mode) | stat.S_IWRITE)
+            os.rmdir(target)
+
+    def delete_once() -> None:
+        if verify_clean:
+            current = _inspect_folder(path)
+            if current.status != "owned_clean":
+                raise PublishSafetyError(f"Owned directory changed before deletion: {path}")
+        delete_dir(path)
+
+    try:
+        _retry_operation(delete_once, deletion=True)
+    except PublishError:
+        raise
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not reclaim owned directory {path}: {exc}") from exc
+
+
+
+def clear_readonly_for_owned_tree(folder: Path, *, verified_clean: bool = False) -> None:
+    """Clear READONLY only on entries in a completely manifest-verified tree."""
+    if not verified_clean:
+        inspection = _inspect_folder(folder)
+        if inspection.status != "owned_clean":
+            raise PublishSafetyError(
+                "Refusing to change attributes on a handoff that is not manifest-verified and clean.",
+                3 if inspection.status == "modified_or_extra" else 2,
+            )
+    if not verified_clean:
+        _assert_no_reparse_points(folder, require_exists=True)
+    if os.name != "nt":
+        return
+    def walk_error(error: OSError) -> None:
+        raise PublishSafetyError(f"Could not inspect verified handoff tree: {error}") from error
+
+    try:
+        root_info = os.lstat(folder)
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not inspect verified handoff root {folder}: {exc}") from exc
+    if _is_reparse(folder, root_info) or not stat.S_ISDIR(root_info.st_mode):
+        raise PublishSafetyError(f"Refusing READONLY pre-clear on an unsafe handoff root: {folder}")
+    for current, directories, filenames in os.walk(
+        folder, topdown=True, followlinks=False, onerror=walk_error
+    ):
+        parent = Path(current)
+        for name in [*directories, *filenames]:
+            item = parent / name
+            try:
+                info = os.lstat(item)
+            except OSError as exc:
+                raise PublishSafetyError(
+                    f"Could not inspect verified handoff entry {item}: {exc}"
+                ) from exc
+            if _is_reparse(item, info) or not (
+                stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+            ):
+                raise PublishSafetyError(
+                    f"Refusing READONLY pre-clear on an unsafe handoff entry: {item}"
+                )
+            if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_READONLY", 1):
+                try:
+                    os.chmod(item, stat.S_IREAD | stat.S_IWRITE)
+                except OSError as exc:
+                    raise PublishSafetyError(
+                        f"Could not clear READONLY on verified handoff entry {item}: {exc}"
+                    ) from exc
+
+
+def recycle_owned_tree_to_trash(folder: Path, *, verified_clean: bool = False) -> Path:
+    """Move one fully manifest-verified handoff directory to OS Trash."""
+    if not verified_clean:
+        before = _inspect_folder(folder)
+        if before.status != "owned_clean":
+            raise PublishSafetyError(
+                "Refusing to recycle a modified, extra, unowned, or corrupt handoff.",
+                3 if before.status == "modified_or_extra" else 2,
+            )
+    clear_readonly_for_owned_tree(folder, verified_clean=verified_clean)
+    from . import trash
+    try:
+        return trash.move_to_trash(folder, readonly_cleared=verified_clean)
+    except trash.TrashError as exc:
+        raise PublishSafetyError(
+            f"Recycle Bin unavailable; handoff was not permanently deleted: {exc}"
+        ) from exc
+
+
+def _make_scope(root: Path, destination: Path, original: Any = None) -> Any:
+    class _Scope:
+        repository_root = root
+        handoff_root = destination
+        scan_scope = getattr(original, "scan_scope", root)
+        is_git_repo = getattr(original, "is_git_repo", False)
+    return _Scope()
+
+
+def _orphan_names(root: Path) -> list[tuple[Path, str, str]]:
+    found: list[tuple[Path, str, str]] = []
+    try:
+        children = tuple(root.iterdir())
+    except OSError as exc:
+        raise PublishSafetyError("Cannot enumerate repository root for interrupted publications.") from exc
+    for child in children:
+        if child.name.startswith(_STAGE_PREFIX):
+            kind, suffix = "stage", child.name[len(_STAGE_PREFIX):]
+        elif child.name.startswith(_PREV_PREFIX):
+            kind, suffix = "prev", child.name[len(_PREV_PREFIX):]
+        else:
+            continue
+        found.append((child, kind, suffix if RUN_ID_RE.fullmatch(suffix) else ""))
+    return sorted(found, key=lambda item: (item[1], item[2], item[0].name))
+
+
+def _inspect_orphans_unlocked(scope: Any, root: Path, destination: Path) -> OrphanInspection:
+    live = inspect_handoff_destination(_make_scope(root, destination, scope))
+    if live.status not in {"absent", "owned_clean"}:
+        return OrphanInspection(live.status, (), live.status, live.message)
+    entries: list[OrphanEntry] = []
+    for path, kind, suffix in _orphan_names(root):
+        if not suffix:
+            entries.append(OrphanEntry(path, kind, "", None, "unsafe_or_unowned", "Orphan folder name has an invalid run_id."))
+            continue
+        try:
+            _assert_no_reparse_points(path, require_exists=True)
+            info = os.lstat(path)
+            if _is_reparse(path, info) or not stat.S_ISDIR(info.st_mode):
+                entries.append(OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", "Orphan is not a safe directory."))
+                continue
+            inspected = _inspect_folder(path, allow_provisional_stage=(kind == "stage"))
+            if kind == "stage":
+                allowed = {"owned_clean", "owned_partial_stage"}
+                valid = inspected.status in allowed and inspected.run_id == suffix
+            else:
+                valid = (
+                    inspected.status == "owned_clean"
+                    and isinstance(inspected.run_id, str)
+                    and RUN_ID_RE.fullmatch(inspected.run_id) is not None
+                )
+            if not valid:
+                if kind == "stage" and inspected.status not in {"owned_clean", "owned_partial_stage"}:
+                    try:
+                        reservation = repo_ledger.load_stage_reservation(root, path.name)
+                    except repo_ledger.LedgerError as exc:
+                        entries.append(OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", str(exc)))
+                        continue
+                    if (
+                        reservation is not None
+                        and reservation.get("repo_key") == repo_ledger.canonical_repo_key(root)
+                        and reservation.get("stage_dir_name") == path.name
+                        and reservation.get("run_id") == suffix
+                    ):
+                        entries.append(OrphanEntry(path, kind, suffix, suffix, "owned_partial_stage", "Externally reserved AI-Only stage."))
+                        continue
+                entries.append(
+                    OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", inspected.message or inspected.status)
+                )
+            else:
+                entries.append(OrphanEntry(path, kind, suffix, inspected.run_id, inspected.status, inspected.message))
+        except (OSError, PublishError) as exc:
+            entries.append(OrphanEntry(path, kind, suffix, None, "unsafe_or_unowned", str(exc)))
+    if any(item.status == "unsafe_or_unowned" for item in entries):
+        return OrphanInspection("unsafe_or_unowned", tuple(entries), live.status, "At least one orphan is unsafe or unowned.")
+    if not entries:
+        return OrphanInspection("clean", (), live.status)
+    return OrphanInspection("orphans_pending_recovery", tuple(entries), live.status)
+
+
+def inspect_orphaned_handoff_dirs(
+    scope: Any,
+    *,
+    lock_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+) -> OrphanInspection:
+    """Inspect direct-child orphan stage/prev directories while holding the lock."""
+    root, destination, _relative = _root_and_destination(scope)
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        return _inspect_orphans_unlocked(scope, root, destination)
+
+
+def reclaim_orphaned_handoff_dirs(
+    scope: Any,
+    *,
+    allow_restore: bool = True,
+    lock_dir: Optional[Path] = None,
+    lock_timeout: float = 5.0,
+) -> OrphanInspection:
+    """Apply the ordered recovery table. A stage is never promoted to live output."""
+    root, destination, handoff_rel = _root_and_destination(scope)
+    with _publish_lock(root, lock_dir=lock_dir, timeout=lock_timeout):
+        state = _inspect_orphans_unlocked(scope, root, destination)
+        if state.status == "clean":
+            return state
+        if state.status == "unsafe_or_unowned":
+            raise PublishSafetyError(state.message or "Unsafe or unowned orphan blocks recovery.")
+        if state.live_status == "modified_or_extra":
+            raise PublishSafetyError("The live handoff has user modifications; recovery is blocked.", 3)
+        if state.live_status not in {"absent", "owned_clean"}:
+            raise PublishSafetyError("The live handoff is not safely owned; recovery is blocked.")
+        previous = [entry for entry in state.entries if entry.kind == "prev"]
+        stages = [entry for entry in state.entries if entry.kind == "stage"]
+        if state.live_status == "absent" and len(previous) >= 2:
+            raise AmbiguousOrphansError()
+        if not allow_restore:
+            raise OrphansPendingRecovery()
+
+        if state.live_status == "absent" and previous:
+            prior = previous[0]
+            prior_before = _inspect_folder(prior.path)
+            if prior_before.status != "owned_clean" or prior_before.run_id != prior.content_run_id:
+                raise PublishSafetyError("Previous handoff changed before restoration; refusing to restore it.")
+            created: list[Path] = []
+            try:
+                parent_rel = Path(handoff_rel).parent.as_posix()
+                created = _ensure_nested_parents(root, "" if parent_rel == "." else parent_rel)
+                if os.path.lexists(destination):
+                    raise PublishSafetyError("Destination appeared during orphan restoration.")
+                _retry_operation(lambda: os.rename(prior.path, destination))
+                restored = inspect_handoff_destination(_make_scope(root, destination, scope))
+                if restored.status != "owned_clean" or restored.run_id != prior.content_run_id:
+                    raise PublishSafetyError("Restored previous handoff failed integrity verification.")
+            except BaseException:
+                if os.path.lexists(destination) and not os.path.lexists(prior.path):
+                    try:
+                        _retry_operation(lambda: os.rename(destination, prior.path))
+                    except OSError:
+                        pass
+                _unwind_created_parents(created)
+                raise
+            for stage in stages:
+                _remove_owned_tree(stage.path, verify_clean=(stage.status == "owned_clean"))
+            return OrphanInspection("recovered", tuple(state.entries), "owned_clean", "Restored previous handoff; removed interrupted stages.")
+
+        if state.live_status == "owned_clean":
+            live = inspect_handoff_destination(_make_scope(root, destination, scope))
+            if live.status != "owned_clean" or not live.run_id:
+                raise PublishSafetyError("The live handoff changed before orphan recovery.")
+            live_run_id = live.run_id
+            for prior in previous:
+                if prior.folder_run_id != live_run_id:
+                    raise AmbiguousOrphansError("A previous directory transaction suffix does not match the live handoff run_id.")
+                prior_again = _inspect_folder(prior.path)
+                if prior_again.status != "owned_clean" or prior_again.run_id != prior.content_run_id:
+                    raise PublishSafetyError("A previous handoff changed during orphan recovery.")
+            live_again = inspect_handoff_destination(_make_scope(root, destination, scope))
+            if live_again.status != "owned_clean" or live_again.run_id != live_run_id:
+                raise PublishSafetyError("The live handoff changed during orphan recovery.")
+            for prior in previous:
+                _remove_owned_tree(prior.path, verify_clean=True)
+            for stage in stages:
+                _remove_owned_tree(stage.path, verify_clean=(stage.status == "owned_clean"))
+            return OrphanInspection("recovered", tuple(state.entries), "owned_clean", "Reclaimed matching previous and interrupted stages.")
+
+        for stage in stages:
+            _remove_owned_tree(stage.path, verify_clean=(stage.status == "owned_clean"))
+        return OrphanInspection("recovered", tuple(state.entries), "absent", "Removed interrupted stages; no stage was rolled forward.")
+
+

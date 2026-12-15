@@ -1,0 +1,388 @@
+    def _build_ci_actions(self, bar: WrappingButtonBar) -> None:
+        self.ci_preview_btn = bar.add_button(
+            ttk.Button(bar, text="Preview Slices", command=self._ci_preview_slices)
+        )
+        self.ci_primary_btn = bar.add_button(
+            ttk.Button(bar, text="Install Workflow (.yml)", style="Primary.TButton", command=self._ci_primary_clicked)
+        )
+        self.ci_secondary_trigger_btn = bar.add_button(
+            ttk.Button(bar, text="Pause Auto-Sync", command=self._ci_secondary_trigger_clicked)
+        )
+        self.ci_uninstall_btn = bar.add_button(
+            ttk.Button(bar, text="Uninstall...", command=self._ci_uninstall)
+        )
+        self.ci_clean_legacy_btn = bar.add_button(
+            ttk.Button(bar, text="Clean Legacy Local Slices", command=self._ci_clean_legacy)
+        )
+        self.ci_cancel_button = bar.add_button(
+            ttk.Button(bar, text="Cancel", command=self._cancel_active_operation, state="disabled")
+        )
+        self._tip(self.ci_preview_btn, "Run read-only CI inventory preview (--dry-run) using CI settings only.")
+        self._tip(self.ci_primary_btn, "Preview diff and apply the reviewed workflow update locally.")
+        self._tip(self.ci_secondary_trigger_btn, "Pause or resume automatic triggers while keeping manual dispatch.")
+        self._tip(self.ci_uninstall_btn, "Verify remote mirror teardown first, then move caller workflow to Recycle Bin.")
+        self._tip(self.ci_clean_legacy_btn, "Verify ownership and move legacy local handoff directories to Recycle Bin.")
+
+    def _set_action_buttons_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for btn in getattr(self, "local_action_buttons", []):
+            if btn not in {self.open_generated_button, self.cancel_button}:
+                try:
+                    btn.configure(state=state)
+                except tk.TclError:
+                    pass
+
+    def _build_local_basics(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self.startup_placeholder.destroy()
+        self._build_profiles(self.local_workspace)
+        self._build_paths(self.local_workspace)
+        self._schedule_after(10, self._build_local_settings_and_preview)
+
+    def _build_local_settings_and_preview(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self._build_local_settings(self.local_workspace)
+        self._build_local_preview_strip(self.local_workspace)
+        self._install_local_traces()
+        self.local_scroll.bind_wheel_scope()
+
+        self.store = load_store(preserve_legacy_repo=True)
+        self.profile_store_writable = self.store.get("_store_writable", True) is True
+        self.profile_store_error = str(self.store.get("_store_error", ""))
+        self.profiles = self.store["profiles"]
+        self._slot_raw_repo = [extract_raw_repo_fields(slot) for slot in self.profiles]
+        self.active_profile = self.store["active_profile"]
+        self.profile_ready = True
+        self._load_profile(self.active_profile)
+        self._schedule_after(10, self._build_ci_and_finish_startup)
+
+    def _build_ci_and_finish_startup(self) -> None:
+        if not self._startup_root_exists():
+            return
+        self._build_ci_workspace(self.ci_workspace)
+        self.ci_scroll.bind_wheel_scope()
+        self._set_action_buttons_enabled(True)
+        self._apply_widget_states()
+        self._apply_responsive_window_geometry(initial=True)
+        if not self.profile_store_writable:
+            self.status.set("Profile store protected; changes will not be saved.")
+            self.local_notice.set("warning", self.profile_store_error)
+            self._log(f"[WARN] {self.profile_store_error}")
+        else:
+            self.status.set("Ready. Choose a project profile or switch to GitHub CI Mirror.")
+        if self.startup_started is not None:
+            elapsed = max(0.0, time.perf_counter() - self.startup_started)
+            self._log(f"[STARTUP] Workspace ready {elapsed:.2f}s after bootstrap entry; the initial window was shown first.")
+        self._drop_after_id = self._schedule_after(250, self._initialize_drop_target)
+        if self.startup_paths:
+            self._schedule_after(250, self._handle_drop, self.startup_paths)
+        self._drain_after_id = self._schedule_after(100, self._drain_messages)
+        self.startup_complete = True
+
+    def _apply_responsive_window_geometry(self, *, initial: bool = False) -> None:
+        """Apply DPI-aware initial geometry and idempotent minsize floor clamped to work area."""
+        try:
+            if initial:
+                from .bootstrap import apply_windows_tk_scaling, windows_dpi_and_work_area
+
+                self._ui_scale = apply_windows_tk_scaling(self.root)
+                _, self._work_area = windows_dpi_and_work_area(self.root)
+            scale = self._ui_scale
+            work_area = self._work_area
+            self.root.update_idletasks()
+            req_w = max(1, int(self.root.winfo_reqwidth()))
+            req_h = max(1, int(self.root.winfo_reqheight()))
+            min_w = max(req_w, int(round(780 * scale)))
+            min_h = max(req_h, int(round(540 * scale)))
+            init_w = max(min_w, int(round(920 * scale)))
+            init_h = max(min_h, int(round(680 * scale)))
+            if work_area is not None:
+                max_w = max(320, work_area[0] - 40)
+                max_h = max(280, work_area[1] - 40)
+                min_w = min(min_w, max_w)
+                min_h = min(min_h, max_h)
+                init_w = min(init_w, max_w)
+                init_h = min(init_h, max_h)
+            floor = (min_w, min_h)
+            if floor != self._last_minsize:
+                self._last_minsize = floor
+                self.root.minsize(min_w, min_h)
+            if initial:
+                self.root.geometry(f"{init_w}x{init_h}")
+                self.root.update_idletasks()
+                for attr in (
+                    "local_actions_bar",
+                    "ci_actions_bar",
+                    "profile_preset_bar",
+                    "ci_settings_bar",
+                    "ci_util_bar",
+                    "ci_secret_bar",
+                ):
+                    bar = getattr(self, attr, None)
+                    if bar is not None:
+                        bar.relayout()
+        except Exception:
+            pass
+
+    def _initialize_drop_target(self) -> None:
+        try:
+            if not self._startup_root_exists():
+                return
+            self.drop_target = WindowsFileDropTarget(self.root, self._handle_drop)
+            if sys.platform == "win32" and not self.drop_target.enabled:
+                self._log(f"[WARN] Explorer drag-and-drop could not be enabled: {self.drop_target.error}")
+        except tk.TclError:
+            return
+
+    def _build_profiles(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Projects", padding=5)
+        box.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        box.columnconfigure(0, weight=1)
+
+        preset_row = WrappingButtonBar(box)
+        preset_row.grid(row=0, column=0, sticky="ew")
+        self.profile_preset_bar = preset_row
+        for index in range(PROFILE_COUNT):
+            button = ttk.Button(
+                preset_row,
+                text=f"{index + 1} · Project {index + 1}",
+                command=lambda slot=index: self._switch_profile(slot),
+                style="Profile.TButton",
+            )
+            preset_row.add_button(button)
+            self.profile_buttons.append(button)
+            self._tip(button, f"Switch to Project Profile {index + 1}.")
+        preset_row.relayout()
+
+        name_row = ttk.Frame(box)
+        name_row.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        ttk.Label(name_row, text="Profile name").pack(side="left", padx=(0, 6))
+        self.profile_name_entry = ttk.Entry(name_row, textvariable=self.profile_name, width=22)
+        self.profile_name_entry.pack(side="left")
+        self.profile_save_button = ttk.Button(
+            name_row, text="Save", command=self._save_profile, style="Primary.TButton",
+        )
+        self.profile_save_button.pack(side="left", padx=(6, 0))
+        self._tip(self.profile_save_button, "Save current Local Split settings to the active profile slot.")
+
+        self.default_preset_button = ttk.Button(
+            name_row,
+            text="Reset to Defaults",
+            command=self._apply_default_preset,
+            style="TButton",
+        )
+        self.default_preset_button.pack(side="right")
+        self._tip(
+            self.default_preset_button,
+            "Apply Riri's built-in defaults for this session without modifying saved profiles until you click Save.",
+        )
+
+    def _build_paths(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Source & Output", padding=5)
+        box.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        box.columnconfigure(1, weight=1)
+
+        src_head = ttk.Frame(box)
+        src_head.grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Label(src_head, text="Source").pack(side="left")
+        self.source_lamp = tk.Canvas(src_head, width=12, height=12, highlightthickness=0, bd=0)
+        self.source_lamp.pack(side="left", padx=(6, 3))
+        self.source_lamp_dot = self.source_lamp.create_oval(2, 2, 10, 10, fill="#8A8F98", outline="")
+        self.source_mode = tk.StringVar(value="NO SOURCE")
+        ttk.Label(src_head, textvariable=self.source_mode, font=("Segoe UI", 8, "bold")).pack(side="left")
+
+        self.source_entry = ttk.Entry(box, textvariable=self.source)
+        self.source_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        self.source_entry.bind("<FocusOut>", lambda _e: self._normalize_path_field(self.source))
+        self.source_browse_button = ttk.Button(box, text="File...", command=self._browse_file)
+        self.source_browse_button.grid(row=0, column=2, padx=(6, 0), pady=2)
+        self.source_folder_browse_button = ttk.Button(box, text="Folder...", command=self._browse_folder)
+        self.source_folder_browse_button.grid(row=0, column=3, padx=(4, 0), pady=2)
+
+        folder_row = ttk.Frame(box)
+        folder_row.grid(row=1, column=1, columnspan=3, sticky="ew", pady=2)
+        self.include_subfolders_check = ttk.Checkbutton(
+            folder_row, text="Subfolders", variable=self.include_subfolders,
+            command=self._source_options_changed,
+        )
+        self.include_subfolders_check.pack(side="left", padx=(0, 10))
+        self.filter_extensions_check = ttk.Checkbutton(
+            folder_row, text="Filter extensions", variable=self.filter_extensions,
+            command=self._source_options_changed,
+        )
+        self.filter_extensions_check.pack(side="left", padx=(0, 6))
+        ttk.Label(folder_row, textvariable=self.extensions_summary, foreground="#555555").pack(side="left", padx=(0, 6))
+        self.extensions_edit_button = ttk.Button(
+            folder_row, text="Edit...", command=self._edit_extensions,
+        )
+        self.extensions_edit_button.pack(side="left")
+
+        ttk.Label(box, text="Output").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.output_entry = ttk.Entry(box, textvariable=self.output)
+        self.output_entry.grid(row=2, column=1, sticky="ew", pady=2)
+        self.output_entry.bind("<FocusOut>", lambda _e: self._normalize_path_field(self.output))
+        self.output_browse = ttk.Button(box, text="Browse...", command=self._browse_output)
+        self.output_browse.grid(row=2, column=2, padx=(6, 0), pady=2)
+        self.output_open_button = ttk.Button(box, text="Open", command=self._open_output_folder)
+        self.output_open_button.grid(row=2, column=3, padx=(4, 0), pady=2)
+
+        sub_row = ttk.Frame(box)
+        sub_row.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(2, 0))
+        self.output_subfolder_check = ttk.Checkbutton(
+            sub_row, text="Use subfolder", variable=self.output_subfolder_enabled,
+            command=self._apply_widget_states,
+        )
+        self.output_subfolder_check.pack(side="left", padx=(0, 6))
+        self.output_subfolder_entry = ttk.Entry(sub_row, textvariable=self.output_subfolder, width=16)
+        self.output_subfolder_entry.pack(side="left")
+
+        self.git_hint_notice = InlineNotice(parent, dismissible=False)
+        self.git_hint_notice.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+        self.local_notice = InlineNotice(parent, dismissible=True)
+        self.local_notice.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+
+    def _build_local_settings(self, parent: ttk.Frame) -> None:
+        grid = ttk.Frame(parent)
+        grid.grid(row=4, column=0, sticky="ew", pady=(0, 5))
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        budgets = ttk.LabelFrame(grid, text="Budgets", padding=5)
+        budgets.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        budgets.columnconfigure(1, weight=1)
+
+        strat_row = ttk.Frame(budgets)
+        strat_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Radiobutton(
+            strat_row, text="Maximum budgets", variable=self.strategy,
+            value="max_budget", command=self._update_strategy,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(
+            strat_row, text="Exact parts", variable=self.strategy,
+            value="exact_parts", command=self._update_strategy,
+        ).pack(side="left", padx=(0, 6))
+        self.parts_label = ttk.Label(strat_row, text="Parts:")
+        self.parts_label.pack(side="left", padx=(0, 4))
+        self.parts_entry = ttk.Entry(strat_row, textvariable=self.target_parts, width=5)
+        self.parts_entry.pack(side="left")
+
+        budget_fields = (
+            ("Max lines / part", self.max_lines, "Normal physical-line target per part (+10% structural allowance in Maximum budgets mode)."),
+            ("Max size / part (KiB)", self.max_bytes_kb, "Hard maximum encoded bytes per part in KiB (1 KiB = 1,024 bytes)."),
+            ("Max est. tokens", self.max_tokens, "Heuristic token ceiling per part."),
+            ("Split threshold (lines)", self.threshold_lines, "Minimum line count before splitting."),
+            ("Split threshold (KiB)", self.threshold_bytes_kb, "Minimum source file size in KiB before splitting."),
+            ("Context lines", self.context_lines, "Neighboring source lines in optional Extended AI context sidecars."),
+        )
+        for row_idx, (label, var, tip) in enumerate(budget_fields, start=1):
+            lbl = ttk.Label(budgets, text=label)
+            lbl.grid(row=row_idx, column=0, sticky="w", padx=(0, 8), pady=2)
+            ent = ttk.Entry(budgets, textvariable=var, width=10)
+            ent.grid(row=row_idx, column=1, sticky="w", pady=2)
+            self._tip(lbl, tip)
+            self._tip(ent, tip)
+
+        safety = ttk.LabelFrame(grid, text="Scan & Safety", padding=5)
+        safety.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        safety.columnconfigure(1, weight=1)
+
+        ttk.Label(safety, text="Encoding").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.encoding_combo = ttk.Combobox(
+            safety, textvariable=self.encoding, values=DEFAULT_ENCODINGS, state="readonly", width=18,
+        )
+        self.encoding_combo.grid(row=0, column=1, sticky="w", pady=2)
+
+        ttk.Label(safety, text="Ignore patterns").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.ignore_entry = ttk.Entry(safety, textvariable=self.ignore_patterns, width=22)
+        self.ignore_entry.grid(row=1, column=1, sticky="ew", pady=2)
+
+        ttk.Label(safety, text="Max file size (MiB; 0 = off)").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.max_file_entry = ttk.Entry(safety, textvariable=self.max_file_mb, width=10)
+        self.max_file_entry.grid(row=2, column=1, sticky="w", pady=2)
+
+        self.include_sensitive_check = ttk.Checkbutton(
+            safety, text="Include sensitive filenames (may copy secrets)", variable=self.include_sensitive,
+        )
+        self.include_sensitive_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+        self.force_check = ttk.Checkbutton(
+            safety, text="Force refresh existing Riri output", variable=self.force,
+        )
+        self.force_check.grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+        self.extended_context_check = ttk.Checkbutton(
+            safety, text="Extended AI context (2_README_AI.md + sidecars)", variable=self.extended_context,
+        )
+        self.extended_context_check.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        self.group_parts_check = ttk.Checkbutton(
+            safety, text="Group multi-file results in subpart/", variable=self.group_multi_file_parts,
+        )
+        self.group_parts_check.grid(row=6, column=0, columnspan=2, sticky="w", pady=2)
+        self.create_gitignore_check = ttk.Checkbutton(
+            safety, text="Create optional .gitignore", variable=self.create_gitignore,
+        )
+        self.create_gitignore_check.grid(row=7, column=0, columnspan=2, sticky="w", pady=2)
+        self.clean_to_recycle_bin_check = ttk.Checkbutton(
+            safety, text="Move Clean Output to Recycle Bin instead of deleting permanently",
+            variable=self.clean_to_recycle_bin,
+        )
+        self.clean_to_recycle_bin_check.grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
+
+    def _build_local_preview_strip(self, parent: ttk.Frame) -> None:
+        box = ttk.LabelFrame(parent, text="Preview", padding=5)
+        box.grid(row=5, column=0, sticky="ew")
+        box.columnconfigure(0, weight=1)
+        self.local_preview_box = box
+
+        metric_row = ttk.Frame(box)
+        metric_row.grid(row=0, column=0, sticky="ew")
+        items = (
+            ("files", "Files"),
+            ("split", "To split"),
+            ("parts", "Parts (min–max)"),
+            ("tokens", "Tokens (est.)"),
+            ("output", "Output (est.)"),
+            ("time", "Time (est.)"),
+        )
+        for col, (key, title) in enumerate(items):
+            metric_row.columnconfigure(col, weight=1)
+            cell = ttk.Frame(metric_row)
+            cell.grid(row=0, column=col, sticky="ew", padx=3)
+            ttk.Label(cell, text=title).pack(anchor="w")
+            ttk.Label(cell, textvariable=self.metrics[key], style="Metric.TLabel").pack(anchor="w")
+
+        self.estimate_note_label = ttk.Label(
+            box, textvariable=self.estimate_note, foreground="#555555", wraplength=700, justify="left", anchor="w",
+        )
+        self.estimate_note_label.grid(row=1, column=0, sticky="ew", pady=(4, 4))
+        _bind_coalesced_wraplength(box, self.estimate_note_label, min_wrap=260, pad=24)
+
+        table = ttk.Frame(box)
+        table.grid(row=2, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        columns = ("status", "lines", "bytes", "tokens", "limit", "confidence")
+        self.estimate_tree = ttk.Treeview(table, columns=columns, show="tree headings", height=4)
+        self.estimate_tree.heading("#0", text="Source / predicted part")
+        self.estimate_tree.column("#0", width=180, minwidth=120, stretch=True)
+        for key, (heading, width) in {
+            "status": ("State", 82),
+            "lines": ("Lines", 56),
+            "bytes": ("Size", 68),
+            "tokens": ("Tokens", 68),
+            "limit": ("Budget/driver", 132),
+            "confidence": ("Basis", 68),
+        }.items():
+            self.estimate_tree.heading(key, text=heading)
+            self.estimate_tree.column(key, width=width, minwidth=max(45, width - 14), stretch=False)
+        yscroll = ttk.Scrollbar(table, orient="vertical", command=self.estimate_tree.yview)
+        xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.estimate_tree.xview)
+        self.estimate_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.estimate_tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self.estimate_tree.tag_configure("file", font=("Segoe UI", 9, "bold"))
+        self.estimate_tree.tag_configure("part", foreground="#555555")
+        self.estimate_tree.tag_configure("infeasible", foreground="#B3261E")
+        self.estimate_tree.tag_configure("kept", foreground="#666666")
+

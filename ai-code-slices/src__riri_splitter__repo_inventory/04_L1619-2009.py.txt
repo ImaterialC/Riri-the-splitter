@@ -1,0 +1,391 @@
+def _measure_case_sensitive_fallback(
+    scope: Any,
+    git_dir: Optional[Path],
+    deadline: _Deadline,
+) -> tuple[list[IgnoreRule], bool]:
+    try:
+        rules, case = _load_initial_fallback_rules(scope, deadline, git_dir)
+    except _IgnoreParseError as exc:
+        raise RepositoryInventoryError(f"Ignore-file parse failed closed: {exc}", 2) from exc
+    return rules, case
+
+
+def _handoff_visibility_git(
+    context: _GitContext,
+    scope: Any,
+    deadline: _Deadline,
+    *,
+    pointer_rel: Optional[str] = None,
+) -> None:
+    rules = _git_handoff_visibility(context, scope, deadline, pointer_rel=pointer_rel)
+    if rules:
+        raise RepositoryInventoryError(
+            "The handoff path is ignored by Git: " + "; ".join(rules[:5]),
+            2,
+        )
+
+
+def _encoding_for_sample(sample: bytes, path: Path, requested: str) -> tuple[str, bytes]:
+    value = str(requested or "auto")
+    if value.casefold() == "auto":
+        if sample.startswith(b"\xff\xfe\x00\x00"):
+            return "utf-32-le", b"\xff\xfe\x00\x00"
+        if sample.startswith(b"\x00\x00\xfe\xff"):
+            return "utf-32-be", b"\x00\x00\xfe\xff"
+        if sample.startswith(b"\xef\xbb\xbf"):
+            return "utf-8", b"\xef\xbb\xbf"
+        if sample.startswith(b"\xff\xfe"):
+            return "utf-16-le", b"\xff\xfe"
+        if sample.startswith(b"\xfe\xff"):
+            return "utf-16-be", b"\xfe\xff"
+        if path.suffix.casefold() in {".py", ".pyi"}:
+            try:
+                codec, _ = tokenize.detect_encoding(io.BytesIO(sample).readline)
+                return ("utf-8" if codec.casefold().replace("_", "-") == "utf-8-sig" else codec), b""
+            except (SyntaxError, UnicodeDecodeError):
+                return "utf-8", b""
+        return "utf-8", b""
+    normalized = value.casefold().replace("_", "-")
+    if normalized in {"utf-8-sig", "utf8-sig"}:
+        return "utf-8", (b"\xef\xbb\xbf" if sample.startswith(b"\xef\xbb\xbf") else b"")
+    if normalized == "utf-16":
+        if sample.startswith(b"\xff\xfe"):
+            return "utf-16-le", b"\xff\xfe"
+        if sample.startswith(b"\xfe\xff"):
+            return "utf-16-be", b"\xfe\xff"
+    if normalized == "utf-32":
+        if sample.startswith(b"\xff\xfe\x00\x00"):
+            return "utf-32-le", b"\xff\xfe\x00\x00"
+        if sample.startswith(b"\x00\x00\xfe\xff"):
+            return "utf-32-be", b"\x00\x00\xfe\xff"
+    return value, b""
+
+
+class _TextCounter:
+    """Exact streaming physical line and EOL counter matching engine.physical_lines."""
+
+    def __init__(self) -> None:
+        self.terminators = 0
+        self.crlf = 0
+        self.lf = 0
+        self.lone_cr = 0
+        self.pending_cr = False
+        self.trailing_data = False
+        self.text_present = False
+
+    def feed(self, text: str) -> None:
+        if text:
+            self.text_present = True
+        for char in text:
+            if self.pending_cr:
+                if char == "\n":
+                    self.terminators += 1
+                    self.crlf += 1
+                    self.pending_cr = False
+                    self.trailing_data = False
+                    continue
+                self.terminators += 1
+                self.lone_cr += 1
+                self.pending_cr = False
+                self.trailing_data = False
+            if char == "\r":
+                self.pending_cr = True
+            elif char == "\n":
+                self.terminators += 1
+                self.lf += 1
+                self.trailing_data = False
+            else:
+                self.trailing_data = True
+
+    def line_count(self) -> int:
+        if self.pending_cr:
+            self.terminators += 1
+            self.lone_cr += 1
+            self.pending_cr = False
+            self.trailing_data = False
+        return self.terminators + (1 if self.trailing_data else 0)
+
+    def detected_eol(self) -> str:
+        if self.crlf == 0 and self.lf == 0 and self.lone_cr == 0:
+            return "none"
+        if self.crlf and not self.lf and not self.lone_cr:
+            return "crlf"
+        if self.lf and not self.crlf and not self.lone_cr:
+            return "lf"
+        return "mixed"
+
+
+class _RoughTokenCounter:
+    """Streaming implementation of engine.rough_tokens without retaining file text."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.kind = ""
+        self.length = 0
+
+    @staticmethod
+    def _word(char: str) -> bool:
+        return char == "_" or char.isalnum()
+
+    def _flush(self) -> None:
+        if self.kind in {"ascii_word", "digits"}:
+            self.total += max(1, (self.length + 3) // 4)
+        elif self.kind == "unicode_word":
+            self.total += max(1, self.length)
+        self.kind = ""
+        self.length = 0
+
+    def feed(self, text: str) -> None:
+        for char in text:
+            while True:
+                if self.kind == "ascii_word":
+                    if char.isascii() and self._word(char):
+                        self.length += 1
+                        break
+                    self._flush()
+                    continue
+                if self.kind == "digits":
+                    if "0" <= char <= "9":
+                        self.length += 1
+                        break
+                    self._flush()
+                    continue
+                if self.kind == "unicode_word":
+                    if self._word(char):
+                        self.length += 1
+                        break
+                    self._flush()
+                    continue
+                if char.isspace():
+                    break
+                if char.isascii() and (char.isalpha() or char == "_"):
+                    self.kind, self.length = "ascii_word", 1
+                    break
+                if "0" <= char <= "9":
+                    self.kind, self.length = "digits", 1
+                    break
+                if self._word(char):
+                    self.kind, self.length = "unicode_word", 1
+                    break
+                self.total += 1
+                break
+
+    def finish(self, has_text: bool) -> int:
+        self._flush()
+        return max(1, self.total) if has_text else 0
+
+
+def _measure_file(
+    item: _FileEntry,
+    args: Any,
+    engine_module: Any,
+    deadline: _Deadline,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    path = item.path
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        before = os.lstat(path)
+        if _is_reparse(path, before) or not stat.S_ISREG(before.st_mode):
+            return None, "reparse_point"
+        if before.st_size != item.size:
+            return None, "source_changed_during_inventory"
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != item.size:
+                return None, "source_changed_during_inventory"
+            sample = stream.read(8192)
+            if engine_module._is_binary(sample, getattr(args, "encoding", "auto")):
+                return None, "binary_or_unsupported"
+            codec, bom = _encoding_for_sample(
+                sample, path, getattr(args, "encoding", "auto")
+            )
+            try:
+                decoder = codecs.getincrementaldecoder(codec)(errors="strict")
+            except LookupError:
+                return None, "binary_or_unsupported"
+            stream.seek(0)
+            if bom:
+                stream.read(len(bom))
+            lines = _TextCounter()
+            tokens = _RoughTokenCounter()
+            byte_size = len(bom)
+            while True:
+                deadline.check()
+                chunk = stream.read(FILE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                byte_size += len(chunk)
+                decoded = decoder.decode(chunk, final=False)
+                lines.feed(decoded)
+                tokens.feed(decoded)
+            tail = decoder.decode(b"", final=True)
+            lines.feed(tail)
+            tokens.feed(tail)
+            if byte_size != item.size:
+                return None, "source_changed_during_inventory"
+            line_count = lines.line_count()
+            detected_eol = lines.detected_eol()
+            token_estimate = tokens.finish(lines.text_present)
+            return {
+                "byte_size": byte_size,
+                "line_count": line_count,
+                "detected_eol": detected_eol,
+                "rough_token_estimate": token_estimate,
+                "encoding": codec,
+                "bom": bom,
+            }, None
+    except (OSError, UnicodeError, LookupError, ValueError):
+        return None, "binary_or_unsupported"
+
+
+def _secret_findings(
+    item: _FileEntry,
+    encoding: str,
+    bom: bytes,
+    patterns: list[Any],
+    deadline: _Deadline,
+    run_remaining: int,
+) -> list[dict[str, Any]]:
+    if not patterns or run_remaining <= 0:
+        return []
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+    carry = ""
+    chars_before_carry = 0
+    line_breaks_before_carry = 0
+    try:
+        descriptor = os.open(item.path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            if bom:
+                stream.read(len(bom))
+            decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+
+            def inspect(decoded: str) -> None:
+                nonlocal carry, chars_before_carry, line_breaks_before_carry
+                combined = carry + decoded
+                old_length = len(carry)
+                for index, pattern in enumerate(patterns, 1):
+                    for match in pattern.finditer(combined):
+                        if match.end() <= old_length:
+                            continue
+                        identity = (index, chars_before_carry + match.start())
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                        line = (
+                            line_breaks_before_carry
+                            + len(_LINE_BREAK_RE.findall(combined[:match.start()]))
+                            + 1
+                        )
+                        findings.append({
+                            "canonical_path": item.canonical_path,
+                            "line": int(line),
+                            "pattern_name": f"secret_pattern_{index}",
+                        })
+                        if len(findings) >= MAX_SECRET_PER_FILE or len(findings) >= run_remaining:
+                            return
+                cut = max(0, len(combined) - SECRET_OVERLAP_CHARS)
+                # Never split a CRLF pair between the accumulated prefix and carry.
+                if cut and combined[cut - 1:cut + 1] == "\r\n":
+                    cut -= 1
+                line_breaks_before_carry += len(_LINE_BREAK_RE.findall(combined[:cut]))
+                chars_before_carry += cut
+                carry = combined[cut:]
+
+            while True:
+                deadline.check()
+                chunk = stream.read(FILE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                inspect(decoder.decode(chunk, final=False))
+                if len(findings) >= MAX_SECRET_PER_FILE or len(findings) >= run_remaining:
+                    break
+            if len(findings) < MAX_SECRET_PER_FILE and len(findings) < run_remaining:
+                inspect(decoder.decode(b"", final=True))
+    except (OSError, UnicodeError, LookupError):
+        return findings
+    return findings
+
+
+def _estimate_parts(
+    line_count: int,
+    byte_size: int,
+    tokens: int,
+    args: Any,
+) -> tuple[bool, int, int, bool]:
+    threshold_lines = max(0, int(getattr(args, "threshold_lines", 300)))
+    threshold_bytes = max(0, int(getattr(args, "threshold_bytes", 32 * 1024)))
+    max_lines = max(1, int(getattr(args, "max_lines", 600)))
+    max_bytes = max(1, int(getattr(args, "max_bytes", 64 * 1024)))
+    max_tokens = max(1, int(getattr(args, "max_tokens", 9000)))
+    triggered = (
+        line_count >= threshold_lines
+        or byte_size >= threshold_bytes
+        or tokens > max_tokens
+    )
+    if not triggered:
+        return False, 0, 0, False
+
+    target_parts = getattr(args, "target_parts", None)
+    if target_parts is None:
+        line_budget = max_lines + max_lines * 10 // 100
+        minimum = max(
+            1,
+            math.ceil(line_count / max(1, line_budget)),
+            math.ceil(byte_size / max_bytes),
+            math.ceil(tokens / max_tokens),
+        )
+        if minimum < 2:
+            return False, 0, 0, False
+        parts = minimum
+        infeasible = False
+    else:
+        requested = max(2, int(target_parts))
+        if line_count < 2:
+            return False, 0, 0, False
+        minimum = max(
+            1,
+            math.ceil(line_count / max_lines),
+            math.ceil(byte_size / max_bytes),
+            math.ceil(tokens / max_tokens),
+        )
+        parts = requested
+        infeasible = requested < minimum
+    output_bytes = byte_size + parts * 1024
+    return True, int(parts), int(output_bytes), bool(infeasible)
+
+
+def _build_fallback_plan(
+    scope: Any,
+    args: Any,
+    engine_module: Any,
+    deadline: _Deadline,
+    git_dir: Optional[Path],
+    ignore_mode: str,
+    *,
+    pointer_rel: Optional[str] = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    rules, case = _load_initial_fallback_rules(scope, deadline, git_dir)
+    _check_fallback_handoff_visibility(scope, deadline, git_dir, pointer_rel=pointer_rel)
+    result = _walk_inventory(
+        scope,
+        args,
+        engine_module,
+        deadline,
+        fallback=True,
+        initial_rules=rules,
+        fallback_case_sensitive=case,
+    )
+    return result, {}
+
+

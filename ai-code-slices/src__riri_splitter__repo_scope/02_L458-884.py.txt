@@ -1,0 +1,427 @@
+def _validate_repo_relative_parts(value: PathLike, *, label: str) -> tuple[str, ...]:
+    try:
+        raw = os.fspath(value)
+    except TypeError as exc:
+        raise ScopePathError(f"{label} must be a path string") from exc
+    if not isinstance(raw, str) or not raw or not raw.strip():
+        raise ScopePathError(f"{label} must not be empty")
+    if _has_control_characters(raw):
+        raise ScopePathError(f"{label} must not contain NUL or control characters")
+    if _is_unc_path(raw) or raw.startswith(("/", "\\")):
+        raise ScopePathError(f"{label} must be repository-relative, not UNC or absolute")
+    drive, _tail = ntpath.splitdrive(raw)
+    if drive or re.match(r"^[A-Za-z]:", raw):
+        raise ScopePathError(f"{label} must not contain a drive prefix")
+
+    normalized = raw.replace("\\", "/")
+    parts = tuple(normalized.split("/"))
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ScopePathError(f"{label} must not contain empty, dot, or traversal components")
+
+    for part in parts:
+        if part.endswith((" ", ".")):
+            raise ScopePathError(f"{label} components must not end in a space or dot")
+        if any(char in part for char in '<>:"|?*'):
+            raise ScopePathError(f"{label} contains a Windows-invalid path character")
+        windows_name = part.split(".", 1)[0].rstrip(" .").casefold()
+        if windows_name in _WINDOWS_RESERVED_NAMES:
+            raise ScopePathError(f"{label} contains a reserved Windows device name")
+        if part.casefold().rstrip(" .") == ".git":
+            raise ScopePathError(f"{label} must not target .git metadata")
+    return parts
+
+
+def find_case_insensitive_collision(repository_root: PathLike, relative_path: PathLike) -> Optional[Path]:
+    """Return the first existing differently-cased path component, if any."""
+    root = _canonical_existing_directory(repository_root, label="repository_root")
+    parts = _validate_repo_relative_parts(relative_path, label="relative_path")
+    parent = root
+    for part in parts:
+        if not parent.is_dir():
+            return None
+        try:
+            entries = tuple(parent.iterdir())
+        except OSError as exc:
+            raise ScopePathError("Unable to inspect directory entries for case collisions") from exc
+        matching = next((entry for entry in entries if entry.name.casefold() == part.casefold()), None)
+        if matching is None:
+            return None
+        _assert_no_reparse_points_in_path(matching)
+        if matching.name != part:
+            return matching
+        parent = matching
+    return None
+
+
+def has_case_insensitive_collision(repository_root: PathLike, relative_path: PathLike) -> bool:
+    """Boolean convenience wrapper for :func:`find_case_insensitive_collision`."""
+    return find_case_insensitive_collision(repository_root, relative_path) is not None
+
+
+def validate_handoff_parent_and_syntax(
+    repository_root: PathLike,
+    handoff_rel: PathLike = DEFAULT_HANDOFF_REL,
+) -> tuple[Path, str, Path]:
+    """Validate repo root, handoff_rel syntax, and ancestor parents without failing on leaf collision."""
+    root = _canonical_existing_directory(repository_root, label="repository_root")
+    parts = _validate_repo_relative_parts(handoff_rel, label="handoff_rel")
+    parent_parts = parts[:-1]
+    if parent_parts:
+        parent_rel = "/".join(parent_parts)
+        parent_candidate = root.joinpath(*parent_parts)
+        _assert_no_reparse_points_in_path(parent_candidate)
+        collision = find_case_insensitive_collision(root, parent_rel)
+        if collision is not None:
+            raise ScopePathError("handoff parent collides with an existing path under case-insensitive comparison")
+        current = root
+        for part in parent_parts:
+            current = current / part
+            info = _lstat_optional(current)
+            if info is None:
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                raise ScopePathError("An existing handoff path component is not a directory")
+    norm_rel = "/".join(parts)
+    return root, norm_rel, root.joinpath(*parts)
+
+
+def resolve_handoff_root(repository_root: PathLike, handoff_rel: PathLike = DEFAULT_HANDOFF_REL) -> Path:
+    """Resolve a safe in-repository handoff directory without following links."""
+    root = _canonical_existing_directory(repository_root, label="repository_root")
+    parts = _validate_repo_relative_parts(handoff_rel, label="handoff_rel")
+    candidate = root.joinpath(*parts)
+    _assert_no_reparse_points_in_path(candidate)
+    collision = find_case_insensitive_collision(root, "/".join(parts))
+    if collision is not None:
+        raise ScopePathError("handoff_rel collides with an existing path under case-insensitive comparison")
+
+    try:
+        canonical_candidate = candidate.resolve(strict=False)
+        canonical_candidate.relative_to(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ScopePathError("handoff_root must resolve canonically beneath repository_root") from exc
+    if canonical_candidate == root:
+        raise ScopePathError("handoff_root must not resolve to repository_root itself")
+
+    # Any existing intermediate component must be a directory, and an existing
+    # destination must itself be a directory.
+    current = root
+    for index, part in enumerate(parts):
+        current = current / part
+        info = _lstat_optional(current)
+        if info is None:
+            break
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise ScopePathError("An existing handoff path component is not a directory")
+        if index == len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise ScopePathError("An existing handoff_root is not a directory")
+    _assert_no_reparse_points_in_path(canonical_candidate)
+    return canonical_candidate
+
+
+def is_nested_repo_boundary(candidate_dir: PathLike, repository_root: PathLike) -> bool:
+    """Return whether a strict child directory carries a local ``.git`` entry.
+
+    A present marker is treated as a traversal boundary even if it is malformed;
+    Gate 3 must not accidentally mix that subtree into its parent inventory.
+    """
+    try:
+        root = _canonical_existing_directory(repository_root, label="repository_root")
+        _assert_no_reparse_points_in_path(candidate_dir)
+        candidate_abs = _as_absolute_path(candidate_dir)
+        if not candidate_abs.is_dir():
+            return False
+        candidate = candidate_abs.resolve(strict=True)
+        relative = candidate.relative_to(root)
+        if not relative.parts:
+            return False
+        marker = candidate / ".git"
+        return _lstat_optional(marker) is not None
+    except (OSError, RuntimeError, ScopePathError, ValueError):
+        return False
+
+
+def to_repo_relative_posix(path: PathLike, repository_root: PathLike) -> str:
+    """Return a strictly contained, canonical POSIX path relative to the root."""
+    try:
+        _assert_no_reparse_points_in_path(repository_root)
+        _assert_no_reparse_points_in_path(path)
+        root = Path(_as_absolute_path(repository_root)).resolve(strict=False)
+        target = Path(_as_absolute_path(path)).resolve(strict=False)
+        relative = target.relative_to(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ScopePathError("Path must resolve strictly beneath repository_root") from exc
+    if not relative.parts or relative == Path("."):
+        raise ScopePathError("A repository-relative source path must identify an item below the root")
+    result = relative.as_posix()
+    if result.startswith("/") or re.match(r"^[A-Za-z]:", result) or "\\" in result:
+        raise ScopePathError("The resulting path is not a safe POSIX-relative path")
+    if any(part in ("", ".", "..") for part in result.split("/")):
+        raise ScopePathError("The resulting path contains an unsafe component")
+    return result
+
+
+def _validate_source_id_path(value: PathLike) -> str:
+    """Validate POSIX-relative syntax while allowing names that need sanitizing."""
+    try:
+        raw = os.fspath(value)
+    except TypeError as exc:
+        raise ScopePathError("repo_relative_posix_path must be a string") from exc
+    if not isinstance(raw, str) or not raw or not raw.strip():
+        raise ScopePathError("repo_relative_posix_path must not be empty")
+    if _has_control_characters(raw) or "\\" in raw:
+        raise ScopePathError("repo_relative_posix_path must be control-free POSIX text")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ScopePathError("repo_relative_posix_path must not be absolute or drive-prefixed")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ScopePathError("repo_relative_posix_path contains an unsafe component")
+    return raw
+
+
+def make_stable_source_id(
+    repo_relative_posix_path: PathLike,
+    *,
+    max_length: int = MAX_STABLE_SOURCE_ID_LENGTH,
+) -> str:
+    """Build a deterministic, Windows-safe ID with a full-path SHA-256 suffix.
+
+    The hash is always included, so names that sanitize identically (including
+    case-only path variants) remain distinct.  A bounded readable prefix keeps
+    downstream output paths comfortably below the traditional Windows limit.
+    """
+    normalized = _validate_source_id_path(repo_relative_posix_path)
+    if not isinstance(max_length, int) or max_length < 24:
+        raise ScopePathError("max_length must be an integer of at least 24 characters")
+    bounded_length = min(max_length, MAX_STABLE_SOURCE_ID_LENGTH)
+
+    slug = normalized.replace("/", "__")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug).strip(" ._-_")
+    if not slug:
+        slug = "source"
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    suffix = "--" + digest
+    prefix_length = bounded_length - len(suffix)
+    prefix = slug[:prefix_length].rstrip(" ._-_") or "source"
+    if prefix.split(".", 1)[0].rstrip(" .").casefold() in _WINDOWS_RESERVED_NAMES:
+        prefix = ("file_" + prefix)[:prefix_length].rstrip(" ._-_") or "file"
+    stable_id = prefix + suffix
+    return stable_id[:bounded_length]
+
+
+def make_v2_1_folder_name(
+    folder_id: int,
+    total_split_count: int,
+    repo_relative_posix_path: PathLike,
+    *,
+    max_slug_length: int = 48,
+) -> str:
+    """Build a zero-padded, readable, Windows-safe v2.1 split folder name (e.g. 01_src__gui)."""
+    if isinstance(folder_id, bool) or not isinstance(folder_id, int) or folder_id < 1:
+        raise ScopePathError("folder_id must be a positive integer")
+    if isinstance(total_split_count, bool) or not isinstance(total_split_count, int) or total_split_count < folder_id:
+        raise ScopePathError("total_split_count must be an integer >= folder_id")
+    normalized = _validate_source_id_path(repo_relative_posix_path)
+    width = max(2, len(str(total_split_count)))
+    prefix = f"{folder_id:0{width}d}_"
+    parts = normalized.split("/")
+    leaf = parts[-1]
+    if "." in leaf and not leaf.startswith("."):
+        stem = leaf.rsplit(".", 1)[0] or leaf
+        parts = [*parts[:-1], stem]
+    slug_raw = "__".join(parts)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug_raw).strip(" ._-")
+    if not slug:
+        slug = "source"
+    bounded_slug = max(8, int(max_slug_length))
+    slug = slug[:bounded_slug].rstrip(" ._-") or "source"
+    return prefix + slug
+
+
+_V2_2_RESERVED_SLUGS = frozenset({
+    "packs",
+    "exclusions.json",
+    "handoff-manifest.json",
+    "readme.md",
+    "map.md",
+    ".riri-handoff-marker.json",
+    "00_map.md",
+    "01_unsplit_symbols.md",
+    "ai_code_slices.md",
+    "ai-code-slices",
+})
+_V2_2_NUMERIC_PREFIX_RE = re.compile(r"^\d\d_")
+
+
+def _v2_2_needs_safety_prefix(slug: str) -> bool:
+    if not slug:
+        return False
+    dot_prefix = slug.split(".", 1)[0].rstrip(" .").casefold()
+    if dot_prefix in _WINDOWS_RESERVED_NAMES:
+        return True
+    if _V2_2_NUMERIC_PREFIX_RE.match(slug) is not None:
+        return True
+    if slug.isdigit():
+        return True
+    if slug.startswith("."):
+        return True
+    if slug.casefold() in _V2_2_RESERVED_SLUGS:
+        return True
+    return False
+
+
+def _v2_2_apply_suffix(base: str, suffix: str, limit: int) -> str:
+    head_limit = max(1, limit - len(suffix))
+    trimmed = base[:head_limit].rstrip(" ._-") or "s"
+    candidate = trimmed + suffix
+    if _v2_2_needs_safety_prefix(candidate):
+        prefixed = "s_" + trimmed
+        trimmed = prefixed[:head_limit].rstrip(" ._-") or "s"
+        candidate = trimmed + suffix
+    return candidate
+
+
+def _nfc_casefold(value: str) -> str:
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def make_v2_2_folder_names(
+    canonical_paths: Sequence[str],
+    *,
+    max_slug_length: int = 48,
+) -> dict[str, str]:
+    """Build prefixless, readable, Windows-safe v2.2 split folder names as a batch.
+
+    Computes base slugs, applies the ``s_`` guard for reserved/meta/numeric
+    names, then resolves any NFC+casefold collisions symmetrically across every
+    colliding member (first by ``_<ext>`` when distinct, otherwise by
+    ``_<4hex>``/``_<8hex>`` SHA-256 of the canonical POSIX path).
+    """
+    bounded_slug = max(8, int(max_slug_length))
+    normalized_unique = sorted({_validate_source_id_path(p) for p in canonical_paths})
+    base_slugs: dict[str, str] = {}
+    ext_by_path: dict[str, str] = {}
+
+    for normalized in normalized_unique:
+        parts = normalized.split("/")
+        leaf = parts[-1]
+        clean_ext = ""
+        if "." in leaf and not leaf.startswith("."):
+            stem, raw_ext = leaf.rsplit(".", 1)
+            if stem:
+                parts = [*parts[:-1], stem]
+                clean_ext = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_ext).strip("._-")
+        slug_raw = "__".join(parts)
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug_raw).strip(" ._-")
+        if not slug:
+            slug = "source"
+        slug = slug[:bounded_slug].rstrip(" ._-") or "source"
+        if _v2_2_needs_safety_prefix(slug):
+            slug = ("s_" + slug)[:bounded_slug].rstrip(" ._-") or "s_source"
+        base_slugs[normalized] = slug
+        ext_by_path[normalized] = clean_ext
+
+    names = dict(base_slugs)
+
+    def _collision_groups(mapping: dict[str, str]) -> list[list[str]]:
+        buckets: dict[str, list[str]] = {}
+        for path_key in normalized_unique:
+            buckets.setdefault(_nfc_casefold(mapping[path_key]), []).append(path_key)
+        return [members for members in buckets.values() if len(members) > 1]
+
+    # Pass 1: try symmetric _<ext> disambiguation when every member of a
+    # colliding group has a distinct non-empty extension.
+    for group in _collision_groups(names):
+        exts = [ext_by_path[p] for p in group]
+        if all(exts) and len({e.casefold() for e in exts}) == len(group):
+            proposed = {
+                p: _v2_2_apply_suffix(base_slugs[p], f"_{ext_by_path[p]}", bounded_slug)
+                for p in group
+            }
+            if len({_nfc_casefold(v) for v in proposed.values()}) == len(group):
+                for p, candidate in proposed.items():
+                    names[p] = candidate
+
+    # Pass 2: symmetric hash disambiguation (4-hex, escalating to 8-hex / 16-hex)
+    # for any remaining or newly introduced global collisions.
+    for hex_len in (4, 8, 16):
+        groups = _collision_groups(names)
+        if not groups:
+            break
+        for group in groups:
+            for p in group:
+                digest = hashlib.sha256(p.encode("utf-8")).hexdigest()[:hex_len]
+                names[p] = _v2_2_apply_suffix(base_slugs[p], f"_{digest}", bounded_slug)
+
+    return names
+
+
+def manual_repository_scope(
+    project_root: PathLike,
+    scan_scope: Optional[PathLike] = None,
+    handoff_rel: PathLike = DEFAULT_HANDOFF_REL,
+) -> RepositoryScope:
+    """Create an explicitly selected project scope without claiming Git status."""
+    root = _canonical_existing_directory(project_root, label="project_root")
+    selected = root if scan_scope is None else _canonical_existing_directory(scan_scope, label="scan_scope")
+    try:
+        selected.relative_to(root)
+    except ValueError as exc:
+        raise ScopePathError("scan_scope must be beneath the manually selected project_root") from exc
+    handoff = resolve_handoff_root(root, handoff_rel)
+    return RepositoryScope(
+        repository_root=root,
+        scan_scope=selected,
+        handoff_root=handoff,
+        is_git_repo=False,
+        notice=MANUAL_NON_GIT_NOTICE,
+    )
+
+
+def create_manual_repository_scope(
+    project_root: PathLike,
+    scan_scope: Optional[PathLike] = None,
+    handoff_rel: PathLike = DEFAULT_HANDOFF_REL,
+) -> RepositoryScope:
+    """Descriptive alias for :func:`manual_repository_scope`."""
+    return manual_repository_scope(project_root, scan_scope, handoff_rel)
+
+
+def promote_scan_scope_to_repository_root(scope: RepositoryScope) -> RepositoryScope:
+    """Explicit helper for the future "Use repository root" action."""
+    if not isinstance(scope, RepositoryScope):
+        raise TypeError("scope must be a RepositoryScope")
+    return scope.promote_scan_scope_to_repository_root()
+
+
+__all__ = [
+    "DEFAULT_HANDOFF_REL",
+    "MANUAL_NON_GIT_NOTICE",
+    "MAX_GIT_FILE_BYTES",
+    "MAX_PARENT_WALK",
+    "MAX_STABLE_SOURCE_ID_LENGTH",
+    "ROOT_POINTER_FILENAME",
+    "RepoDetectionResult",
+    "RepositoryScope",
+    "ScopePathError",
+    "UNSPLIT_SYMBOLS_FILENAME",
+    "V2_1_MAP_SENTINEL",
+    "V2_1_POINTER_SENTINEL",
+    "V2_2_MAP_SENTINEL",
+    "V2_2_POINTER_SENTINEL",
+    "V2_POINTER_SENTINEL",
+    "V2_README_SENTINEL",
+    "create_manual_repository_scope",
+    "detect_repository_root",
+    "find_case_insensitive_collision",
+    "has_case_insensitive_collision",
+    "is_nested_repo_boundary",
+    "make_stable_source_id",
+    "make_v2_1_folder_name",
+    "make_v2_2_folder_names",
+    "manual_repository_scope",
+    "promote_scan_scope_to_repository_root",
+    "resolve_handoff_root",
+    "to_repo_relative_posix",
+    "validate_handoff_parent_and_syntax",
+]

@@ -1,0 +1,268 @@
+    def test_repo_exit_three_emits_untracked_opt_in_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("value = 1\\n", encoding="utf-8")
+            with mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None):
+                code, output = self._run("split", root, "--repo-mode")
+            self.assertEqual(code, 3, output)
+            decision = self._repo_decision(output)
+            self.assertEqual(decision["schema_version"], 1)
+            self.assertEqual(decision["reason"], "requires_untracked_opt_in")
+            self.assertEqual(decision["retry_flag"], "--include-untracked")
+            self.assertEqual(decision["ignore_evaluation_mode"], "fallback_subset_global_unknown")
+
+    def test_repo_exit_three_emits_confirmation_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            for index in range(51):
+                (root / f"module_{index:03}.py").write_text("abc\\n", encoding="utf-8")
+            flags = (
+                "--repo-mode", "--include-untracked",
+                "--threshold-lines", "0", "--threshold-bytes", "0",
+                "--max-lines", "1", "--max-bytes", "1", "--max-tokens", "1000000",
+            )
+            with mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None):
+                code, output = self._run("split", root, *flags)
+            self.assertEqual(code, 3, output)
+            decision = self._repo_decision(output)
+            self.assertEqual(decision["reason"], "requires_confirmation")
+            self.assertEqual(decision["retry_flag"], "--confirm-broad-run")
+            self.assertEqual(decision["schema_version"], 1)
+            self.assertEqual(decision["split_file_count"], 51)
+            self.assertIn("split_files>50", decision["confirmation_reasons"])
+
+    def test_repo_exit_three_emits_orphan_recovery_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("value = 1\\n", encoding="utf-8")
+            orphan_state = SimpleNamespace(status="orphans_pending_recovery", message="recovery required", orphan_count=2)
+            with (
+                mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None),
+                mock.patch("riri_splitter.engine.repo_publish.inspect_orphaned_handoff_dirs", return_value=orphan_state),
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--include-untracked")
+            self.assertEqual(code, 3, output)
+            decision = self._repo_decision(output)
+            self.assertEqual(decision["reason"], "orphans_pending_recovery")
+            self.assertEqual(decision["retry_flag"], "--recover-orphans")
+            self.assertEqual(decision["orphan_count"], 2)
+
+    def test_repo_exit_three_emits_modified_handoff_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("value = 1\\n", encoding="utf-8")
+            modified_state = SimpleNamespace(status="modified_or_extra", message="user edits detected")
+            with (
+                mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None),
+                mock.patch("riri_splitter.engine.repo_publish.inspect_orphaned_handoff_dirs", return_value=modified_state),
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--include-untracked")
+            self.assertEqual(code, 3, output)
+            decision = self._repo_decision(output)
+            self.assertEqual(decision["reason"], "modified_or_extra")
+            self.assertIsNone(decision["retry_flag"])
+            self.assertEqual(decision["operation"], "split")
+            self.assertEqual(decision["handoff_rel"], "ai-code-slices")
+
+    def test_repo_clean_refusal_emits_modified_handoff_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("value = 1\\n", encoding="utf-8")
+            with mock.patch("riri_splitter.repo_inventory._resolve_git_executable", return_value=None):
+                code, output = self._run("split", root, "--repo-mode", "--include-untracked")
+            self.assertEqual(code, 0, output)
+            handoff = root / "ai-code-slices"
+            (handoff / "00_MAP.md").write_text("manual change\\n", encoding="utf-8")
+            code, clean_output = self._run("clean", handoff, "--yes")
+            self.assertEqual(code, 3, clean_output)
+            decision = self._repo_decision(clean_output)
+            self.assertEqual(decision["reason"], "modified_or_extra")
+            self.assertIsNone(decision["retry_flag"])
+            self.assertEqual(decision["operation"], "clean")
+            self.assertEqual(decision["handoff_rel"], "ai-code-slices")
+
+    def test_non_repository_mode_stdout_matches_golden_legacy_snapshot(self) -> None:
+        fixed_time = "2026-01-01 00:00:00"
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "input"
+            target.mkdir()
+            source = target / "sample.py"
+            source.write_text("print('hello')\n", encoding="utf-8")
+            resolved_target = target.resolve()
+            args = engine.build_parser().parse_args(["split", str(target), "--dry-run"])
+            self.assertIs(args.repo_mode, False)
+            capture = io.StringIO()
+            with (
+                mock.patch.object(engine, "timestamp_now", return_value=fixed_time),
+                mock.patch.object(engine.time, "perf_counter", return_value=5.0),
+                mock.patch.object(engine, "collect_targets", return_value=([source], target)),
+                contextlib.redirect_stdout(capture),
+            ):
+                code = engine.main(["split", str(target), "--dry-run"])
+            expected = (
+                f"[{fixed_time}] [SPLIT] Split started\n"
+                f"[{fixed_time}] [CONFIG] Configuration: Maximum budgets; output=Extended AI context; "
+                f"budgets=600 lines / 64.00 KB / ~9,000 estimated tokens; neighbor context=0 lines; "
+                f"source root={resolved_target}; output root={resolved_target.parent}\n"
+                f"[{fixed_time}] [SCAN] Starting target scan: input\n"
+                f"[{fixed_time}] [SCAN] Scan complete: 1 candidate file(s).\n"
+                f"[{fixed_time}] [SOURCES] Sources (1):\n"
+                f"[{fixed_time}] [SOURCE] sample.py\n"
+                f"[{fixed_time}] [RESULT] Dry run complete in 00:00.000; no files were written.\n"
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(capture.getvalue(), expected)
+            self.assertEqual(tuple(sorted(p.name for p in resolved_target.iterdir())), ("sample.py",))
+
+
+    def test_repo_mode_dry_run_runs_inventory_plan_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            source = root / "sample.py"
+            source.write_text("print('inventory')\n", encoding="utf-8")
+            before = self._snapshot(root)
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 0, output)
+            self.assertIn("ignore_evaluation_mode=fallback_subset_global_unknown", output)
+            self.assertIn("requires_untracked_opt_in=true", output)
+            self.assertIn("RepositoryPlan: ", output)
+            plan_line = next(
+                line.split("RepositoryPlan: ", 1)[1]
+                for line in output.splitlines()
+                if "RepositoryPlan: " in line
+            )
+            plan = json.loads(plan_line)
+            self.assertEqual(plan["selected_files"][0]["canonical_path"], "sample.py")
+            self.assertEqual(plan["selected_files"][0]["tracking_status"], "tracked_unknown")
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_broad_confirmation_still_returns_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            for index in range(51):
+                (root / f"module_{index:03}.py").write_text("abc\n", encoding="utf-8")
+            before = self._snapshot(root)
+            flags = (
+                "--repo-mode", "--dry-run", "--threshold-lines", "0",
+                "--threshold-bytes", "0", "--max-lines", "1",
+                "--max-bytes", "1", "--max-tokens", "1000000",
+            )
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, *flags)
+            self.assertEqual(code, 0, output)
+            self.assertIn("requires_confirmation=true", output)
+            plan_line = next(
+                line.split("RepositoryPlan: ", 1)[1]
+                for line in output.splitlines()
+                if "RepositoryPlan: " in line
+            )
+            plan = json.loads(plan_line)
+            self.assertTrue(plan["requires_confirmation"])
+            self.assertIn("split_files>50", plan["confirmation_reasons"])
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_root_ignore_conflict_returns_two_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / ".gitignore").write_text("ai-code-slices/\n", encoding="utf-8")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            before = self._snapshot(root)
+            with mock.patch(
+                "riri_splitter.repo_inventory._resolve_git_executable",
+                return_value=None,
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("handoff path is ignored", output)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_repo_mode_dry_run_hard_plan_cap_returns_two(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            before = self._snapshot(root)
+            error = engine.repo_inventory.RepositoryInventoryError(
+                "Repository plan exceeds max_total_parts", 2
+            )
+            with mock.patch.object(
+                engine.repo_inventory, "build_repository_plan", side_effect=error
+            ):
+                code, output = self._run("split", root, "--repo-mode", "--dry-run")
+            self.assertEqual(code, 2, output)
+            self.assertIn("max_total_parts", output)
+            self.assertEqual(self._snapshot(root), before)
+
+
+    def test_no_gitignore_requires_repository_mode_and_untracked_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            for flags in (
+                ("--repo-mode", "--no-gitignore", "--dry-run"),
+                ("--repo-mode", "--no-gitignore"),
+            ):
+                with self.subTest(flags=flags):
+                    code, output = self._run("split", root, *flags)
+                    self.assertEqual(code, 2, output)
+                    self.assertIn("--include-untracked", output)
+
+            code, output = self._run(
+                "split", root, "--repo-mode", "--ignore", "!keep.py", "--dry-run",
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("! negation", output)
+
+    def test_t24_cli_help_and_safe_quoted_discoverability_snippets(self) -> None:
+        help_text = engine.build_parser()._subparsers._group_actions[0].choices["split"].format_help()
+        for expected_flag in ("--no-pack-manifest", "--full-integrity", "--no-root-pointer", "--map-hashes", "--on-collision"):
+            self.assertIn(expected_flag, help_text)
+
+        snippets = engine._format_repo_cli_snippets(
+            Path("/tmp/my project/ai-code-slices"),
+            "ai-code-slices",
+            full_integrity=True,
+            pack_manifests_included=False,
+            pointer_rel="AI_CODE_SLICES.md",
+        )
+        joined = "\n".join(snippets)
+        self.assertIn("ai-code-slices/00_MAP.md", joined)
+        self.assertIn("AI_CODE_SLICES.md", joined)
+        self.assertIn("--no-pack-manifest", joined)
+        self.assertIn("'/tmp/my project/ai-code-slices'", joined)
+        self.assertIn("PowerShell", joined)
+
+        tricky = engine._format_repo_cli_snippets(
+            Path("/tmp/a$b&c'd/ai-code-slices"),
+            "ai-code-slices",
+            full_integrity=True,
+            pack_manifests_included=True,
+        )
+        tricky_text = "\n".join(tricky)
+        self.assertIn("a$b&c''d", tricky_text)
+        self.assertIn("cmd metacharacters", tricky_text)
+
+    def test_v2_cli_repo_only_flags_require_repo_mode(self) -> None:
+        """V2-T20 CLI: Repository v2 flags fail with exit 2 without --repo-mode."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._make_git_repo(Path(folder) / "repo")
+            (root / "sample.py").write_text("x = 1\n", encoding="utf-8")
+            for extra in (
+                ("--full-integrity",),
+                ("--no-root-pointer",),
+                ("--map-hashes",),
+                ("--on-collision=sibling",),
+            ):
+                with self.subTest(extra=extra):
+                    code, out = self._run("split", root, *extra, "--dry-run")
+                    self.assertEqual(code, 2, out)
+                    self.assertIn("--repo-mode", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

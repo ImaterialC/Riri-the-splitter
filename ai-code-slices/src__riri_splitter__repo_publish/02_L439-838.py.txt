@@ -1,0 +1,400 @@
+def hash_source_raw(path: Path | str) -> tuple[str, int]:
+    """Hash a regular file from one identity-checked, no-follow open descriptor."""
+    candidate = Path(path)
+    try:
+        _assert_no_reparse_points(candidate, require_exists=True)
+        before = os.lstat(candidate)
+        if _is_reparse(candidate, before) or not stat.S_ISREG(before.st_mode):
+            raise SourceDriftError(f"Source is not a regular non-reparse file: {candidate}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(os.fspath(candidate), flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or _is_reparse(candidate, opened)
+                or opened.st_size != before.st_size
+                or (before.st_ino != 0 and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))
+            ):
+                raise SourceDriftError(f"Source identity changed while opening: {candidate}")
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                chunk = os.read(descriptor, FILE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+            if size != opened.st_size:
+                raise SourceDriftError(f"Source size changed while hashing: {candidate}")
+            return digest.hexdigest(), size
+        finally:
+            os.close(descriptor)
+    except SourceDriftError:
+        raise
+    except (OSError, ValueError, PublishError) as exc:
+        raise SourceDriftError(f"Could not safely hash source {candidate}: {exc}") from exc
+
+
+def _validate_rel_artifact(value: Any) -> str:
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
+        raise PublishSafetyError("An owned_artifacts key is not a safe POSIX-relative path.")
+    if ":" in value:
+        raise PublishSafetyError("An owned_artifacts key must not contain ':' (drive prefix or alternate data stream).")
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        raise PublishSafetyError("An owned_artifacts key contains traversal or an empty component.")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise PublishSafetyError("An owned_artifacts key contains control characters.")
+    if value.split("/")[-1] in {HANDOFF_MARKER_FILENAME, HANDOFF_MANIFEST_FILENAME}:
+        raise PublishSafetyError("Marker and manifest paths are reserved and cannot be owned artifacts.")
+    if re.match(r"^[A-Za-z]:", value):
+        raise PublishSafetyError("An owned_artifacts key must not be drive-prefixed.")
+    return value
+
+
+def _identity_for_run(run_id: str) -> dict[str, Any]:
+    _validate_run_id(run_id)
+    return {"output_kind": "repository_handoff", "run_id": run_id, "schema_version": 1, "tool_id": "riri_splitter"}
+
+
+def _walk_error(error: OSError) -> None:
+    raise PublishSafetyError(f"Owned tree contains an unreadable directory: {error.filename or error}")
+
+
+def _iter_regular_files(root: Path, *, excluded: Optional[set[str]] = None) -> Iterator[tuple[Path, str]]:
+    excluded_names = excluded or set()
+    _assert_no_reparse_points(root, require_exists=True)
+    for current, dirnames, filenames in os.walk(root, topdown=True, onerror=_walk_error, followlinks=False):
+        current_path = Path(current)
+        checked_dirs: list[str] = []
+        for name in sorted(dirnames):
+            child = current_path / name
+            try:
+                info = os.lstat(child)
+            except OSError as exc:
+                raise PublishSafetyError(f"Cannot inspect owned directory {child}.") from exc
+            if _is_reparse(child, info) or not stat.S_ISDIR(info.st_mode):
+                raise PublishSafetyError(f"Owned tree contains a reparse or non-directory entry: {child}")
+            checked_dirs.append(name)
+        dirnames[:] = checked_dirs
+        for name in sorted(filenames):
+            child = current_path / name
+            try:
+                info = os.lstat(child)
+            except OSError as exc:
+                raise PublishSafetyError(f"Cannot inspect owned file {child}.") from exc
+            if _is_reparse(child, info) or not stat.S_ISREG(info.st_mode):
+                raise PublishSafetyError(f"Owned tree contains a reparse or non-regular entry: {child}")
+            if getattr(info, "st_nlink", 1) > 1:
+                raise PublishSafetyError(f"Owned tree contains a hardlinked file (st_nlink={info.st_nlink}): {child}")
+            relative = child.relative_to(root).as_posix()
+            if relative not in excluded_names:
+                yield child, relative
+
+
+def _write_new_file(path: Path, payload: bytes) -> None:
+    _assert_no_reparse_points(path.parent, require_exists=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(os.fspath(path), flags, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        raise PublishSafetyError(f"Could not create owned file {path}: {exc}") from exc
+
+
+def write_handoff_manifest(
+    stage_dir: Path | str,
+    run_id: str,
+    owned_artifacts: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    *,
+    extra_fields: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    """Write the bounded manifest, deriving raw hashes for stage files by default."""
+    _validate_run_id(run_id)
+    root = Path(stage_dir)
+    _assert_no_reparse_points(root, require_exists=True)
+    root_info = os.lstat(root)
+    if _is_reparse(root, root_info) or not stat.S_ISDIR(root_info.st_mode):
+        raise PublishSafetyError("Stage root must be a non-reparse directory.")
+    if owned_artifacts is None:
+        found: dict[str, dict[str, Any]] = {}
+        for path, relative in _iter_regular_files(root, excluded={HANDOFF_MARKER_FILENAME, HANDOFF_MANIFEST_FILENAME}):
+            digest, size = hash_source_raw(path)
+            found[relative] = {"sha256": digest, "byte_size": size}
+        artifacts: Mapping[str, Mapping[str, Any]] = found
+    else:
+        artifacts = owned_artifacts
+    normalized: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for raw_path, record in artifacts.items():
+        relative = _validate_rel_artifact(raw_path)
+        if relative.casefold() in seen:
+            raise PublishSafetyError("owned_artifacts contains case-insensitive duplicate paths.")
+        seen.add(relative.casefold())
+        if not isinstance(record, Mapping):
+            raise PublishSafetyError(f"Invalid artifact record for {relative}.")
+        digest, size = record.get("sha256"), record.get("byte_size")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise PublishSafetyError(f"Invalid SHA-256 for owned artifact {relative}.")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise PublishSafetyError(f"Invalid byte_size for owned artifact {relative}.")
+        normalized[relative] = {"byte_size": size, "sha256": digest}
+    manifest: dict[str, Any] = {
+        "marker_identity_sha256": hashlib.sha256(_canonical_json(_identity_for_run(run_id))).hexdigest(),
+        "mode": "repository_handoff",
+        "owned_artifacts": normalized,
+        "run_id": run_id,
+        "tool_id": "riri_splitter",
+    }
+    if extra_fields:
+        for key, value in extra_fields.items():
+            if key not in manifest and key not in {"marker", "marker_identity_sha256"}:
+                manifest[str(key)] = value
+    path = root / HANDOFF_MANIFEST_FILENAME
+    payload = _canonical_json(manifest, newline=True)
+    if len(payload) > MAX_HANDOFF_MANIFEST_BYTES:
+        raise PublishSafetyError("Handoff manifest exceeds its 32 MiB limit.")
+    _write_new_file(path, payload)
+    return path
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is not allowed: {token}")
+
+
+def _json_object(payload: bytes, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(
+            payload.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        raise PublishSafetyError(f"{label} is not valid UTF-8 JSON.") from exc
+    if not isinstance(value, dict):
+        raise PublishSafetyError(f"{label} must contain a JSON object.")
+    return value
+
+
+def _inspect_folder(folder: Path, *, allow_provisional_stage: bool = False) -> HandoffInspection:
+    """Validate a finalized handoff, or a provisional marker on an orphan stage."""
+    try:
+        _assert_no_reparse_points(folder, require_exists=True)
+        folder_info = os.lstat(folder)
+        if _is_reparse(folder, folder_info) or not stat.S_ISDIR(folder_info.st_mode):
+            return HandoffInspection("unsafe_reparse_or_unreadable", folder, message="Handoff root is not a safe directory.")
+        marker_raw = _read_raw_bounded(folder / HANDOFF_MARKER_FILENAME, MAX_MARKER_BYTES)
+        marker = _json_object(marker_raw, "Handoff marker")
+        if marker.get("stage_in_progress") is True:
+            try:
+                _validate_run_id(marker.get("run_id"))
+            except PublishError:
+                return HandoffInspection("unowned_or_corrupt", folder, message="Provisional marker has an invalid run_id.")
+            expected = {
+                "output_kind": "repository_handoff",
+                "run_id": marker["run_id"],
+                "schema_version": 1,
+                "stage_in_progress": True,
+                "tool_id": "riri_splitter",
+            }
+            if (
+                not allow_provisional_stage
+                or set(marker) != _PROVISIONAL_MARKER_FIELDS
+                or marker_raw != _canonical_json(expected, newline=True)
+                or marker.get("tool_id") != "riri_splitter"
+                or marker.get("output_kind") != "repository_handoff"
+                or type(marker.get("schema_version")) is not int
+                or marker.get("schema_version") != 1
+            ):
+                return HandoffInspection("unowned_or_corrupt", folder, message="Provisional marker is invalid in this context.")
+            tuple(_iter_regular_files(folder, excluded={HANDOFF_MARKER_FILENAME}))
+            return HandoffInspection("owned_partial_stage", folder, marker["run_id"], "Recognized interrupted stage.")
+        if set(marker) != _MARKER_FIELDS:
+            return HandoffInspection("unowned_or_corrupt", folder, message="Final marker has missing or unexpected fields.")
+        run_id = marker.get("run_id")
+        try:
+            _validate_run_id(run_id)
+        except PublishError:
+            return HandoffInspection("unowned_or_corrupt", folder, message="Final marker run_id is invalid.")
+        if (
+            marker.get("tool_id") != "riri_splitter"
+            or marker.get("output_kind") != "repository_handoff"
+            or type(marker.get("schema_version")) is not int
+            or marker.get("schema_version") != 1
+            or isinstance(marker.get("manifest_bytes"), bool)
+            or not isinstance(marker.get("manifest_bytes"), int)
+            or marker["manifest_bytes"] < 0
+            or not isinstance(marker.get("manifest_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", marker["manifest_sha256"]) is None
+        ):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Final marker identity or digest fields are invalid.")
+        if marker_raw != _canonical_json(marker, newline=True):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Final marker is not exact canonical JSON.")
+        manifest_raw = _read_raw_bounded(folder / HANDOFF_MANIFEST_FILENAME, MAX_HANDOFF_MANIFEST_BYTES)
+        if (
+            len(manifest_raw) != marker["manifest_bytes"]
+            or hashlib.sha256(manifest_raw).hexdigest() != marker["manifest_sha256"]
+        ):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest bytes do not match the finalized marker.")
+        manifest = _json_object(manifest_raw, "Handoff manifest")
+        if "schema_version" in manifest and (
+            type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") not in {1, 2}
+        ):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version is unsupported.")
+        if manifest.get("schema_version") == 2 and manifest.get("layout_version") not in {2, 3, 4}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 2 requires layout_version 2, 3, or 4.")
+        if manifest.get("schema_version", 1) == 1 and manifest.get("layout_version") in {2, 3, 4}:
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest schema_version 1 cannot declare layout_version 2, 3, or 4.")
+        artifacts = manifest.get("owned_artifacts")
+        if (
+            manifest.get("tool_id") != "riri_splitter"
+            or manifest.get("mode") != "repository_handoff"
+            or manifest.get("run_id") != run_id
+            or manifest.get("marker_identity_sha256") != marker_identity_sha256(run_id)
+            or not isinstance(artifacts, dict)
+        ):
+            return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest identity or owned_artifacts mapping is invalid.")
+        expected: dict[str, dict[str, Any]] = {}
+        seen: set[str] = set()
+        for raw_path, record in artifacts.items():
+            try:
+                relative = _validate_rel_artifact(raw_path)
+            except PublishError as exc:
+                return HandoffInspection("unowned_or_corrupt", folder, run_id, str(exc))
+            if relative.casefold() in seen or not isinstance(record, dict):
+                return HandoffInspection("unowned_or_corrupt", folder, run_id, "Manifest contains duplicate or malformed artifact records.")
+            seen.add(relative.casefold())
+            digest, size = record.get("sha256"), record.get("byte_size")
+            if (
+                not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+                or size < 0
+            ):
+                return HandoffInspection("unowned_or_corrupt", folder, run_id, f"Invalid artifact metadata for {relative}.")
+            expected[relative] = {"sha256": digest, "byte_size": size}
+        actual: dict[str, dict[str, Any]] = {}
+        for path, relative in _iter_regular_files(folder, excluded={HANDOFF_MARKER_FILENAME, HANDOFF_MANIFEST_FILENAME}):
+            digest, size = hash_source_raw(path)
+            actual[relative] = {"sha256": digest, "byte_size": size}
+        if set(actual) != set(expected):
+            extra_paths = sorted(set(actual) - set(expected))
+            missing_paths = sorted(set(expected) - set(actual))
+            details: list[str] = []
+            if extra_paths:
+                preview = ", ".join(extra_paths[:10])
+                more = f" (+{len(extra_paths) - 10} more)" if len(extra_paths) > 10 else ""
+                details.append(f"extra: {preview}{more}")
+            if missing_paths:
+                preview = ", ".join(missing_paths[:10])
+                more = f" (+{len(missing_paths) - 10} more)" if len(missing_paths) > 10 else ""
+                details.append(f"missing: {preview}{more}")
+            detail_text = "; ".join(details)
+            return HandoffInspection(
+                "modified_or_extra",
+                folder,
+                run_id,
+                f"Owned artifact paths differ from the manifest ({detail_text}).",
+                expected,
+            )
+        for relative, record in expected.items():
+            if actual[relative] != record:
+                return HandoffInspection("modified_or_extra", folder, run_id, f"Owned artifact changed: {relative}", expected)
+        expected_dirs: set[str] = set()
+        for relative in expected:
+            parts = relative.split("/")[:-1]
+            for index in range(1, len(parts) + 1):
+                expected_dirs.add("/".join(parts[:index]))
+        actual_dirs: set[str] = set()
+        for current, dirnames, _ in os.walk(folder, topdown=True, onerror=_walk_error, followlinks=False):
+            base = Path(current)
+            for name in dirnames:
+                child = base / name
+                info = os.lstat(child)
+                if _is_reparse(child, info) or not stat.S_ISDIR(info.st_mode):
+                    return HandoffInspection("unsafe_reparse_or_unreadable", folder, run_id, f"Unsafe directory: {child}")
+                actual_dirs.add(child.relative_to(folder).as_posix())
+        if actual_dirs != expected_dirs:
+            extra_dirs = sorted(actual_dirs - expected_dirs)
+            missing_dirs = sorted(expected_dirs - actual_dirs)
+            dir_details = []
+            if extra_dirs:
+                dir_details.append("extra dirs: " + ", ".join(extra_dirs[:10]))
+            if missing_dirs:
+                dir_details.append("missing dirs: " + ", ".join(missing_dirs[:10]))
+            return HandoffInspection(
+                "unowned_or_corrupt",
+                folder,
+                run_id,
+                "The handoff contains an unowned or missing directory"
+                + (f" ({'; '.join(dir_details)})." if dir_details else "."),
+            )
+        return HandoffInspection("owned_clean", folder, run_id, "", expected)
+    except PublishError as exc:
+        lowered = str(exc).lower()
+        status = (
+            "unsafe_reparse_or_unreadable"
+            if (
+                "reparse" in lowered
+                or "inspect" in lowered
+                or "unreadable" in lowered
+                or "hardlink" in lowered
+                or "non-regular" in lowered
+            )
+            else "unowned_or_corrupt"
+        )
+        return HandoffInspection(status, folder, message=str(exc))
+    except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+        return HandoffInspection("unsafe_reparse_or_unreadable", folder, message=f"Cannot inspect handoff safely: {exc}")
+
+
+def inspect_handoff_destination(scope: Any) -> HandoffInspection:
+    """Verify the marker, raw manifest binding (or external ledger for AI-Only), and all owned descendants."""
+    try:
+        root, destination, relative = _root_and_destination(scope)
+        _assert_no_reparse_points(destination)
+        try:
+            info = os.lstat(destination)
+        except FileNotFoundError:
+            return HandoffInspection("absent", destination)
+        except OSError as exc:
+            return HandoffInspection("unsafe_reparse_or_unreadable", destination, message=str(exc))
+        if _is_reparse(destination, info):
+            return HandoffInspection("unsafe_reparse_or_unreadable", destination, message="handoff_root is a reparse point.")
+        if not stat.S_ISDIR(info.st_mode):
+            return HandoffInspection("unowned_or_corrupt", destination, message="handoff_root is not a directory.")
+        if not os.path.lexists(destination / HANDOFF_MARKER_FILENAME):
+            try:
+                ledger_entry = repo_ledger.load_ledger_entry(root, relative)
+            except repo_ledger.LedgerError as exc:
+                return HandoffInspection("unsafe_reparse_or_unreadable", destination, message=str(exc))
+            if ledger_entry is not None:
+                ledger_insp = repo_ledger.inspect_handoff_against_ledger(
+                    root, relative, ledger_entry, include_pointer=True,
+                )
+                return HandoffInspection(
+                    ledger_insp.status,
+                    destination,
+                    run_id=ledger_entry.get("run_id"),
+                    message=ledger_insp.message,
+                    owned_artifacts=ledger_insp.owned_artifacts,
+                )
+        return _inspect_folder(destination)
+    except PublishError as exc:
+        return HandoffInspection("unsafe_reparse_or_unreadable", Path(getattr(scope, "handoff_root", ".")), message=str(exc))
+
+

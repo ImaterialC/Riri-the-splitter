@@ -1,0 +1,459 @@
+class PlanSheet(tk.Toplevel):
+    """Single reviewed-plan confirmation sheet for CI workflow changes."""
+
+    _ACTION_VERBS = {
+        "install": "Install Workflow",
+        "update": "Update Workflow",
+        "migrate": "Migrate Legacy Workflow",
+        "pause": "Pause Auto-Sync",
+        "resume": "Resume Auto-Sync",
+    }
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        plan: "WorkflowPlan",
+        *,
+        pin_summary: str,
+    ) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.plan = plan
+        self.approved = False
+        verb = self._ACTION_VERBS.get(plan.action, plan.action.title())
+        self.title(f"Review: {verb}")
+        self.transient(parent)
+
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(3, weight=1)
+
+        ttk.Label(
+            outer,
+            text=f"{verb} — {plan.slug}",
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 4))
+
+        targets_text = "\n".join(f"- {ch.path}" for ch in plan.changes)
+        info_lines = [
+            "Target files:",
+            targets_text,
+            f"Workflow pin: {pin_summary}",
+        ]
+        if plan.exceptions is not None:
+            info_lines.append("Includes .gitignore exception block so GitHub Actions can read ai-code-slices/.")
+        info_label = ttk.Label(outer, text="\n".join(info_lines), justify="left", wraplength=640)
+        info_label.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(outer, info_label, min_wrap=320, pad=36)
+
+        notice = tk.Label(
+            outer,
+            text="Saved locally only — Riri never commits or pushes.",
+            background="#EAF2FB",
+            foreground="#1F4E79",
+            padx=8,
+            pady=4,
+            anchor="w",
+            font=("Segoe UI", 9, "bold"),
+        )
+        notice.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+
+        diff_frame = ttk.Frame(outer)
+        diff_frame.grid(row=3, column=0, sticky="nsew")
+        diff_frame.columnconfigure(0, weight=1)
+        diff_frame.rowconfigure(0, weight=1)
+        diff_box = tk.Text(
+            diff_frame, wrap="none", width=84, height=18,
+            font=("Consolas", 9), undo=False,
+        )
+        yscroll = ttk.Scrollbar(diff_frame, orient="vertical", command=diff_box.yview)
+        xscroll = ttk.Scrollbar(diff_frame, orient="horizontal", command=diff_box.xview)
+        diff_box.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        diff_box.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+
+        diff_chunks = []
+        for change in plan.changes:
+            diff = change.diff
+            diff_chunks.append(diff if diff else f"(No byte changes to {change.path})")
+        diff_box.insert("1.0", "\n".join(diff_chunks))
+        diff_box.configure(state="disabled")
+
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self._decline).pack(side="right")
+        ttk.Button(buttons, text=verb, style="Primary.TButton", command=self._approve).pack(
+            side="right", padx=(0, 8),
+        )
+
+        self.protocol("WM_DELETE_WINDOW", self._decline)
+        self.bind("<Escape>", lambda _e: self._decline())
+        self.update_idletasks()
+        max_w = max(480, self.winfo_screenwidth() - 80)
+        max_h = max(360, self.winfo_screenheight() - 100)
+        w = min(max_w, max(620, self.winfo_reqwidth()))
+        h = min(max_h, max(420, self.winfo_reqheight()))
+        x, y = _centered_window_origin(
+            parent.winfo_rootx(), parent.winfo_rooty(),
+            max(1, parent.winfo_width()), max(1, parent.winfo_height()),
+            w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(500, max_w), min(340, max_h))
+        _present_modal_dialog(self, parent)
+
+    def _approve(self) -> None:
+        self.approved = True
+        _release_modal_dialog(self)
+        self.destroy()
+
+    def _decline(self) -> None:
+        self.approved = False
+        _release_modal_dialog(self)
+        self.destroy()
+
+
+class CleanPlanSheet(tk.Toplevel):
+    """Scrollable review sheet showing every Clean target, restore, and preserved item."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        body: str,
+        plan: Mapping[str, Any],
+        tracked_warning: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.plan = dict(plan)
+        self.body = body
+        self.tracked_warning = tracked_warning
+        self.approved = False
+        self.title("Review Clean Targets")
+
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2 if tracked_warning else 1, weight=1)
+
+        header = ttk.Label(
+            outer,
+            text=f"Clean Preview — {self.plan.get('target_root', '(unknown)')}",
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+            wraplength=640,
+        )
+        self.header_label = header
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(header, header, min_wrap=160, pad=0, min_width=1)
+
+        body_row = 1
+        if tracked_warning:
+            warn = tk.Label(
+                outer,
+                text=(
+                    "GIT WARNING: Some artifacts are tracked by Git. Moving them to the OS Recycle Bin "
+                    "leaves unstaged deletions in Git until you review and commit or restore them."
+                ),
+                background="#FFF7E0",
+                foreground="#8A5300",
+                wraplength=640,
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+            )
+            self.warning_label = warn
+            warn.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            _bind_coalesced_wraplength(warn, warn, min_wrap=160, pad=16, min_width=1)
+            body_row = 2
+
+        text_frame = ttk.Frame(outer)
+        text_frame.grid(row=body_row, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        self.text_box = tk.Text(
+            text_frame, wrap="none", width=84, height=20,
+            font=("Consolas", 9), undo=False,
+        )
+        yscroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.text_box.yview)
+        xscroll = ttk.Scrollbar(text_frame, orient="horizontal", command=self.text_box.xview)
+        self.text_box.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.text_box.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self.text_box.insert("1.0", body)
+        self.text_box.configure(state="disabled")
+
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=body_row + 1, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self._decline).pack(side="right")
+        ttk.Button(buttons, text="Continue Clean", style="Primary.TButton", command=self._approve).pack(
+            side="right", padx=(0, 8),
+        )
+
+        self.protocol("WM_DELETE_WINDOW", self._decline)
+        self.bind("<Escape>", lambda _e: self._decline())
+        self.update_idletasks()
+        max_w = max(480, self.winfo_screenwidth() - 80)
+        max_h = max(360, self.winfo_screenheight() - 100)
+        w = min(max_w, max(640, self.winfo_reqwidth()))
+        h = min(max_h, max(440, self.winfo_reqheight()))
+        x, y = _centered_window_origin(
+            parent.winfo_rootx(), parent.winfo_rooty(),
+            max(1, parent.winfo_width()), max(1, parent.winfo_height()),
+            w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(500, max_w), min(340, max_h))
+        _present_modal_dialog(self, parent)
+
+    def _approve(self) -> None:
+        self.approved = True
+        _release_modal_dialog(self)
+        self.destroy()
+
+    def _decline(self) -> None:
+        self.approved = False
+        _release_modal_dialog(self)
+        self.destroy()
+
+
+class UninstallPlanSheet(tk.Toplevel):
+    """Single sequenced teardown-first Uninstall sheet (Step 1 remote, Step 2 local Trash)."""
+
+    @staticmethod
+    def classify_mirror_state(
+        mirrors: Optional[tuple[str, ...]],
+        *,
+        refreshing: bool = False,
+    ) -> dict[str, Any]:
+        """Pure mirror-gating reducer for Uninstall Step 2."""
+        if refreshing:
+            return {
+                "status_text": "Checking remote mirror branches on origin...",
+                "choices": ["ai-slices"],
+                "remove_state": "disabled",
+            }
+        if mirrors is None:
+            return {
+                "status_text": (
+                    "Remote mirror status: UNKNOWN (offline or probe failed). "
+                    "Verify mirror absence before removing the workflow."
+                ),
+                "choices": ["ai-slices"],
+                "remove_state": "disabled",
+            }
+        if mirrors == ():
+            return {
+                "status_text": (
+                    "Remote mirror status: Verified ABSENT "
+                    "(no ai-slices or pr<N>-ai-slices mirror branches on origin). Step 2 is unlocked."
+                ),
+                "choices": ["ai-slices"],
+                "remove_state": "normal",
+            }
+        return {
+            "status_text": (
+                "Remote mirror status: ACTIVE mirrors found on origin: "
+                + ", ".join(mirrors)
+                + ". Run GitHub Actions teardown and click Verify Mirror Absence."
+            ),
+            "choices": list(mirrors),
+            "remove_state": "disabled",
+        }
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        repo: "Repository",
+        *,
+        explicit_branch: str,
+        copy_callback: Callable[[str, str, Optional[ttk.Button]], Any],
+        open_actions_callback: Callable[[str], Any],
+        refresh_mirrors_callback: Callable[[Path, Callable[[Optional[tuple[str, ...]], str], None]], Any],
+        apply_uninstall_callback: Callable[["Repository"], Any],
+        on_close_callback: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.repo = repo
+        self.explicit_branch = explicit_branch
+        self._copy_cb = copy_callback
+        self._open_actions_cb = open_actions_callback
+        self._refresh_mirrors_cb = refresh_mirrors_callback
+        self._apply_uninstall_cb = apply_uninstall_callback
+        self._on_close_cb = on_close_callback
+        self._closed = False
+        self._refreshing = False
+        self._refresh_seq = 0
+        self.title("Uninstall CI Mirror — Teardown First")
+
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+
+        self.step1_heading_label = ttk.Label(
+            outer,
+            text=f"Step 1 — Remove remote mirror branches first ({repo.slug})",
+            font=("Segoe UI", 10, "bold"),
+            wraplength=640,
+            justify="left",
+        )
+        self.step1_heading_label.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        _bind_coalesced_wraplength(
+            self.step1_heading_label, self.step1_heading_label, min_wrap=160, pad=0, min_width=1,
+        )
+
+        warn = tk.Label(
+            outer,
+            text=(
+                "Warning: Deleting .github/workflows/riri-ai-slices.yml before removing remote "
+                "ai-slices / pr<N>-ai-slices branches can strand mirror branches on GitHub."
+            ),
+            background="#FFF7E0",
+            foreground="#8A5300",
+            wraplength=640,
+            justify="left",
+            anchor="w",
+            padx=8,
+            pady=5,
+        )
+        self.warning_label = warn
+        warn.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(warn, warn, min_wrap=160, pad=16, min_width=1)
+
+        self.mirror_status_var = tk.StringVar(value="")
+        self.mirror_status_label = ttk.Label(
+            outer, textvariable=self.mirror_status_var, wraplength=640, justify="left",
+        )
+        self.mirror_status_label.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        _bind_coalesced_wraplength(
+            self.mirror_status_label, self.mirror_status_label, min_wrap=160, pad=0, min_width=1,
+        )
+
+        teardown_row = ttk.Frame(outer)
+        teardown_row.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(teardown_row, text="Teardown target:").pack(side="left", padx=(0, 6))
+        self.target_var = tk.StringVar(value="ai-slices")
+        self.target_combo = ttk.Combobox(
+            teardown_row, textvariable=self.target_var, state="readonly", width=22,
+        )
+        self.target_combo.pack(side="left", padx=(0, 6))
+        self.copy_gh_button = ttk.Button(
+            teardown_row, text="Copy gh teardown", command=self._copy_gh_teardown,
+        )
+        self.copy_gh_button.pack(side="left", padx=(0, 6))
+
+        teardown_actions = ttk.Frame(outer)
+        teardown_actions.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(
+            teardown_actions,
+            text="Open GitHub Actions",
+            command=lambda: self._open_actions_cb(self.repo.slug),
+        ).pack(side="left", padx=(0, 6))
+        self.refresh_button = ttk.Button(
+            teardown_actions, text="Verify Mirror Absence", command=self._refresh_mirrors,
+        )
+        self.refresh_button.pack(side="left")
+
+        self.step1_notice = InlineNotice(outer, dismissible=True)
+        self.step1_notice.grid(row=5, column=0, sticky="ew", pady=(0, 6))
+
+        ttk.Separator(outer, orient="horizontal").grid(row=6, column=0, sticky="ew", pady=6)
+
+        self.step2_heading_label = ttk.Label(
+            outer,
+            text="Step 2 — Move local caller workflow to OS Recycle Bin",
+            font=("Segoe UI", 10, "bold"),
+            wraplength=640,
+            justify="left",
+        )
+        self.step2_heading_label.grid(row=7, column=0, sticky="ew", pady=(0, 4))
+        _bind_coalesced_wraplength(
+            self.step2_heading_label, self.step2_heading_label, min_wrap=160, pad=0, min_width=1,
+        )
+
+        from .repo_ci_workflow import WORKFLOW_PATH
+        self.target_path_label = ttk.Label(
+            outer,
+            text=(
+                f"Target: {repo.root / WORKFLOW_PATH}\n"
+                "Uses the OS Recycle Bin (fails closed on TrashError; never permanently deletes and never modifies .gitignore)."
+            ),
+            wraplength=640,
+            justify="left",
+        )
+        self.target_path_label.grid(row=8, column=0, sticky="ew", pady=(0, 8))
+        _bind_coalesced_wraplength(
+            self.target_path_label, self.target_path_label, min_wrap=160, pad=0, min_width=1,
+        )
+
+        btns = ttk.Frame(outer)
+        btns.grid(row=9, column=0, sticky="ew")
+        ttk.Button(btns, text="Cancel", command=self._close_sheet).pack(side="right")
+        self.remove_button = ttk.Button(
+            btns,
+            text="Move Workflow to Recycle Bin",
+            style="Primary.TButton",
+            command=self._confirm_remove,
+        )
+        self.remove_button.pack(side="right", padx=(0, 8))
+
+        self.protocol("WM_DELETE_WINDOW", self._close_sheet)
+        self.bind("<Escape>", lambda _e: self._close_sheet())
+        self._render_mirrors(repo.mirrors, "")
+        self.update_idletasks()
+        max_w = max(500, self.winfo_screenwidth() - 80)
+        max_h = max(340, self.winfo_screenheight() - 100)
+        w = min(max_w, max(660, self.winfo_reqwidth()))
+        h = min(max_h, max(360, self.winfo_reqheight()))
+        x, y = _centered_window_origin(
+            parent.winfo_rootx(), parent.winfo_rooty(),
+            max(1, parent.winfo_width()), max(1, parent.winfo_height()),
+            w, h, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        _present_modal_dialog(self, parent)
+
+    def _render_mirrors(self, mirrors: Optional[tuple[str, ...]], error: str) -> None:
+        if self._closed:
+            return
+        from dataclasses import replace as dc_replace
+        self.repo = dc_replace(self.repo, mirrors=mirrors)
+        if error:
+            self.step1_notice.set("error", error)
+        gate = self.classify_mirror_state(mirrors, refreshing=self._refreshing)
+        self.mirror_status_var.set(gate["status_text"])
+        self.remove_button.configure(state=gate["remove_state"])
+        choices = gate["choices"]
+        self.target_combo.configure(values=choices)
+        if self.target_var.get() not in choices:
+            self.target_var.set(choices[0])
+
+    def _copy_gh_teardown(self) -> None:
+        from .repo_ci_workflow import WorkflowError, teardown_guidance
+
+        branch = self.repo.default_branch or self.explicit_branch.strip()
+        if not branch:
+            self.step1_notice.set("warning", "Enter the remote default branch first to build the gh teardown command.")
+            return
+        selected = self.target_var.get()
+        pr_number: Optional[int] = None
+        if selected.startswith("pr") and selected.endswith("-ai-slices"):
+            num_text = selected[2:-len("-ai-slices")]
+            if num_text.isdigit():
+                pr_number = int(num_text)
+        try:
+            guidance = teardown_guidance(self.repo.slug, branch, pr_number)
+        except WorkflowError as exc:
+            self.step1_notice.set("error", str(exc))
+            return
+        self.step1_notice.set("info", guidance.warning)
+        self._copy_cb("gh teardown command", guidance.command, self.copy_gh_button)
+
